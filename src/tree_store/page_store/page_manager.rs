@@ -930,6 +930,11 @@ impl TransactionalMemory {
         Ok(())
     }
 
+    /// An upper bound for the number of pages in use.
+    pub(crate) fn max_page_count(&self) -> u64 {
+        self.state.lock().header.layout().len() / u64::from(self.page_size)
+    }
+
     fn write_header(&self, header: &DatabaseHeader) -> Result {
         self.storage
             .write(0, DB_HEADER_SIZE, true)?
@@ -1913,7 +1918,10 @@ impl TransactionalMemory {
 
         #[cfg(all(debug_assertions, not(fuzzing)))]
         {
-            debug_assert!(self.allocated_pages.lock().insert(page_number));
+            debug_assert!(
+                self.allocated_pages.lock().insert(page_number),
+                "Allocated a page that is already allocated! {page_number:?}"
+            );
             debug_assert!(
                 !self.read_page_ref_counts.lock().contains_key(&page_number),
                 "Allocated a page that is still referenced! {page_number:?}"

@@ -409,7 +409,9 @@ pub(crate) fn relocate_subtrees(
             let mut mutator = BranchMutator::new(new_page.memory_mut()?);
             for i in 0..accessor.count_children() {
                 if let Some(child) = accessor.child_page(i) {
-                    let child_checksum = accessor.child_checksum(i).unwrap();
+                    let child_checksum = accessor.child_checksum(i).ok_or_else(|| {
+                        StorageError::invalid_child_checksum(old_page.get_page_number(), i)
+                    })?;
                     let (new_child, new_checksum) = relocate_subtrees(
                         (child, child_checksum),
                         key_size,
@@ -606,6 +608,10 @@ impl UntypedMultiBtree {
 
         Ok(())
     }
+}
+
+fn wrong_value_count() -> StorageError {
+    StorageError::Corrupted("the number of values in a multimap is wrong".to_string())
 }
 
 pub(crate) struct LeafKeyIter<'a, V: Key + 'static> {
@@ -1082,7 +1088,10 @@ impl<'a, V: Key + 'static> Iterator for MultimapValue<'a, V> {
                 Err(err) => return Some(Err(err)),
             },
         };
-        self.remaining -= 1;
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return Some(Err(wrong_value_count()));
+        };
+        self.remaining = remaining;
         Some(Ok(AccessGuard::with_owned_value(bytes)))
     }
 }
@@ -1101,7 +1110,10 @@ impl<V: Key + 'static> DoubleEndedIterator for MultimapValue<'_, V> {
                 Err(err) => return Some(Err(err)),
             },
         };
-        self.remaining -= 1;
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return Some(Err(wrong_value_count()));
+        };
+        self.remaining = remaining;
         Some(Ok(AccessGuard::with_owned_value(bytes)))
     }
 }
@@ -1295,6 +1307,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         V::fixed_width(),
                         <() as Value>::fixed_width(),
                     )?;
+                    accessor.validate()?;
                     let (position, found) = accessor.position::<V>(value_bytes_ref);
                     if found {
                         return Ok(true);
@@ -1441,7 +1454,10 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
         };
 
         if !existed {
-            self.num_values += 1;
+            self.num_values = self
+                .num_values
+                .checked_add(1)
+                .ok_or_else(wrong_value_count)?;
             if self.transaction.cdc_log.is_some() {
                 self.transaction.record_cdc(CdcEvent {
                     table_name: self.name.clone(),
@@ -1475,6 +1491,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 let leaf_data = v.as_inline();
                 let accessor =
                     LeafAccessor::new(leaf_data, V::fixed_width(), <() as Value>::fixed_width())?;
+                accessor.validate()?;
                 if let Some(position) = accessor.find_key::<V>(V::as_bytes(value.borrow()).as_ref())
                 {
                     let old_num_pairs = accessor.num_pairs();
@@ -1605,7 +1622,10 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
         };
 
         if existed {
-            self.num_values -= 1;
+            self.num_values = self
+                .num_values
+                .checked_sub(1)
+                .ok_or_else(wrong_value_count)?;
             if self.transaction.cdc_log.is_some() {
                 self.transaction.record_cdc(CdcEvent {
                     table_name: self.name.clone(),
@@ -1700,7 +1720,10 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 }
             }
 
-            self.num_values -= collection.value().get_num_values()?;
+            self.num_values = self
+                .num_values
+                .checked_sub(collection.value().get_num_values()?)
+                .ok_or_else(wrong_value_count)?;
 
             DynamicCollection::iter_free_on_drop(
                 collection,

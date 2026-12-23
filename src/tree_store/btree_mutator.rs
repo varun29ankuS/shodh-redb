@@ -3,7 +3,7 @@ use crate::compat::Mutex;
 use crate::tree_store::btree::MAX_TREE_DEPTH;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchBuilder, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor,
-    LeafBuilder, LeafMutator,
+    LeafBuilder, LeafMutator, validate_tree_page,
 };
 use crate::tree_store::btree_mutator::DeletionResult::{
     DeletedBranch, DeletedLeaf, PartialBranch, PartialLeaf, Subtree,
@@ -342,7 +342,9 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
             let new_length = if result.old_value.is_some() {
                 length
             } else {
-                length + 1
+                length.checked_add(1).ok_or_else(|| {
+                    StorageError::Corrupted("btree length is out of range".to_string())
+                })?
             };
 
             let new_root = if let Some((key, page2, page2_checksum)) = result.additional_sibling {
@@ -407,6 +409,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH} while inserting"
             )));
         }
+        validate_tree_page(&page, K::fixed_width(), self.value_width())?;
         let node_mem = page.memory();
         Ok(match node_mem[0] {
             LEAF => {
@@ -973,6 +976,18 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
         Ok(Box::new((result, guard)))
     }
 
+    /// Checks a page that is about to be merged with a neighbour of this type.
+    fn validate_sibling(&self, page: &PageImpl, page_type: u8) -> Result {
+        let found = page.memory()[0];
+        if found != page_type {
+            return Err(StorageError::invalid_page_type(
+                page.get_page_number(),
+                found,
+            ));
+        }
+        validate_tree_page(page, K::fixed_width(), self.value_width())
+    }
+
     fn finalize_branch_builder(
         builder: BranchBuilder<'_, '_>,
         page_size: usize,
@@ -1108,6 +1123,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 let merge_with_page = self
                     .mem
                     .get_page(accessor.child_page(merge_with).unwrap())?;
+                self.validate_sibling(&merge_with_page, LEAF)?;
                 let merge_with_accessor = LeafAccessor::new(
                     merge_with_page.memory(),
                     K::fixed_width(),
@@ -1201,6 +1217,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 let merge_with_page = self
                     .mem
                     .get_page(accessor.child_page(merge_with).unwrap())?;
+                self.validate_sibling(&merge_with_page, BRANCH)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width())?;
                 debug_assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1263,6 +1280,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 let merge_with_page = self
                     .mem
                     .get_page(accessor.child_page(merge_with).unwrap())?;
+                self.validate_sibling(&merge_with_page, BRANCH)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width())?;
                 debug_assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1345,6 +1363,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH} while deleting"
             )));
         }
+        validate_tree_page(&page, K::fixed_width(), self.value_width())?;
         let page_type = page.memory()[0];
         match page_type {
             LEAF => self.delete_leaf_helper(page, checksum, target),

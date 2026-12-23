@@ -1,3 +1,5 @@
+#[cfg(feature = "std")]
+use crate::compat::HashSet;
 use crate::compat::{HashMap, Mutex};
 #[cfg(feature = "std")]
 use crate::db::CorruptPageInfo;
@@ -6,11 +8,37 @@ use crate::db::CorruptPageInfo;
 /// Real B-trees of page-sized nodes rarely exceed 10-20 levels.
 /// 64 is generous but still prevents unbounded recursion on corrupted data.
 pub(crate) const MAX_TREE_DEPTH: u32 = 64;
+
+/// Fails if `depth` cannot be the depth of a page in a valid tree. Every walk
+/// down a tree checks this, because the child pointers of a damaged or crafted
+/// file can form a cycle.
+pub(crate) fn check_tree_depth(depth: u32) -> Result {
+    if depth > MAX_TREE_DEPTH {
+        return Err(StorageError::Corrupted(format!(
+            "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH}"
+        )));
+    }
+    Ok(())
+}
+
+/// Counts a page visited by a walk over a whole tree, and fails once there are
+/// more than the file has. In a valid tree every page has one parent. If
+/// several branches share a child, the number of paths can be exponential in
+/// the depth, so the depth limit alone does not bound such a walk.
+fn count_visited_page(visited: &mut u64, mem: &TransactionalMemory) -> Result {
+    *visited += 1;
+    if *visited > mem.max_page_count() {
+        return Err(StorageError::Corrupted(String::from(
+            "B-tree refers to more pages than the file has",
+        )));
+    }
+    Ok(())
+}
 use crate::compat::Arc;
 use crate::db::TransactionGuard;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, branch_checksum, leaf_checksum,
+    LeafAccessor, branch_checksum, leaf_checksum, validate_tree_page,
 };
 use crate::tree_store::btree_iters::BtreeExtractIf;
 use crate::tree_store::btree_mutator::MutateHelper;
@@ -115,11 +143,7 @@ impl UntypedBtree {
     where
         F: FnMut(&PagePath) -> Result,
     {
-        if depth > MAX_TREE_DEPTH {
-            return Err(StorageError::Corrupted(format!(
-                "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH}"
-            )));
-        }
+        check_tree_depth(depth)?;
         visitor(&path)?;
         let page = self.mem.get_page(path.page_number())?;
 
@@ -171,6 +195,7 @@ pub(crate) fn salvage_tree_leaves(
         pairs,
         corruptions,
         &mut recovered,
+        &mut HashSet::new(),
         0,
     );
     recovered
@@ -186,6 +211,7 @@ fn salvage_node(
     pairs: &mut Vec<(Vec<u8>, Vec<u8>)>,
     corruptions: &mut Vec<CorruptPageInfo>,
     recovered: &mut u64,
+    visited: &mut HashSet<PageNumber>,
     depth: u32,
 ) {
     if depth > MAX_TREE_DEPTH {
@@ -193,6 +219,15 @@ fn salvage_node(
             page_number: u64::from_le_bytes(page_number.to_le_bytes()),
             table_name: None,
             description: format!("B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH}"),
+        });
+        return;
+    }
+    // In a valid tree every page has one parent
+    if !visited.insert(page_number) {
+        corruptions.push(CorruptPageInfo {
+            page_number: u64::from_le_bytes(page_number.to_le_bytes()),
+            table_name: None,
+            description: "page is referred to more than once".to_string(),
         });
         return;
     }
@@ -276,6 +311,7 @@ fn salvage_node(
                     pairs,
                     corruptions,
                     recovered,
+                    visited,
                     depth + 1,
                 );
             }
@@ -333,14 +369,19 @@ impl UntypedBtreeMut {
                 return Ok(root);
             }
 
-            *checksum = self.finalize_dirty_checksums_helper(*p)?;
+            *checksum = self.finalize_dirty_checksums_helper(*p, 0)?;
             self.root = root;
         }
 
         Ok(root)
     }
 
-    fn finalize_dirty_checksums_helper(&mut self, page_number: PageNumber) -> Result<Checksum> {
+    fn finalize_dirty_checksums_helper(
+        &mut self,
+        page_number: PageNumber,
+        depth: u32,
+    ) -> Result<Checksum> {
+        check_tree_depth(depth)?;
         if !self.mem.uncommitted(page_number) {
             return Err(StorageError::page_corrupted(
                 page_number,
@@ -359,7 +400,8 @@ impl UntypedBtreeMut {
                         .child_page(i)
                         .ok_or_else(|| StorageError::invalid_child_pointer(page_number, i))?;
                     if self.mem.uncommitted(child_page) {
-                        let new_checksum = self.finalize_dirty_checksums_helper(child_page)?;
+                        let new_checksum =
+                            self.finalize_dirty_checksums_helper(child_page, depth + 1)?;
                         new_children.push(Some((i, child_page, new_checksum)));
                     } else {
                         // Child is clean, skip it
@@ -417,11 +459,7 @@ impl UntypedBtreeMut {
     where
         F: Fn(PageMut) -> Result,
     {
-        if depth > MAX_TREE_DEPTH {
-            return Err(StorageError::Corrupted(format!(
-                "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH}"
-            )));
-        }
+        check_tree_depth(depth)?;
         if !self.mem.uncommitted(page_number) {
             return Err(StorageError::page_corrupted(
                 page_number,
@@ -869,7 +907,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
                 root.checksum = DEFERRED;
                 new_page
             };
-            self.get_mut_helper(None, page_mut, query)
+            self.get_mut_helper(None, page_mut, query, 0)
         } else {
             Ok(None)
         }
@@ -880,7 +918,10 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
         parent: Option<(PageMut, usize)>,
         mut page: PageMut,
         query: &[u8],
+        depth: u32,
     ) -> Result<Option<AccessGuardMut<'_, V>>> {
+        check_tree_depth(depth)?;
+        validate_tree_page(&page, K::fixed_width(), self.value_width())?;
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => {
@@ -961,7 +1002,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
                     mutator.write_child_page(child_index, new_page.get_page_number(), DEFERRED);
                     new_page
                 };
-                self.get_mut_helper(Some((page, child_index)), child_page_mut, query)
+                self.get_mut_helper(Some((page, child_index)), child_page_mut, query, depth + 1)
             }
             x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
         }
@@ -1151,7 +1192,7 @@ impl RawBtree {
 
     pub(crate) fn verify_checksum(&self) -> Result<bool> {
         if let Some(header) = self.root {
-            self.verify_checksum_helper(header.root, header.checksum)
+            self.verify_checksum_helper(header.root, header.checksum, 0, &mut 0)
         } else {
             Ok(true)
         }
@@ -1161,7 +1202,11 @@ impl RawBtree {
         &self,
         page_number: PageNumber,
         expected_checksum: Checksum,
+        depth: u32,
+        visited: &mut u64,
     ) -> Result<bool> {
+        check_tree_depth(depth)?;
+        count_visited_page(visited, &self.mem)?;
         let page = self.mem.get_page(page_number)?;
         let node_mem = page.memory();
         Ok(match node_mem[0] {
@@ -1190,7 +1235,7 @@ impl RawBtree {
                     let checksum = accessor
                         .child_checksum(i)
                         .ok_or_else(|| StorageError::invalid_child_checksum(page_number, i))?;
-                    if !self.verify_checksum_helper(child, checksum)? {
+                    if !self.verify_checksum_helper(child, checksum, depth + 1, visited)? {
                         return Ok(false);
                     }
                 }
@@ -1210,6 +1255,7 @@ impl RawBtree {
             self.verify_checksum_detailed_helper(
                 header.root,
                 header.checksum,
+                0,
                 &mut pages_checked,
                 &mut corruptions,
             )?;
@@ -1222,12 +1268,14 @@ impl RawBtree {
         &self,
         page_number: PageNumber,
         expected_checksum: Checksum,
+        depth: u32,
         pages_checked: &mut u64,
         corruptions: &mut Vec<CorruptPageInfo>,
     ) -> Result {
+        check_tree_depth(depth)?;
+        count_visited_page(pages_checked, &self.mem)?;
         let page = self.mem.get_page(page_number)?;
         let node_mem = page.memory();
-        *pages_checked += 1;
 
         match node_mem[0] {
             LEAF => {
@@ -1274,6 +1322,7 @@ impl RawBtree {
                     self.verify_checksum_detailed_helper(
                         child,
                         checksum,
+                        depth + 1,
                         pages_checked,
                         corruptions,
                     )?;
@@ -1314,6 +1363,7 @@ impl RawBtree {
                 0,
                 expected_depth,
                 key_cmp,
+                &mut 0,
                 &mut corruptions,
             )?;
         }
@@ -1322,16 +1372,21 @@ impl RawBtree {
 
     /// Measures the depth of the leftmost path from root to leaf.
     #[cfg(feature = "std")]
-    fn measure_depth(&self, page_number: PageNumber) -> Result<u32> {
-        let page = self.mem.get_page(page_number)?;
-        let node_mem = page.memory();
-        if node_mem[0] == BRANCH {
-            let accessor = BranchAccessor::new(&page, self.fixed_key_size)?;
-            if let Some(child) = accessor.child_page(0) {
-                return Ok(1 + self.measure_depth(child)?);
+    fn measure_depth(&self, mut page_number: PageNumber) -> Result<u32> {
+        let mut depth = 0;
+        loop {
+            check_tree_depth(depth)?;
+            let page = self.mem.get_page(page_number)?;
+            if page.memory()[0] != BRANCH {
+                return Ok(depth);
             }
+            let accessor = BranchAccessor::new(&page, self.fixed_key_size)?;
+            let Some(child) = accessor.child_page(0) else {
+                return Ok(depth);
+            };
+            page_number = child;
+            depth += 1;
         }
-        Ok(0)
     }
 
     #[cfg(feature = "std")]
@@ -1341,8 +1396,11 @@ impl RawBtree {
         current_depth: u32,
         expected_depth: u32,
         key_cmp: Option<KeyComparator>,
+        visited: &mut u64,
         corruptions: &mut Vec<CorruptPageInfo>,
     ) -> Result {
+        check_tree_depth(current_depth)?;
+        count_visited_page(visited, &self.mem)?;
         let page = self.mem.get_page(page_number)?;
         let node_mem = page.memory();
 
@@ -1397,6 +1455,7 @@ impl RawBtree {
                             current_depth + 1,
                             expected_depth,
                             key_cmp,
+                            visited,
                             corruptions,
                         )?;
                     } else {
@@ -1582,7 +1641,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                     ))
                 })?
                 .checksum;
-            self.get_helper(root_page.clone(), K::as_bytes(key).as_ref(), expected)
+            self.get_helper(root_page.clone(), K::as_bytes(key).as_ref(), expected, 0)
         } else {
             Ok(None)
         }
@@ -1594,7 +1653,9 @@ impl<K: Key, V: Value> Btree<K, V> {
         page: PageImpl,
         query: &[u8],
         expected_checksum: Checksum,
+        depth: u32,
     ) -> Result<Option<AccessGuard<'static, V>>> {
+        check_tree_depth(depth)?;
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => {
@@ -1626,6 +1687,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                     self.mem.get_page_extended(child_page_num, self.hint)?,
                     query,
                     child_checksum,
+                    depth + 1,
                 )
             }
             x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1644,7 +1706,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                     ))
                 })?
                 .checksum;
-            self.first_helper(root.clone(), expected)
+            self.first_helper(root.clone(), expected, 0)
         } else {
             Ok(None)
         }
@@ -1654,7 +1716,9 @@ impl<K: Key, V: Value> Btree<K, V> {
         &self,
         page: PageImpl,
         expected_checksum: Checksum,
+        depth: u32,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
+        check_tree_depth(depth)?;
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => {
@@ -1684,6 +1748,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                 self.first_helper(
                     self.mem.get_page_extended(child_page, self.hint)?,
                     child_checksum,
+                    depth + 1,
                 )
             }
             x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1702,7 +1767,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                     ))
                 })?
                 .checksum;
-            self.last_helper(root.clone(), expected)
+            self.last_helper(root.clone(), expected, 0)
         } else {
             Ok(None)
         }
@@ -1712,14 +1777,16 @@ impl<K: Key, V: Value> Btree<K, V> {
         &self,
         page: PageImpl,
         expected_checksum: Checksum,
+        depth: u32,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
+        check_tree_depth(depth)?;
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => {
                 self.maybe_verify_page(&page, expected_checksum)?;
                 let accessor =
                     LeafAccessor::new(page.memory(), K::fixed_width(), self.value_width())?;
-                let last_index = accessor.num_pairs() - 1;
+                let last_index = accessor.num_pairs().saturating_sub(1);
                 let (key_range, value_range) =
                     accessor.entry_ranges(last_index).ok_or_else(|| {
                         StorageError::invalid_entry_index(page.get_page_number(), last_index)
@@ -1745,6 +1812,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                 self.last_helper(
                     self.mem.get_page_extended(child_page, self.hint)?,
                     child_checksum,
+                    depth + 1,
                 )
             }
             x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1864,11 +1932,7 @@ fn stats_helper(
     fixed_value_size: Option<usize>,
     depth: u32,
 ) -> Result<BtreeStats> {
-    if depth > MAX_TREE_DEPTH {
-        return Err(StorageError::Corrupted(format!(
-            "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH}"
-        )));
-    }
+    check_tree_depth(depth)?;
     let page = mem.get_page(page_number)?;
     let node_mem = page.memory();
     match node_mem[0] {

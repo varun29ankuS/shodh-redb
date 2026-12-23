@@ -1,0 +1,17 @@
+[package]
+name = "device-check"
+description = "Checks that shodh-redb works on a device, on any flash and any processor"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+shodh-redb = { path = "../..", default-features = false }
+
+[dev-dependencies]
+embedded-storage = "0.3.1"
+shodh-redb = { path = "../..", default-features = false, features = ["embedded-storage"] }
+
+# Not a part of the main workspace, whose features would turn on std
+[workspace]

@@ -96,16 +96,20 @@ jobs:
           - name: wasm32
             args: ""
             wasm: true
-          # Cortex-M0+ has no native pointer-width atomic CAS, so it is the
-          # target that actually exercises the portable-atomic-util Arc and the
-          # critical-section CAS strategy that Cargo.toml enables for every
-          # build. wasm32 does not: it has the atomics available and selects
-          # different code. Without this entry the RP2040 support the manifest
-          # claims, and pays a per-atomic critical section for, is never
-          # compiled. See issue #374.
+          # Cortex-M0+ and RV32IMC (ESP32-C3) have no native pointer-width
+          # atomic CAS, so they are the targets that actually exercise the
+          # portable-atomic-util Arc. wasm32 does not: it has the atomics
+          # available and selects different code. The firmware chooses how to
+          # emulate CAS, so each entry makes one of the choices. Without these
+          # entries, support for such chips is never compiled. See issue #374.
           - name: thumbv6m
             args: ""
             embedded: thumbv6m-none-eabi
+            cas: critical-section
+          - name: riscv32imc
+            args: ""
+            embedded: riscv32imc-unknown-none-elf
+            cas: unsafe-assume-single-core
     steps:
       - uses: actions/checkout@v4
 
@@ -131,7 +135,7 @@ jobs:
           rustup target add ${{ matrix.embedded }}
           # Bare-metal target: lib only. There is no std, so no test harness,
           # no build scripts that assume a host, and no dev-dependencies.
-          cargo check -p shodh-redb --target ${{ matrix.embedded }} --no-default-features --lib
+          cargo check -p shodh-redb --target ${{ matrix.embedded }} --no-default-features --features embedded-storage,portable-atomic/${{ matrix.cas }} --lib
 
       - name: Compile (wasm32-unknown-unknown)
         if: ${{ matrix.wasm }}
@@ -143,6 +147,28 @@ jobs:
           $command
           $command --features std,logging,cache_metrics,compression_lz4,compression_zstd
           $command --no-default-features
+
+  # ──────────────────────────────────────────────
+  # What runs on a device: the check itself on simulated flash, without std,
+  # and the firmware for the chips that the stable toolchain supports
+  # ──────────────────────────────────────────────
+  device:
+    name: Device check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run on simulated flash
+        run: cargo test --release --locked
+        working-directory: embedded/device-check
+
+      - name: Compile the ESP32 firmware
+        run: |
+          rustup toolchain install stable --profile minimal --target riscv32imc-unknown-none-elf,riscv32imac-unknown-none-elf
+          cargo +stable check --release --locked --features esp32c3 --target riscv32imc-unknown-none-elf
+          cargo +stable check --release --locked --features esp32c6 --target riscv32imac-unknown-none-elf
+          cargo +stable check --release --locked --features esp32h2 --target riscv32imac-unknown-none-elf
+        working-directory: embedded/esp32
 
   # ──────────────────────────────────────────────
   # Test matrix: multi-platform

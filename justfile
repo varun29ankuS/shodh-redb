@@ -16,7 +16,8 @@ prepush:
     rustup target add wasm32-unknown-unknown
     cargo clippy --target wasm32-unknown-unknown --no-default-features --lib -- -Dwarnings
     rustup target add thumbv6m-none-eabi
-    RUSTFLAGS="--deny warnings" cargo check -p shodh-redb --target thumbv6m-none-eabi --no-default-features --lib
+    RUSTFLAGS="--deny warnings" cargo check -p shodh-redb --target thumbv6m-none-eabi --no-default-features --features embedded-storage,portable-atomic/critical-section --lib
+    cd embedded/device-check && cargo test --release
     RUST_BACKTRACE=1 cargo test --all --all-features
 
 build: pre

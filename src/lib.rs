@@ -107,6 +107,8 @@ pub use table::{
     Table, TableStats,
 };
 pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
+#[cfg(feature = "embedded-storage")]
+pub use tree_store::NorFlashRange;
 pub use tree_store::{
     AccessGuard, AccessGuardMut, AccessGuardMutInPlace, CompressionConfig, FlashBackend,
     FlashGeometry, FlashHardware, FlashWearStats, RawEntryGuard, RawEntryIter, Savepoint,

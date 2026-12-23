@@ -2,9 +2,13 @@ mod bad_block;
 mod ftl;
 pub mod hardware;
 mod journal;
+#[cfg(feature = "embedded-storage")]
+mod nor;
 mod wear_leveling;
 
 pub use hardware::{FlashGeometry, FlashHardware};
+#[cfg(feature = "embedded-storage")]
+pub use nor::NorFlashRange;
 
 use crate::StorageBackend;
 use crate::error::BackendError;

@@ -24,6 +24,8 @@ pub use btree_iters::{RawEntryGuard, RawEntryIter};
 pub(crate) use page_store::ReadOnlyBackend;
 #[cfg(feature = "std")]
 pub use page_store::file_backend;
+#[cfg(feature = "embedded-storage")]
+pub use page_store::flash_backend::NorFlashRange;
 pub use page_store::flash_backend::{FlashBackend, FlashGeometry, FlashHardware, FlashWearStats};
 pub use page_store::{CompressionConfig, InMemoryBackend, Savepoint};
 pub(crate) use page_store::{

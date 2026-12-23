@@ -163,6 +163,12 @@ pub(crate) struct TransactionalMemory {
     // Design: lightweight guard retained independent of CheckedBackend, which
     // may not be enabled in all configurations.
     needs_recovery: AtomicBool,
+    /// Pages are allocated that nothing refers to, because a panic prevented a
+    /// rollback. They are freed by rebuilding the allocator state, so until then
+    /// it must not be saved, and the database must not be marked as closed cleanly.
+    leaked_pages: AtomicBool,
+    /// Allocate the lowest free page rather than any
+    prefer_low_pages: AtomicBool,
     // An allocation failed for lack of space. The operation that needed it may
     // have been half done, so the transaction can only be aborted.
     out_of_space: AtomicBool,
@@ -547,6 +553,8 @@ impl TransactionalMemory {
             allocated_since_commit: Mutex::new(Default::default()),
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
+            leaked_pages: AtomicBool::new(false),
+            prefer_low_pages: AtomicBool::new(false),
             out_of_space: AtomicBool::new(false),
             reclaim_wanted: AtomicBool::new(false),
             reclaim_attempted: AtomicBool::new(false),
@@ -659,6 +667,8 @@ impl TransactionalMemory {
             allocated_since_commit: Mutex::new(Default::default()),
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
+            leaked_pages: AtomicBool::new(false),
+            prefer_low_pages: AtomicBool::new(false),
             out_of_space: AtomicBool::new(false),
             reclaim_wanted: AtomicBool::new(false),
             reclaim_attempted: AtomicBool::new(false),
@@ -858,8 +868,60 @@ impl TransactionalMemory {
         self.needs_recovery
             .store(header.recovery_required, Ordering::Release);
         self.state.lock().header = header;
+        // Non-durable commits are gone. The other slot is now the commit before
+        // the last durable one, not a later one.
+        self.read_from_secondary.store(false, Ordering::Release);
+        self.unpersisted.lock().clear();
+        self.deferred_nondurable_frees.lock().clear();
+        self.deferred_system_tree_frees.lock().clear();
+        *self.pending_blob_state.lock() = BlobCommitState::default();
 
         Ok(was_clean)
+    }
+
+    /// Whether there is a commit that readers see, but that is not durable.
+    pub(crate) fn has_pending_non_durable_commit(&self) -> bool {
+        self.read_from_secondary.load(Ordering::Acquire)
+    }
+
+    /// Whether the file has the length that belongs to the layout in memory.
+    pub(crate) fn file_len_matches_layout(&self) -> Result<bool> {
+        let state = self.state.lock();
+        let blob_region_offset = state.header.primary_slot().blob_region_offset;
+        let file_len = Self::effective_btree_file_len(&self.storage, blob_region_offset)?;
+        Ok(file_len == state.header.layout().len())
+    }
+
+    /// Whether the slot of the last durable commit is intact on the disk.
+    pub(crate) fn is_durable_slot_intact(&self) -> Result<bool> {
+        let header = self.storage.read_direct(0, DB_HEADER_SIZE)?;
+        match DatabaseHeader::from_bytes(&header) {
+            Ok((_, repair_info)) => Ok(!repair_info.primary_corrupted),
+            Err(DatabaseError::Storage(error)) => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// The data and system root of the last durable commit.
+    pub(crate) fn get_durable_roots(&self) -> [Option<BtreeHeader>; 2] {
+        let state = self.state.lock();
+        let slot = state.header.primary_slot();
+        [slot.user_root, slot.system_root]
+    }
+
+    /// Free the pages that were kept for readers. There must be none left.
+    pub(crate) fn free_deferred_pages(&self) -> Result {
+        let pages = core::mem::take(&mut *self.deferred_nondurable_frees.lock());
+        for page in pages {
+            if self.unpersisted(page) {
+                self.free(page, &mut PageTrackerPolicy::Ignore)?;
+            }
+        }
+        let pages = core::mem::take(&mut *self.deferred_system_tree_frees.lock());
+        for page in pages {
+            self.free(page, &mut PageTrackerPolicy::Ignore)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn begin_writable(&self) -> Result {
@@ -894,6 +956,25 @@ impl TransactionalMemory {
     /// will fail with `RecoveryRequired` until the database is repaired.
     pub(crate) fn mark_needs_recovery(&self) {
         self.needs_recovery.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_leaked_pages(&self) {
+        self.leaked_pages.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_leaked_pages(&self) -> bool {
+        self.leaked_pages.load(Ordering::Acquire)
+    }
+
+    /// To be called when the allocator state has been rebuilt.
+    pub(crate) fn clear_leaked_pages(&self) {
+        self.leaked_pages.store(false, Ordering::Release);
+    }
+
+    /// Makes allocations use the lowest free pages, so that the end of the file
+    /// stays free and can be cut off.
+    pub(crate) fn set_prefer_low_pages(&self, enabled: bool) {
+        self.prefer_low_pages.store(enabled, Ordering::Release);
     }
 
     /// `(discarded_transaction_id, recovered_transaction_id)` when a commit slot
@@ -2381,7 +2462,13 @@ impl TransactionalMemory {
 
         // Growing the file overwrites the EOF mirror; the next commit will rewrite it.
         self.eof_mirror_size.store(0, Ordering::Release);
-        let result = self.storage.resize(file_target);
+        // The layout in the header applies to both commit slots. If it reached the
+        // disk before the new length, a crash would leave a file that is shorter
+        // than its layout, and not even the previous commit could be opened.
+        let result = self
+            .storage
+            .resize(file_target)
+            .and_then(|()| self.storage.sync_file());
         if result.is_err() {
             self.mark_needs_recovery();
             return result;
@@ -2397,7 +2484,8 @@ impl TransactionalMemory {
         allocation_size: usize,
         allocated: &mut PageTrackerPolicy,
     ) -> Result<PageMut> {
-        let result = self.allocate_helper(allocation_size, false, true);
+        let lowest = self.prefer_low_pages.load(Ordering::Acquire);
+        let result = self.allocate_helper(allocation_size, lowest, true);
         if let Ok(ref page) = result {
             allocated.insert(page.get_page_number());
         }
@@ -2459,6 +2547,13 @@ impl TransactionalMemory {
     }
 
     pub(crate) fn close(&self) -> Result {
+        // The backend has to be closed even if writing the header fails
+        let shutdown_result = self.write_shutdown_header();
+        let close_result = self.storage.close();
+        shutdown_result.and(close_result)
+    }
+
+    fn write_shutdown_header(&self) -> Result {
         let is_panicking = {
             #[cfg(feature = "std")]
             {
@@ -2469,7 +2564,8 @@ impl TransactionalMemory {
                 false
             }
         };
-        if !self.needs_recovery.load(Ordering::Acquire) && !is_panicking {
+        if !self.needs_recovery.load(Ordering::Acquire) && !self.has_leaked_pages() && !is_panicking
+        {
             let mut state = self.state.lock();
             if self.storage.flush().is_ok() {
                 state.header.recovery_required = false;
@@ -2477,8 +2573,6 @@ impl TransactionalMemory {
                 self.storage.flush()?;
             }
         }
-
-        self.storage.close()?;
 
         Ok(())
     }

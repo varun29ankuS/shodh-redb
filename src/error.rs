@@ -511,6 +511,19 @@ impl Display for StorageError {
 impl std::error::Error for StorageError {}
 
 impl StorageError {
+    /// Whether the data that was read is damaged, as opposed to a failure to read it.
+    pub(crate) fn is_corruption(&self) -> bool {
+        matches!(
+            self,
+            StorageError::Corrupted(_)
+                | StorageError::FormatError { .. }
+                | StorageError::PageCorrupted { .. }
+                | StorageError::InvalidPageType { .. }
+                | StorageError::InvalidChildRef { .. }
+                | StorageError::InvalidEntryIndex { .. }
+        )
+    }
+
     pub(crate) fn invalid_page_type(page: PageNumber, found: u8) -> Self {
         StorageError::InvalidPageType {
             page_region: page.region,
@@ -987,12 +1000,19 @@ impl std::error::Error for TransactionError {}
 pub enum CommitError {
     /// Error from underlying storage
     Storage(StorageError),
+    /// A panic interrupted a change to a table in this transaction, or one of
+    /// its tables was leaked, for example with `mem::forget()`. Committing it
+    /// could corrupt the database.
+    TransactionPoisoned,
 }
 
 impl CommitError {
     pub(crate) fn into_storage_error(self) -> StorageError {
         match self {
             CommitError::Storage(storage) => storage,
+            CommitError::TransactionPoisoned => {
+                StorageError::Internal("transaction was poisoned by a panic".into())
+            }
         }
     }
 }
@@ -1001,6 +1021,7 @@ impl From<CommitError> for Error {
     fn from(err: CommitError) -> Error {
         match err {
             CommitError::Storage(storage) => storage.into(),
+            CommitError::TransactionPoisoned => Error::TransactionPoisoned,
         }
     }
 }
@@ -1015,6 +1036,9 @@ impl Display for CommitError {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
             CommitError::Storage(storage) => storage.fmt(f),
+            CommitError::TransactionPoisoned => {
+                write!(f, "Transaction was poisoned by a panic")
+            }
         }
     }
 }
@@ -1043,6 +1067,9 @@ pub enum Error {
     EphemeralSavepointExists,
     /// A transaction is still in-progress
     TransactionInProgress,
+    /// A panic interrupted a change to a table in the transaction, or one of
+    /// its tables was leaked, so it cannot be committed
+    TransactionPoisoned,
     /// The Database is corrupted
     Corrupted(String),
     /// An internal invariant was violated, indicating a bug in the database engine.
@@ -1469,6 +1496,9 @@ impl Display for Error {
                     f,
                     "Ephemeral savepoint exists. Operation cannot be performed."
                 )
+            }
+            Error::TransactionPoisoned => {
+                write!(f, "Transaction was poisoned by a panic")
             }
             Error::TransactionInProgress => {
                 write!(

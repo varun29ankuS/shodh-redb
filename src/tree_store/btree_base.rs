@@ -4,7 +4,7 @@ use crate::tree_store::page_store::compression::{
     CompressionConfig, compress_value, decompress_value,
 };
 use crate::tree_store::page_store::{Page, PageImpl, PageMut, TransactionalMemory, xxh3_checksum};
-use crate::tree_store::{PageNumber, PageTrackerPolicy};
+use crate::tree_store::{MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageNumber, PageTrackerPolicy};
 use crate::types::{Key, MutInPlaceValue, Value};
 use crate::{Result, StorageError};
 use alloc::borrow::Cow;
@@ -44,6 +44,37 @@ pub(super) fn leaf_checksum<T: Page>(
     } else {
         Ok(xxh3_checksum(&page.memory()[..end]))
     }
+}
+
+/// Whether the checksum of a leaf is `expected`.
+///
+/// Versions up to 0.6 calculated the checksums of the system tables of a
+/// compressed database as if the size of their values varied, although only user
+/// tables are compressed. That covers a part of the page which depends on its
+/// content. A leaf keeps such a checksum until it is changed, so accept it.
+pub(super) fn is_leaf_intact<T: Page>(
+    page: &T,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+    expected: Checksum,
+    mem: &TransactionalMemory,
+) -> Result<bool> {
+    let checksum = leaf_checksum(page, fixed_key_size, fixed_value_size);
+    if checksum
+        .as_ref()
+        .is_ok_and(|checksum| *checksum == expected)
+    {
+        return Ok(true);
+    }
+    // The values of user tables have no fixed size, and those of the subtrees of
+    // a multimap have none at all
+    if mem.compression().is_enabled()
+        && fixed_value_size.is_some_and(|size| size > 0)
+        && leaf_checksum(page, fixed_key_size, None).is_ok_and(|checksum| checksum == expected)
+    {
+        return Ok(true);
+    }
+    checksum.map(|_| false)
 }
 
 pub(super) fn branch_checksum<T: Page>(
@@ -400,6 +431,48 @@ impl<V: Value + 'static> Drop for AccessGuard<'_, V> {
     }
 }
 
+/// Pages have no lengths for types of a fixed width, so bytes of another length
+/// would overwrite the entries next to them.
+fn check_width<T: Value>(len: usize) -> Result {
+    match T::fixed_width() {
+        Some(width) if width != len => Err(StorageError::invalid_config(format!(
+            "{} has a fixed width of {width} bytes, but was encoded as {len} bytes",
+            T::type_name().name()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// To be called before writing an entry.
+pub(crate) fn check_entry_lengths<K: Value, V: Value>(key_len: usize, value_len: usize) -> Result {
+    if value_len > MAX_VALUE_LENGTH {
+        return Err(StorageError::ValueTooLarge(value_len));
+    }
+    if key_len > MAX_VALUE_LENGTH {
+        return Err(StorageError::ValueTooLarge(key_len));
+    }
+    if value_len + key_len > MAX_PAIR_LENGTH {
+        return Err(StorageError::ValueTooLarge(value_len + key_len));
+    }
+    check_width::<K>(key_len)?;
+    check_width::<V>(value_len)
+}
+
+/// Mutable access to a value, returned by [`Table::get_mut`](crate::Table::get_mut).
+///
+/// It cannot be kept when the table is closed:
+///
+/// ```compile_fail,E0505
+/// # use shodh_redb::{Database, TableDefinition, backends::InMemoryBackend};
+/// const TABLE: TableDefinition<u64, u64> = TableDefinition::new("table");
+/// # let db = Database::builder().create_with_backend(InMemoryBackend::new()).unwrap();
+/// let txn = db.begin_write().unwrap();
+/// let mut table = txn.open_table(TABLE).unwrap();
+/// table.insert(1, 1).unwrap();
+/// let mut value = table.get_mut(1).unwrap().unwrap();
+/// value.insert(2).unwrap();
+/// drop(table);
+/// ```
 pub struct AccessGuardMut<'a, V: Value + 'static> {
     page: PageMut,
     offset: usize,
@@ -414,6 +487,12 @@ pub struct AccessGuardMut<'a, V: Value + 'static> {
     compression: CompressionConfig,
     decompressed_value: Option<Box<[u8]>>,
     _value_type: PhantomData<V>,
+}
+
+// The guard writes to a page of the table, so it must not outlive the table. With
+// this, code that commits while there still is a guard does not compile.
+impl<V: Value + 'static> Drop for AccessGuardMut<'_, V> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
@@ -498,6 +577,7 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
     /// Replace the stored value
     pub fn insert<'v>(&mut self, value: impl Borrow<V::SelfType<'v>>) -> Result<()> {
         let raw_value_bytes = V::as_bytes(value.borrow());
+        check_width::<V>(raw_value_bytes.as_ref().len())?;
         let stored_value = if self.compression.is_enabled() {
             compress_value(raw_value_bytes.as_ref(), self.compression)
         } else {
@@ -603,6 +683,11 @@ pub struct AccessGuardMutInPlace<'a, V: Value + 'static> {
     _value_type: PhantomData<V>,
     // Used so that logical references into a Table respect the appropriate lifetime
     _lifetime: PhantomData<&'a ()>,
+}
+
+// See `AccessGuardMut`
+impl<V: Value + 'static> Drop for AccessGuardMutInPlace<'_, V> {
+    fn drop(&mut self) {}
 }
 
 impl<V: Value + 'static> AccessGuardMutInPlace<'_, V> {
@@ -999,7 +1084,9 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
             self.pairs.len(),
             self.total_key_bytes + self.total_value_bytes,
         );
-        required_size > self.mem.get_page_size() && self.pairs.len() > 1
+        // The number of pairs is stored as a u16
+        let too_many_pairs = self.pairs.len() > usize::from(u16::MAX);
+        (required_size > self.mem.get_page_size() || too_many_pairs) && self.pairs.len() > 1
     }
 
     pub(super) fn build_split(self) -> Result<(PageMut, &'a [u8], PageMut)> {
@@ -1014,6 +1101,22 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
             if first_split_key_bytes + first_split_value_bytes >= total_size / 2 {
                 break;
             }
+        }
+
+        // The number of pairs is stored as a u16. The division by size can give one
+        // page more, for example if one has a huge value, and the other tiny ones.
+        let max_pairs = usize::from(u16::MAX);
+        if self.pairs.len() > 2 * max_pairs {
+            return Err(StorageError::Internal(format!(
+                "cannot split {} pairs into two pages",
+                self.pairs.len()
+            )));
+        }
+        let clamped = division.clamp(self.pairs.len().saturating_sub(max_pairs), max_pairs);
+        if clamped != division {
+            division = clamped;
+            first_split_key_bytes = self.pairs[..division].iter().map(|(k, _)| k.len()).sum();
+            first_split_value_bytes = self.pairs[..division].iter().map(|(_, v)| v.len()).sum();
         }
 
         let required_size =
@@ -1298,11 +1401,14 @@ impl<'b> LeafMutator<'b> {
             let required_delta = isize::try_from(new_key.len() + new_value.len()).unwrap_or(0)
                 - isize::try_from(accessor.length_of_pairs(position, position + 1)).unwrap_or(0);
             required_delta <= isize::try_from(remaining).unwrap_or(0)
+                && Self::offsets_fit(accessor.total_length(), required_delta)
         } else {
+            // The number of pairs is stored as a u16. Appending small ones to a
+            // large page can reach that.
+            if accessor.num_pairs() >= usize::from(u16::MAX) {
+                return false;
+            }
             // If this is a large page, only allow in-place appending to avoid write amplification
-            //
-            // Note: this check is also required to avoid inserting an unbounded number of small values
-            // into a large page, which could result in overflowing a u16 which is the maximum number of entries per leaf
             if page.get_page_number().page_order > 0 && position < accessor.num_pairs() {
                 return false;
             }
@@ -1315,7 +1421,16 @@ impl<'b> LeafMutator<'b> {
                 required_delta += size_of::<u32>();
             }
             required_delta <= remaining
+                && isize::try_from(required_delta)
+                    .is_ok_and(|delta| Self::offsets_fit(accessor.total_length(), delta))
         }
+    }
+
+    /// Offsets are stored as a u32, while a page can have 4GiB.
+    fn offsets_fit(total_length: usize, delta: isize) -> bool {
+        total_length
+            .checked_add_signed(delta)
+            .is_some_and(|length| u32::try_from(length).is_ok())
     }
 
     // Insert the given key, value pair at index i and shift all following pairs to the right
@@ -1960,7 +2075,9 @@ impl<'a, 'b> BranchBuilder<'a, 'b> {
             self.total_key_bytes,
             self.fixed_key_size,
         );
-        size > self.mem.get_page_size() && self.keys.len() >= 3
+        // The number of keys is stored as a u16
+        let too_many_keys = self.keys.len() > usize::from(u16::MAX);
+        (size > self.mem.get_page_size() || too_many_keys) && self.keys.len() >= 3
     }
 
     pub(super) fn build_split(self) -> Result<(PageMut, &'a [u8], PageMut)> {
@@ -2202,5 +2319,98 @@ impl<'b> BranchMutator<'b> {
             8 + size_of::<Checksum>() * (self.num_keys() + 1) + PageNumber::serialized_size() * i;
         self.page[offset..(offset + PageNumber::serialized_size())]
             .copy_from_slice(&page_number.to_le_bytes());
+    }
+}
+
+// Adapted from redb, https://github.com/cberner/redb
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReadVerification;
+    use crate::backends::InMemoryBackend;
+    use crate::tree_store::PAGE_SIZE;
+    use alloc::vec;
+
+    const MAX_PAIRS: usize = u16::MAX as usize;
+    const KEY_SIZE: Option<usize> = Some(8);
+
+    fn memory() -> TransactionalMemory {
+        let mem = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            0,
+            false,
+            CompressionConfig::None,
+            None,
+            ReadVerification::None,
+            None,
+        )
+        .unwrap();
+        mem.begin_repair().unwrap();
+        mem
+    }
+
+    fn keys(count: usize) -> Vec<[u8; 8]> {
+        (0..count as u64).map(u64::to_le_bytes).collect()
+    }
+
+    fn has_space_for_one_more(page: &PageMut, pairs: usize) -> bool {
+        LeafMutator::sufficient_insert_inplace_space(
+            page,
+            pairs,
+            false,
+            KEY_SIZE,
+            None,
+            &(pairs as u64).to_le_bytes(),
+            &[],
+        )
+    }
+
+    // The number of pairs is stored as a u16, so it limits a large page that
+    // still has space
+    #[test]
+    fn number_of_pairs_limits_inserting_in_place() {
+        let mem = memory();
+        let allocated = Mutex::new(PageTrackerPolicy::new_tracking());
+        for (pairs, expected) in [(MAX_PAIRS - 1, true), (MAX_PAIRS, false)] {
+            let keys = keys(pairs);
+            let mut builder = LeafBuilder::new(&mem, &allocated, pairs, KEY_SIZE, None);
+            for key in &keys {
+                builder.push(key, &[]);
+            }
+            let page = builder.build().unwrap();
+            let accessor = LeafAccessor::new(page.memory(), KEY_SIZE, None).unwrap();
+            assert_eq!(accessor.num_pairs(), pairs);
+            assert!(page.memory().len() - accessor.total_length() > 100);
+            assert_eq!(has_space_for_one_more(&page, pairs), expected);
+        }
+    }
+
+    // The division by size puts nearly all pairs in one half if one value is huge
+    #[test]
+    fn number_of_pairs_limits_both_halves_of_a_split() {
+        let mem = memory();
+        let allocated = Mutex::new(PageTrackerPolicy::new_tracking());
+        let pairs = MAX_PAIRS + 2;
+        let keys = keys(pairs);
+        let huge = vec![0; 2 * 1024 * 1024];
+        for huge_index in [0, pairs - 1] {
+            let mut builder = LeafBuilder::new(&mem, &allocated, pairs, KEY_SIZE, None);
+            for (i, key) in keys.iter().enumerate() {
+                builder.push(key, if i == huge_index { &huge } else { &[] });
+            }
+            assert!(builder.should_split());
+            let (first, _, second) = builder.build_split().unwrap();
+            let count = |page: &PageMut| {
+                LeafAccessor::new(page.memory(), KEY_SIZE, None)
+                    .unwrap()
+                    .num_pairs()
+            };
+            assert_eq!(count(&first) + count(&second), pairs);
+            assert!(count(&first) <= MAX_PAIRS && count(&second) <= MAX_PAIRS);
+        }
     }
 }

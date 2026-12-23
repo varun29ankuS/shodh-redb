@@ -38,7 +38,7 @@ use crate::compat::Arc;
 use crate::db::TransactionGuard;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, branch_checksum, leaf_checksum, validate_tree_page,
+    LeafAccessor, branch_checksum, is_leaf_intact, leaf_checksum, validate_tree_page,
 };
 use crate::tree_store::btree_iters::BtreeExtractIf;
 use crate::tree_store::btree_mutator::MutateHelper;
@@ -1170,6 +1170,17 @@ impl RawBtree {
         }
     }
 
+    fn is_leaf_intact(&self, page: &PageImpl, expected: Checksum) -> bool {
+        is_leaf_intact(
+            page,
+            self.fixed_key_size,
+            self.fixed_value_size,
+            expected,
+            &self.mem,
+        )
+        .unwrap_or(false)
+    }
+
     pub(crate) fn get_root(&self) -> Option<BtreeHeader> {
         self.root
     }
@@ -1229,15 +1240,7 @@ impl RawBtree {
         let node_mem = page.memory();
         Ok(match node_mem[0] {
             LEAF if !verify_leaves => true,
-            LEAF => {
-                if let Ok(computed) =
-                    leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size)
-                {
-                    expected_checksum == computed
-                } else {
-                    false
-                }
-            }
+            LEAF => self.is_leaf_intact(&page, expected_checksum),
             BRANCH => {
                 if let Ok(computed) = branch_checksum(&page, self.fixed_key_size) {
                     if expected_checksum != computed {
@@ -1304,14 +1307,7 @@ impl RawBtree {
 
         match node_mem[0] {
             LEAF => {
-                let valid = if let Ok(computed) =
-                    leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size)
-                {
-                    expected_checksum == computed
-                } else {
-                    false
-                };
-                if !valid {
+                if !self.is_leaf_intact(&page, expected_checksum) {
                     corruptions.push(CorruptPageInfo {
                         page_number: u64::from_le_bytes(page_number.to_le_bytes()),
                         table_name: None,
@@ -1588,16 +1584,22 @@ impl<K: Key, V: Value> Btree<K, V> {
             return Ok(());
         }
         let node_mem = page.memory();
-        let computed = match node_mem[0] {
-            LEAF => leaf_checksum(page, K::fixed_width(), self.value_width())?,
-            BRANCH => branch_checksum(page, K::fixed_width())?,
+        let intact = match node_mem[0] {
+            LEAF => is_leaf_intact(
+                page,
+                K::fixed_width(),
+                self.value_width(),
+                expected_checksum,
+                &self.mem,
+            )?,
+            BRANCH => branch_checksum(page, K::fixed_width())? == expected_checksum,
             _ => {
                 return Err(crate::StorageError::Corrupted(alloc::string::String::from(
                     "Read verification: unknown page type",
                 )));
             }
         };
-        if computed != expected_checksum {
+        if !intact {
             self.mem.on_verification_failure(page.get_page_number())?;
         }
         Ok(())

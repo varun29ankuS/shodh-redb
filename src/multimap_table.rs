@@ -6,13 +6,13 @@ use crate::db::CorruptPageInfo;
 use crate::db::TransactionGuard;
 use crate::multimap_table::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::sealed::Sealed;
-use crate::table::{ReadableTableMetadata, TableStats};
+use crate::table::{PanicGuard, ReadableTableMetadata, TableStats};
 use crate::tree_store::{
     AllPageNumbersBtreeIter, BRANCH, BranchAccessor, BranchMutator, Btree, BtreeHeader, BtreeMut,
     BtreeRangeIter, BtreeStats, Checksum, DEFERRED, LEAF, LeafAccessor, LeafMutator,
-    MAX_PAIR_LENGTH, MAX_TREE_DEPTH, MAX_VALUE_LENGTH, Page, PageHint, PageNumber, PagePath,
-    PageTrackerPolicy, RawBtree, RawLeafBuilder, TransactionalMemory, UntypedBtree,
-    UntypedBtreeMut, btree_stats, decompress_value, store_uncompressed,
+    MAX_TREE_DEPTH, Page, PageHint, PageNumber, PagePath, PageTrackerPolicy, RawBtree,
+    RawLeafBuilder, TransactionalMemory, UntypedBtree, UntypedBtreeMut, btree_stats,
+    check_entry_lengths, decompress_value, store_uncompressed,
 };
 use crate::types::{Key, TypeName, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
@@ -1278,18 +1278,21 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<bool> {
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.insert_inner(key, value);
+        guard.disarm();
+        result
+    }
+
+    fn insert_inner<'k, 'v>(
+        &mut self,
+        key: impl Borrow<K::SelfType<'k>>,
+        value: impl Borrow<V::SelfType<'v>>,
+    ) -> Result<bool> {
         let value_bytes = V::as_bytes(value.borrow());
         let value_bytes_ref = value_bytes.as_ref();
-        if value_bytes_ref.len() > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_bytes_ref.len()));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_bytes_ref.len() + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_bytes_ref.len() + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_bytes_ref.len())?;
         // Values are the keys of a per-key subtree. Both are checked here
         // because the conversion below allocates before it inserts.
         self.mem.check_pair_fits_region(value_bytes_ref.len(), 0)?;
@@ -1327,7 +1330,10 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         <() as Value>::fixed_width(),
                     );
 
-                    if required_inline_bytes < self.mem.get_page_size() / 2 {
+                    if required_inline_bytes < self.mem.get_page_size() / 2
+                        // The number of values is stored as a u16
+                        && u16::try_from(new_pairs).is_ok()
+                    {
                         let mut data = vec![0; required_inline_bytes];
                         let mut builder = RawLeafBuilder::new(
                             &mut data,
@@ -1477,6 +1483,17 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     ///
     /// Returns `true` if the key-value pair was present
     pub fn remove<'k, 'v>(
+        &mut self,
+        key: impl Borrow<K::SelfType<'k>>,
+        value: impl Borrow<V::SelfType<'v>>,
+    ) -> Result<bool> {
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.remove_inner(key, value);
+        guard.disarm();
+        result
+    }
+
+    fn remove_inner<'k, 'v>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
@@ -1677,6 +1694,16 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     ///
     /// Returns an iterator over the removed values. Values are in ascending order.
     pub fn remove_all<'a>(
+        &mut self,
+        key: impl Borrow<K::SelfType<'a>>,
+    ) -> Result<MultimapValue<'_, V>> {
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.remove_all_inner(key);
+        guard.disarm();
+        result
+    }
+
+    fn remove_all_inner<'a>(
         &mut self,
         key: impl Borrow<K::SelfType<'a>>,
     ) -> Result<MultimapValue<'_, V>> {

@@ -96,6 +96,8 @@ struct State {
     next_transaction_id: TransactionId,
     live_write_transaction: Option<TransactionId>,
     valid_savepoints: BTreeMap<SavepointId, TransactionId>,
+    /// Those of `valid_savepoints` that are persistent
+    persistent_savepoints: BTreeSet<SavepointId>,
     // Non-durable commits that are still in-memory, and waiting for a durable commit to get flushed
     // We need to make sure that the freed-table does not get processed for these, since they are not durable yet
     // Therefore, we hold a read transaction on their nearest durable ancestor
@@ -121,6 +123,7 @@ impl TransactionTracker {
                 next_transaction_id,
                 live_write_transaction: None,
                 valid_savepoints: Default::default(),
+                persistent_savepoints: Default::default(),
                 pending_non_durable_commits: Default::default(),
                 unprocessed_freed_non_durable_commits: Default::default(),
             }),
@@ -342,7 +345,26 @@ impl TransactionTracker {
         state
             .valid_savepoints
             .insert(savepoint.get_id(), savepoint.get_transaction_id());
+        state.persistent_savepoints.insert(savepoint.get_id());
         Ok(())
+    }
+
+    /// Records that a savepoint, which is already registered, is persistent.
+    pub(crate) fn mark_savepoint_persistent(&self, id: SavepointId) -> Result {
+        #[cfg(feature = "std")]
+        let mut state = self.state.lock()?;
+        #[cfg(not(feature = "std"))]
+        let mut state = self.state.lock();
+        state.persistent_savepoints.insert(id);
+        Ok(())
+    }
+
+    pub(crate) fn any_persistent_savepoint_exists(&self) -> Result<bool> {
+        #[cfg(feature = "std")]
+        let state = self.state.lock()?;
+        #[cfg(not(feature = "std"))]
+        let state = self.state.lock();
+        Ok(!state.persistent_savepoints.is_empty())
     }
 
     pub(crate) fn register_read_transaction(
@@ -478,6 +500,7 @@ impl TransactionTracker {
             #[cfg(not(feature = "std"))]
             let mut state = self.state.lock();
             state.valid_savepoints.remove(&savepoint);
+            state.persistent_savepoints.remove(&savepoint);
         }
         self.deallocate_read_transaction(transaction)
     }
@@ -490,12 +513,33 @@ impl TransactionTracker {
         Ok(state.valid_savepoints.contains_key(&id))
     }
 
-    pub(crate) fn invalidate_savepoints_after(&self, id: SavepointId) -> Result {
+    pub(crate) fn savepoints_after(&self, id: SavepointId) -> Result<Vec<SavepointId>> {
+        #[cfg(feature = "std")]
+        let state = self.state.lock()?;
+        #[cfg(not(feature = "std"))]
+        let state = self.state.lock();
+        Ok(state
+            .valid_savepoints
+            .keys()
+            .copied()
+            .filter(|x| *x > id)
+            .collect())
+    }
+
+    /// Makes these savepoints unusable. Their read references are released when
+    /// the savepoints are dropped or deleted.
+    pub(crate) fn invalidate_savepoints(
+        &self,
+        savepoints: impl IntoIterator<Item = SavepointId>,
+    ) -> Result {
         #[cfg(feature = "std")]
         let mut state = self.state.lock()?;
         #[cfg(not(feature = "std"))]
         let mut state = self.state.lock();
-        state.valid_savepoints.retain(|x, _| *x <= id);
+        for id in savepoints {
+            state.valid_savepoints.remove(&id);
+            state.persistent_savepoints.remove(&id);
+        }
         Ok(())
     }
 

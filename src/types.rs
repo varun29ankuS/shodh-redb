@@ -18,6 +18,8 @@ enum TypeClassification {
     // Used by variable width tuple encoding in version 3.0 and newer. This differentiates the encoding
     // from the old encoding used previously
     Internal2,
+    // Used by composite types since version 0.7, as in redb 4.2 and newer
+    Internal3,
 }
 
 impl TypeClassification {
@@ -26,6 +28,7 @@ impl TypeClassification {
             TypeClassification::Internal => 1,
             TypeClassification::UserDefined => 2,
             TypeClassification::Internal2 => 3,
+            TypeClassification::Internal3 => 4,
         }
     }
 
@@ -34,6 +37,7 @@ impl TypeClassification {
             1 => Ok(TypeClassification::Internal),
             2 => Ok(TypeClassification::UserDefined),
             3 => Ok(TypeClassification::Internal2),
+            4 => Ok(TypeClassification::Internal3),
             _ => Err(crate::StorageError::Corrupted(format!(
                 "invalid TypeClassification byte: {value}"
             ))),
@@ -41,11 +45,24 @@ impl TypeClassification {
     }
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct TypeName {
     classification: TypeClassification,
     name: String,
+    // Never stored. For a composite, such as `Option` or a tuple, this is the
+    // classification that versions before 0.7 stored, whose tables must still
+    // open. It does not tell a user-defined type from a built-in one.
+    legacy_classification: Option<TypeClassification>,
 }
+
+// Two names are equal if the same bytes are stored for them
+impl PartialEq for TypeName {
+    fn eq(&self, other: &Self) -> bool {
+        self.classification == other.classification && self.name == other.name
+    }
+}
+
+impl Eq for TypeName {}
 
 impl TypeName {
     /// It is recommended that `name` be prefixed with the crate name to minimize the chance of
@@ -54,6 +71,7 @@ impl TypeName {
         Self {
             classification: TypeClassification::UserDefined,
             name: name.to_string(),
+            legacy_classification: None,
         }
     }
 
@@ -61,6 +79,7 @@ impl TypeName {
         Self {
             classification: TypeClassification::Internal,
             name: name.to_string(),
+            legacy_classification: None,
         }
     }
 
@@ -68,6 +87,7 @@ impl TypeName {
         Self {
             classification: TypeClassification::Internal2,
             name: name.to_string(),
+            legacy_classification: None,
         }
     }
 
@@ -83,6 +103,7 @@ impl TypeName {
             return Self {
                 classification: TypeClassification::UserDefined,
                 name: alloc::string::String::from("<empty>"),
+                legacy_classification: None,
             };
         }
         let classification =
@@ -94,11 +115,36 @@ impl TypeName {
         Self {
             classification,
             name,
+            legacy_classification: None,
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn is_user_defined(&self) -> bool {
+        self.classification == TypeClassification::UserDefined
+    }
+
+    // The name of a composite consists of the names of its parts, which do not
+    // say whether they are user-defined. Without telling them apart,
+    // `Option<u32>` would match `Option<T>` for a user-defined `T` named "u32".
+    pub(crate) fn into_composite(mut self, any_user_defined: bool) -> Self {
+        let classification = if any_user_defined {
+            TypeClassification::UserDefined
+        } else {
+            TypeClassification::Internal3
+        };
+        self.legacy_classification = Some(self.classification);
+        self.classification = classification;
+        self
+    }
+
+    // Whether a version before 0.7 stored `stored` for this type
+    pub(crate) fn matches_legacy(&self, stored: &TypeName) -> bool {
+        self.legacy_classification.as_ref() == Some(&stored.classification)
+            && self.name == stored.name
     }
 }
 
@@ -309,7 +355,9 @@ impl<T: Value> Value for Option<T> {
     }
 
     fn type_name() -> TypeName {
-        TypeName::internal(&format!("Option<{}>", T::type_name().name()))
+        let inner = T::type_name();
+        TypeName::internal(&format!("Option<{}>", inner.name()))
+            .into_composite(inner.is_user_defined())
     }
 }
 
@@ -404,7 +452,7 @@ impl<const N: usize> Value for &[u8; N] {
     }
 
     fn type_name() -> TypeName {
-        TypeName::internal(&format!("[u8;{N}]"))
+        TypeName::internal(&format!("[u8;{N}]")).into_composite(false)
     }
 }
 
@@ -497,7 +545,9 @@ impl<const N: usize, T: Value> Value for [T; N] {
     fn type_name() -> TypeName {
         // Uses the same type name as [T;N] so that tables are compatible with [u8;N] and &[u8;N] types
         // This requires that the binary encoding be the same
-        TypeName::internal(&format!("[{};{N}]", T::type_name().name()))
+        let inner = T::type_name();
+        TypeName::internal(&format!("[{};{N}]", inner.name()))
+            .into_composite(inner.is_user_defined())
     }
 }
 

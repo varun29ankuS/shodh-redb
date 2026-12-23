@@ -113,7 +113,9 @@ impl<V: Value> Value for TtlValueOf<V> {
     }
 
     fn type_name() -> TypeName {
-        TypeName::internal(&format!("ttl::{}", V::type_name().name()))
+        let inner = V::type_name();
+        TypeName::internal(&format!("ttl::{}", inner.name()))
+            .into_composite(inner.is_user_defined())
     }
 }
 

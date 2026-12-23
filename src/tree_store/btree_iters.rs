@@ -2,7 +2,7 @@ use crate::compat::Arc;
 use crate::compat::Mutex;
 use crate::tree_store::btree::check_tree_depth;
 use crate::tree_store::btree_base::{
-    BRANCH, BranchAccessor, Checksum, DEFERRED, LEAF, LeafAccessor, branch_checksum, leaf_checksum,
+    BRANCH, BranchAccessor, Checksum, DEFERRED, LEAF, LeafAccessor, branch_checksum, is_leaf_intact,
 };
 use crate::tree_store::btree_iters::RangeIterState::{Internal, Leaf};
 use crate::tree_store::btree_mutator::MutateHelper;
@@ -93,9 +93,15 @@ impl RangeIterState {
                     && let Some(expected) = accessor.child_checksum(child)
                     && expected != DEFERRED
                 {
-                    let computed = match child_page.memory()[0] {
-                        LEAF => leaf_checksum(&child_page, fixed_key_size, fixed_value_size)?,
-                        BRANCH => branch_checksum(&child_page, fixed_key_size)?,
+                    let intact = match child_page.memory()[0] {
+                        LEAF => is_leaf_intact(
+                            &child_page,
+                            fixed_key_size,
+                            fixed_value_size,
+                            expected,
+                            &manager,
+                        )?,
+                        BRANCH => branch_checksum(&child_page, fixed_key_size)? == expected,
                         _ => {
                             return Err(StorageError::page_corrupted(
                                 child_page_num,
@@ -103,7 +109,7 @@ impl RangeIterState {
                             ));
                         }
                     };
-                    if computed != expected {
+                    if !intact {
                         manager.on_verification_failure(child_page_num)?;
                     }
                 }
@@ -862,9 +868,9 @@ fn maybe_verify_iter_page(
         && expected != DEFERRED
         && manager.should_verify_read()
     {
-        let computed = match page.memory()[0] {
-            LEAF => leaf_checksum(page, fixed_key_size, fixed_value_size)?,
-            BRANCH => branch_checksum(page, fixed_key_size)?,
+        let intact = match page.memory()[0] {
+            LEAF => is_leaf_intact(page, fixed_key_size, fixed_value_size, expected, manager)?,
+            BRANCH => branch_checksum(page, fixed_key_size)? == expected,
             _ => {
                 return Err(StorageError::page_corrupted(
                     page.get_page_number(),
@@ -872,7 +878,7 @@ fn maybe_verify_iter_page(
                 ));
             }
         };
-        if computed != expected {
+        if !intact {
             manager.on_verification_failure(page.get_page_number())?;
         }
     }

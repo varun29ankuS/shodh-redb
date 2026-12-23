@@ -384,3 +384,72 @@ fn tuple_types() {
         assert_eq!(bytes, expected_bytes);
     }
 }
+
+/// A user-defined type with the name of a built-in one
+#[derive(Debug)]
+struct NamedLikeU32;
+
+impl shodh_redb::Value for NamedLikeU32 {
+    type SelfType<'a> = u32;
+    type AsBytes<'a> = [u8; 4];
+
+    fn fixed_width() -> Option<usize> {
+        Some(4)
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> u32
+    where
+        Self: 'a,
+    {
+        u32::from_le_bytes(data.try_into().unwrap())
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a u32) -> [u8; 4]
+    where
+        Self: 'b,
+    {
+        value.to_le_bytes()
+    }
+
+    fn type_name() -> shodh_redb::TypeName {
+        shodh_redb::TypeName::new("u32")
+    }
+}
+
+/// Create a table with a value of type `V`, then try to open it as `Other`.
+fn assert_types_differ<V: shodh_redb::Value + 'static, Other: shodh_redb::Value + 'static>(
+    value: V::SelfType<'_>,
+) {
+    let file = create_tempfile();
+    let db = shodh_redb::Database::create(file.path()).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let definition: shodh_redb::TableDefinition<u64, V> =
+            shodh_redb::TableDefinition::new("table");
+        txn.open_table(definition)
+            .unwrap()
+            .insert(1, value)
+            .unwrap();
+        txn.open_table(definition).unwrap();
+        let other: shodh_redb::TableDefinition<u64, Other> =
+            shodh_redb::TableDefinition::new("table");
+        assert!(matches!(
+            txn.open_table(other),
+            Err(TableError::TableTypeMismatch { .. })
+        ));
+    }
+    txn.commit().unwrap();
+}
+
+#[test]
+fn composites_of_built_in_and_user_types_differ() {
+    assert_types_differ::<Option<u32>, Option<NamedLikeU32>>(Some(1));
+    assert_types_differ::<Option<NamedLikeU32>, Option<u32>>(Some(1));
+    assert_types_differ::<Vec<u32>, Vec<NamedLikeU32>>(vec![1]);
+    assert_types_differ::<[u32; 2], [NamedLikeU32; 2]>([1, 2]);
+    assert_types_differ::<(u32,), (NamedLikeU32,)>((1,));
+    assert_types_differ::<(u32, u64), (NamedLikeU32, u64)>((1, 2));
+    assert_types_differ::<(u64, NamedLikeU32), (u64, u32)>((1, 2));
+    assert_types_differ::<(&str, u32), (&str, NamedLikeU32)>(("a", 2));
+    assert_types_differ::<Vec<Option<u32>>, Vec<Option<NamedLikeU32>>>(vec![None]);
+}

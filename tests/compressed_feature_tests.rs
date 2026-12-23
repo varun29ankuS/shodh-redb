@@ -212,3 +212,96 @@ fn raw_iteration_returns_the_values_that_were_inserted() {
         }
     }
 }
+
+/// Blobs are described by system tables, which are not compressed.
+#[test]
+fn blobs_in_a_compressed_database() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut ids = vec![];
+    let mut db = compressed_db(&file);
+    for round in 0..4u8 {
+        for len in [0, 100, 5000, 70_000, 300_000] {
+            let mut txn = db.begin_write().unwrap();
+            txn.set_quick_repair(round == 1);
+            if round == 2 {
+                txn.set_durability(shodh_redb::Durability::None).unwrap();
+            }
+            let content = vec![round; len];
+            let id = txn
+                .store_blob(
+                    &content,
+                    shodh_redb::ContentType::OctetStream,
+                    "blob",
+                    shodh_redb::StoreOptions::default(),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+            ids.push((id, content));
+        }
+        let txn = db.begin_write().unwrap();
+        txn.persistent_savepoint().unwrap();
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        let savepoints: Vec<u64> = txn.list_persistent_savepoints().unwrap().collect();
+        for savepoint in savepoints {
+            txn.delete_persistent_savepoint(savepoint).unwrap();
+        }
+        txn.commit().unwrap();
+        db.compact().unwrap();
+        assert!(db.check_integrity().unwrap());
+        drop(db);
+        db = compressed_db(&file);
+        let txn = db.begin_read().unwrap();
+        for (id, content) in &ids {
+            assert!(txn.get_blob(id).unwrap().unwrap().0 == *content);
+        }
+    }
+}
+
+/// Version 0.6 calculated the checksums of some system tables differently, such
+/// as the one with the history.
+#[test]
+fn opens_a_compressed_database_of_0_6() {
+    const NUMBERS: TableDefinition<u64, u64> = TableDefinition::new("numbers");
+    // The length, and the pages that are not zero, each after its index
+    let packed: &[u8] = include_bytes!("data/compressed-0.6.0.bin");
+    let (len, pages) = packed.split_first_chunk::<8>().unwrap();
+    let mut bytes = vec![0; usize::try_from(u64::from_le_bytes(*len)).unwrap()];
+    for page in pages.chunks(4 + 4096) {
+        let (index, page) = page.split_first_chunk::<4>().unwrap();
+        let start = u32::from_le_bytes(*index) as usize * 4096;
+        bytes[start..start + page.len()].copy_from_slice(page);
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+
+    let open = || {
+        shodh_redb::Builder::new()
+            .set_read_verification(shodh_redb::ReadVerification::Full)
+            .set_history_retention(3)
+            .open(file.path())
+            .unwrap()
+    };
+    let mut db = open();
+    assert!(db.check_integrity().unwrap());
+    let len = |db: &Database| {
+        let txn = db.begin_read().unwrap();
+        txn.open_table(NUMBERS).unwrap().len().unwrap()
+    };
+    assert_eq!(len(&db), 2000);
+
+    // The snapshots are in one of those system tables
+    let snapshots = db.transaction_history().unwrap();
+    assert_eq!(snapshots.len(), 3);
+    let txn = db.begin_read_at(snapshots[0].transaction_id).unwrap();
+    assert_eq!(txn.open_table(NUMBERS).unwrap().len().unwrap(), 1200);
+    drop(txn);
+
+    let txn = db.begin_write().unwrap();
+    txn.open_table(NUMBERS).unwrap().insert(5000, 1).unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    db = open();
+    assert_eq!(len(&db), 2001);
+    assert!(db.check_integrity().unwrap());
+}

@@ -2,7 +2,8 @@ use crate::compat::Arc;
 use crate::compat::{HashMap, Mutex};
 use crate::multimap_table::{UntypedMultiBtree, relocate_subtrees};
 use crate::tree_store::{
-    BtreeHeader, PageNumber, PagePath, TransactionalMemory, UntypedBtree, UntypedBtreeMut,
+    BtreeHeader, PageNumber, PagePath, TableTreeContents, TransactionalMemory, UntypedBtree,
+    UntypedBtreeMut,
 };
 use crate::{Key, Result, TableError, TypeName, Value};
 use alloc::format;
@@ -181,7 +182,11 @@ impl InternalTableDefinition {
     ) -> Result<(), TableError> {
         self.check_match_untyped(table_type, name)?;
 
-        if self.private_key_type() != K::type_name() || self.private_value_type() != V::type_name()
+        let matches = |expected: TypeName, stored: TypeName| {
+            stored == expected || expected.matches_legacy(&stored)
+        };
+        if !matches(K::type_name(), self.private_key_type())
+            || !matches(V::type_name(), self.private_value_type())
         {
             return Err(TableError::TableTypeMismatch {
                 table: name.to_string(),
@@ -207,7 +212,12 @@ impl InternalTableDefinition {
         Ok(())
     }
 
-    pub(crate) fn visit_all_pages<'a, F>(&self, mem: Arc<TransactionalMemory>, visitor: F) -> Result
+    pub(crate) fn visit_all_pages<'a, F>(
+        &self,
+        mem: Arc<TransactionalMemory>,
+        contents: TableTreeContents,
+        visitor: F,
+    ) -> Result
     where
         F: FnMut(&PagePath) -> Result + 'a,
     {
@@ -218,11 +228,7 @@ impl InternalTableDefinition {
                 fixed_value_size,
                 ..
             } => {
-                let effective_value_size = if mem.compression().is_enabled() {
-                    None
-                } else {
-                    *fixed_value_size
-                };
+                let effective_value_size = contents.stored_value_size(&mem, *fixed_value_size);
                 let tree =
                     UntypedBtree::new(*table_root, mem, *fixed_key_size, effective_value_size);
                 tree.visit_all_pages(visitor)?;
@@ -245,16 +251,13 @@ impl InternalTableDefinition {
     pub(crate) fn relocate_tree(
         &mut self,
         mem: Arc<TransactionalMemory>,
+        contents: TableTreeContents,
         freed_pages: Arc<Mutex<Vec<PageNumber>>>,
         relocation_map: &HashMap<PageNumber, PageNumber>,
     ) -> Result<Option<BtreeHeader>> {
         let original_root = self.private_get_root();
         let native_value_size = self.private_get_fixed_value_size();
-        let effective_value_size = if mem.compression().is_enabled() {
-            None
-        } else {
-            native_value_size
-        };
+        let effective_value_size = contents.stored_value_size(&mem, native_value_size);
         let relocated_root = match self {
             InternalTableDefinition::Normal { table_root, .. } => *table_root,
             InternalTableDefinition::Multimap {

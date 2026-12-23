@@ -21,8 +21,8 @@ use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker}
 use crate::tree_store::{
     Btree, BtreeHeader, BtreeMut, InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page,
     PageHint, PageListMut, PageNumber, PageTrackerPolicy, SerializedSavepoint, ShrinkPolicy,
-    TableTree, TableTreeMut, TableType, TransactionalMemory, Xxh3StreamHasher, hash64_with_seed,
-    hash128_with_seed,
+    TableTree, TableTreeContents, TableTreeMut, TableType, TransactionalMemory, Xxh3StreamHasher,
+    hash64_with_seed, hash128_with_seed,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -664,7 +664,7 @@ impl<'db, 's, K: Key + 'static, V: Value + 'static> SystemTable<'db, 's, K, V> {
     {
         self.tree
             .extract_from_if(&range, predicate)
-            .map(ExtractIf::new)
+            .map(|inner| ExtractIf::new(inner, None))
     }
 
     pub fn insert<'k, 'v>(
@@ -750,6 +750,7 @@ impl<'db> SystemNamespace<'db> {
                 mem,
                 freed_pages.clone(),
                 ignore,
+                TableTreeContents::System,
             ),
             freed_pages,
             transaction_guard: guard.clone(),
@@ -817,6 +818,7 @@ impl TableNamespace<'_> {
             // These are separated from the system freed pages
             freed_pages.clone(),
             allocated.clone(),
+            TableTreeContents::User,
         );
         Self {
             open_tables: Default::default(),
@@ -1020,8 +1022,12 @@ pub struct WriteTransaction {
     shrink_policy: ShrinkPolicy,
     quick_repair: bool,
     // Persistent savepoints created during this transaction
-    created_persistent_savepoints: Mutex<HashSet<SavepointId>>,
+    created_persistent_savepoints: Mutex<HashSet<(SavepointId, TransactionId)>>,
     deleted_persistent_savepoints: Mutex<Vec<(SavepointId, TransactionId)>>,
+    // Savepoints that restore_savepoint() has made unusable, if this commits
+    invalidated_savepoints: Mutex<HashSet<SavepointId>>,
+    // A panic interrupted a change to a table
+    poisoned: AtomicBool,
     // Guard: true while a BlobWriter is active, preventing concurrent blob ops
     blob_writer_active: AtomicBool,
     // Content-addressable blob dedup configuration
@@ -1071,6 +1077,8 @@ impl WriteTransaction {
             shrink_policy: ShrinkPolicy::Default,
             created_persistent_savepoints: Mutex::new(Default::default()),
             deleted_persistent_savepoints: Mutex::new(vec![]),
+            invalidated_savepoints: Mutex::new(Default::default()),
+            poisoned: AtomicBool::new(false),
             blob_writer_active: AtomicBool::new(false),
             blob_dedup_config,
             cdc_log: if cdc_config.enabled {
@@ -1084,6 +1092,11 @@ impl WriteTransaction {
             #[cfg(feature = "metrics")]
             db_metrics,
         })
+    }
+
+    /// Makes it impossible to commit this transaction.
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
     }
 
     /// Record a CDC event. No-op when CDC is disabled.
@@ -1249,10 +1262,11 @@ impl WriteTransaction {
         )?;
 
         savepoint.set_persistent();
-
         self.created_persistent_savepoints
             .lock()
-            .insert(savepoint.get_id());
+            .insert((savepoint.get_id(), savepoint.get_transaction_id()));
+        self.transaction_tracker
+            .mark_savepoint_persistent(savepoint.get_id())?;
 
         Ok(savepoint.get_id().0)
     }
@@ -1379,6 +1393,20 @@ impl WriteTransaction {
         if !self
             .transaction_tracker
             .is_valid_savepoint(savepoint.get_id())?
+            || self
+                .invalidated_savepoints
+                .lock()
+                .contains(&savepoint.get_id())
+        {
+            return Err(SavepointError::InvalidSavepoint);
+        }
+        // Newer persistent savepoints have to be deleted, which needs a durable
+        // commit. Check this before changing anything: a caller could commit
+        // the transaction despite the error.
+        if self.durability != InternalDurability::Immediate
+            && self
+                .list_persistent_savepoints()?
+                .any(|id| id > savepoint.get_id().0)
         {
             return Err(SavepointError::InvalidSavepoint);
         }
@@ -1474,9 +1502,12 @@ impl WriteTransaction {
         }
 
         // 3) Invalidate all savepoints that are newer than the one being applied to prevent the user
-        // from later trying to restore a savepoint "on another timeline"
-        self.transaction_tracker
-            .invalidate_savepoints_after(savepoint.get_id())?;
+        // from later trying to restore a savepoint "on another timeline". This only takes effect
+        // with the commit, because the savepoints stay valid if this transaction is aborted.
+        let newer = self
+            .transaction_tracker
+            .savepoints_after(savepoint.get_id())?;
+        self.invalidated_savepoints.lock().extend(newer);
         for persistent_savepoint in self.list_persistent_savepoints()? {
             if persistent_savepoint > savepoint.get_id().0 {
                 self.delete_persistent_savepoint(persistent_savepoint)?;
@@ -2788,6 +2819,12 @@ impl WriteTransaction {
     /// The parts of a commit that can fail for a valid transaction, done while
     /// it can still be aborted.
     fn prepare_commit(&self) -> Result<(), CommitError> {
+        // The changes of a table are only known once it is dropped. One that is
+        // still open here has been leaked, and pages that it no longer uses may
+        // already have been reused.
+        if self.poisoned.load(Ordering::Acquire) || !self.tables.lock().open_tables.is_empty() {
+            return Err(CommitError::TransactionPoisoned);
+        }
         if self.mem.is_out_of_space() {
             return Err(StorageError::OutOfSpace.into());
         }
@@ -2849,6 +2886,8 @@ impl WriteTransaction {
             self.transaction_tracker
                 .deallocate_savepoint(*savepoint, *transaction)?;
         }
+        self.transaction_tracker
+            .invalidate_savepoints(self.invalidated_savepoints.lock().drain())?;
 
         // system_freed_pages may be non-empty after a non-durable commit if system-tree
         // page frees were deferred due to active readers. They will be processed by a
@@ -3093,20 +3132,10 @@ impl WriteTransaction {
         debug!("Aborting transaction id={:?}", self.transaction_id);
         self.mem.clear_out_of_space();
         self.tables.lock().table_tree.clear_root_updates_and_close();
-        for savepoint in self.created_persistent_savepoints.lock().iter() {
-            match self.delete_persistent_savepoint(savepoint.0) {
-                Ok(_) => {}
-                Err(err) => match err {
-                    SavepointError::InvalidSavepoint => {
-                        return Err(StorageError::Internal(
-                            "invalid savepoint encountered during transaction abort".to_string(),
-                        ));
-                    }
-                    SavepointError::Storage(storage_err) => {
-                        return Err(storage_err);
-                    }
-                },
-            }
+        // The rollback below removes them from the savepoint table
+        for (savepoint, transaction) in self.created_persistent_savepoints.lock().drain() {
+            self.transaction_tracker
+                .deallocate_savepoint(savepoint, transaction)?;
         }
         self.mem.rollback_uncommitted_writes()?;
         #[cfg(feature = "logging")]
@@ -3205,7 +3234,8 @@ impl WriteTransaction {
             .delete_table(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
             .map_err(|e| e.into_storage_error_or_internal("Unexpected TableError"))?;
 
-        if self.quick_repair {
+        // The allocator state must not be saved with leaked pages in it
+        if self.quick_repair && !self.mem.has_leaked_pages() {
             system_tree.create_table_and_flush_table_root(
                 ALLOCATOR_STATE_TABLE_NAME,
                 |system_tree_ref, tree: &mut AllocatorStateTreeMut| {
@@ -3742,11 +3772,11 @@ impl WriteTransaction {
     pub fn stats(&self) -> Result<DatabaseStats> {
         let tables = self.tables.lock();
         let table_tree = &tables.table_tree;
-        let data_tree_stats = table_tree.stats()?;
+        let data_tree_stats = table_tree.stats(|name| tables.open_tables.contains_key(name))?;
 
         let system_tables = self.system_tables.lock();
         let system_table_tree = &system_tables.table_tree;
-        let system_tree_stats = system_table_tree.stats()?;
+        let system_tree_stats = system_table_tree.stats(|_| false)?;
 
         let total_metadata_bytes = data_tree_stats.metadata_bytes()
             + system_tree_stats.metadata_bytes
@@ -3837,14 +3867,28 @@ impl Drop for WriteTransaction {
                 false
             }
         };
-        if !self.completed && !is_panicking && !self.mem.storage_failure() {
+        if self.completed {
+            // Nothing to roll back
+        } else if is_panicking {
+            // Rolling back could panic again, which would abort the process.
+            // The next open makes the pages of this transaction free again.
+            self.mem.mark_leaked_pages();
+        } else if self.mem.storage_failure() {
+            self.tables.lock().table_tree.clear_root_updates_and_close();
+        } else {
             #[allow(unused_variables)]
             if let Err(error) = self.abort_inner() {
                 #[cfg(feature = "logging")]
                 warn!("Failure automatically aborting transaction: {error}");
             }
-        } else if !self.completed && self.mem.storage_failure() {
-            self.tables.lock().table_tree.clear_root_updates_and_close();
+        }
+        // A table that was leaked still has a reference to the guard, which would
+        // block all later write transactions. It cannot be used anymore, since it
+        // borrows this transaction.
+        if !self.tables.lock().open_tables.is_empty() {
+            let _ = self
+                .transaction_tracker
+                .end_write_transaction(self.transaction_id);
         }
     }
 }
@@ -3879,8 +3923,14 @@ impl ReadTransaction {
         let guard = Arc::new(guard);
         Ok(Self {
             mem: mem.clone(),
-            tree: TableTree::new(root_page, PageHint::Clean, guard, mem)
-                .map_err(TransactionError::Storage)?,
+            tree: TableTree::new(
+                root_page,
+                PageHint::Clean,
+                guard,
+                mem,
+                TableTreeContents::User,
+            )
+            .map_err(TransactionError::Storage)?,
             system_root,
             transaction_id: txn_id,
             observer,
@@ -3902,8 +3952,14 @@ impl ReadTransaction {
         let guard = Arc::new(guard);
         Ok(Self {
             mem: mem.clone(),
-            tree: TableTree::new(user_root, PageHint::Clean, guard, mem)
-                .map_err(TransactionError::Storage)?,
+            tree: TableTree::new(
+                user_root,
+                PageHint::Clean,
+                guard,
+                mem,
+                TableTreeContents::User,
+            )
+            .map_err(TransactionError::Storage)?,
             system_root,
             transaction_id: txn_id,
             observer,
@@ -4098,6 +4154,7 @@ impl ReadTransaction {
             PageHint::Clean,
             self.tree.transaction_guard().clone(),
             self.mem.clone(),
+            TableTreeContents::System,
         )?;
 
         let header = system_tree.get_table::<K, V>(definition.name(), TableType::Normal);

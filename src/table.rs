@@ -5,9 +5,9 @@ use crate::db::TransactionGuard;
 use crate::merge::MergeOperator;
 use crate::sealed::Sealed;
 use crate::tree_store::{
-    AccessGuardMutInPlace, Btree, BtreeExtractIf, BtreeHeader, BtreeMut, BtreeRangeIter,
-    MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageHint, PageNumber, PageTrackerPolicy, RawBtree,
-    RawEntryIter, TransactionalMemory,
+    AccessGuardMutInPlace, Btree, BtreeExtractIf, BtreeHeader, BtreeMut, BtreeRangeIter, PageHint,
+    PageNumber, PageTrackerPolicy, RawBtree, RawEntryIter, TransactionalMemory,
+    check_entry_lengths,
 };
 use crate::types::{Key, MutInPlaceValue, Value};
 use crate::{AccessGuard, AccessGuardMut, StorageError, WriteTransaction};
@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
+use core::mem;
 use core::ops::RangeBounds;
 
 /// Informational storage stats about a table
@@ -109,23 +110,35 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
     ) -> Result<Option<AccessGuardMut<'_, V>>> {
-        self.tree.get_mut(key.borrow())
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.tree.get_mut(key.borrow());
+        guard.disarm();
+        result
     }
 
     /// Removes and returns the first key-value pair in the table
     pub fn pop_first(&mut self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
-        self.tree.pop_first()
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.tree.pop_first();
+        guard.disarm();
+        result
     }
 
     /// Removes and returns the last key-value pair in the table
     pub fn pop_last(&mut self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
-        self.tree.pop_last()
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.tree.pop_last();
+        guard.disarm();
+        result
     }
 
     /// Applies `predicate` to all key-value pairs. All entries for which
     /// `predicate` evaluates to `true` are returned in an iterator, and those which are read from the iterator are removed
     ///
     /// Note: values not read from the iterator will not be removed
+    ///
+    /// If `predicate` panics, the transaction can no longer be committed: see
+    /// [`CommitError::TransactionPoisoned`](crate::CommitError::TransactionPoisoned).
     pub fn extract_if<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         predicate: F,
@@ -137,6 +150,9 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     /// `predicate` evaluates to `true` are returned in an iterator, and those which are read from the iterator are removed
     ///
     /// Note: values not read from the iterator will not be removed
+    ///
+    /// If `predicate` panics, the transaction can no longer be committed: see
+    /// [`CommitError::TransactionPoisoned`](crate::CommitError::TransactionPoisoned).
     pub fn extract_from_if<'a, KR, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         range: impl RangeBounds<KR> + 'a,
@@ -153,13 +169,15 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
                 self.name.clone(),
             ))
         } else {
-            Ok(ExtractIf::new(inner))
+            Ok(ExtractIf::new(inner, Some(self.transaction)))
         }
     }
 
     /// Applies `predicate` to all key-value pairs. All entries for which
     /// `predicate` evaluates to `false` are removed.
     ///
+    /// If `predicate` panics, the transaction can no longer be committed: see
+    /// [`CommitError::TransactionPoisoned`](crate::CommitError::TransactionPoisoned).
     pub fn retain<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         predicate: F,
@@ -170,6 +188,8 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     /// Applies `predicate` to all key-value pairs in the range `start..end`. All entries for which
     /// `predicate` evaluates to `false` are removed.
     ///
+    /// If `predicate` panics, the transaction can no longer be committed: see
+    /// [`CommitError::TransactionPoisoned`](crate::CommitError::TransactionPoisoned).
     pub fn retain_in<'a, KR, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         range: impl RangeBounds<KR> + 'a,
@@ -185,7 +205,10 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
             }
             Ok(())
         } else {
-            self.tree.retain_in(predicate, range)
+            let guard = PanicGuard::new(self.transaction);
+            let result = self.tree.retain_in(predicate, range);
+            guard.disarm();
+            result
         }
     }
 
@@ -222,18 +245,13 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<Option<AccessGuard<'_, V>>> {
         let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        if value_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_len + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.check_space_for(key.borrow(), value_len)?;
-        let result = self.tree.insert(key.borrow(), value.borrow())?;
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.tree.insert(key.borrow(), value.borrow());
+        guard.disarm();
+        let result = result?;
         if self.transaction.cdc_log.is_some() {
             let old_value = result
                 .as_ref()
@@ -260,7 +278,10 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         &mut self,
         key: impl Borrow<K::SelfType<'a>>,
     ) -> Result<Option<AccessGuard<'_, V>>> {
-        let result = self.tree.remove(key.borrow())?;
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.tree.remove(key.borrow());
+        guard.disarm();
+        let result = result?;
         if self.transaction.cdc_log.is_some() && result.is_some() {
             let old_value = result
                 .as_ref()
@@ -345,24 +366,20 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> Table<'_, K, V> {
     ///
     /// If key is already present it is replaced
     ///
-    /// The returned reference will have length equal to `value_length`
+    /// The returned reference will have length equal to `value_length`, which must
+    /// be the width of the value type if it has a fixed one
     pub fn insert_reserve<'a>(
         &mut self,
         key: impl Borrow<K::SelfType<'a>>,
         value_length: usize,
     ) -> Result<AccessGuardMutInPlace<'_, V>> {
-        if value_length > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_length));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_length + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_length + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_length)?;
         self.tree.check_space_for(key.borrow(), value_length)?;
-        self.tree.insert_reserve(key.borrow(), value_length)
+        let guard = PanicGuard::new(self.transaction);
+        let result = self.tree.insert_reserve(key.borrow(), value_length);
+        guard.disarm();
+        result
     }
 }
 
@@ -409,6 +426,27 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for Table<'_, K, 
 }
 
 impl<K: Key, V: Value> Sealed for Table<'_, K, V> {}
+
+/// Makes it impossible to commit the transaction, unless `disarm` is called. It is
+/// held while a tree is modified: that calls code of the key and value types, and
+/// if it panics, the tree may be half modified.
+pub(crate) struct PanicGuard<'a>(&'a WriteTransaction);
+
+impl<'a> PanicGuard<'a> {
+    pub(crate) fn new(transaction: &'a WriteTransaction) -> Self {
+        Self(transaction)
+    }
+
+    pub(crate) fn disarm(self) {
+        mem::forget(self);
+    }
+}
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        self.0.poison();
+    }
+}
 
 impl<K: Key + 'static, V: Value + 'static> Drop for Table<'_, K, V> {
     fn drop(&mut self) {
@@ -706,6 +744,9 @@ pub struct ExtractIf<
 > {
     inner: BtreeExtractIf<'a, K, V, F>,
     cdc: Option<(&'a WriteTransaction, String)>,
+    /// Can no longer be committed if `inner` panics
+    transaction: Option<&'a WriteTransaction>,
+    in_progress: bool,
 }
 
 impl<
@@ -715,8 +756,16 @@ impl<
     F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool,
 > ExtractIf<'a, K, V, F>
 {
-    pub(crate) fn new(inner: BtreeExtractIf<'a, K, V, F>) -> Self {
-        Self { inner, cdc: None }
+    pub(crate) fn new(
+        inner: BtreeExtractIf<'a, K, V, F>,
+        transaction: Option<&'a WriteTransaction>,
+    ) -> Self {
+        Self {
+            inner,
+            cdc: None,
+            transaction,
+            in_progress: false,
+        }
     }
 
     pub(crate) fn with_cdc(
@@ -727,6 +776,23 @@ impl<
         Self {
             inner,
             cdc: Some((transaction, table_name)),
+            transaction: Some(transaction),
+            in_progress: false,
+        }
+    }
+}
+
+impl<
+    K: Key + 'static,
+    V: Value + 'static,
+    F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool,
+> Drop for ExtractIf<'_, K, V, F>
+{
+    fn drop(&mut self) {
+        if self.in_progress
+            && let Some(transaction) = self.transaction
+        {
+            transaction.poison();
         }
     }
 }
@@ -741,8 +807,10 @@ impl<
     type Item = Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let entry = self.inner.next()?;
-        Some(entry.map(|entry| {
+        self.in_progress = true;
+        let entry = self.inner.next();
+        self.in_progress = false;
+        Some(entry?.map(|entry| {
             let (page, key_range, value_range, decompressed_value) = entry.into_raw();
             let key = AccessGuard::with_page(page.clone(), key_range);
             let value = if let Some(bytes) = decompressed_value {
@@ -771,8 +839,10 @@ impl<
 > DoubleEndedIterator for ExtractIf<'_, K, V, F>
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let entry = self.inner.next_back()?;
-        Some(entry.map(|entry| {
+        self.in_progress = true;
+        let entry = self.inner.next_back();
+        self.in_progress = false;
+        Some(entry?.map(|entry| {
             let (page, key_range, value_range, decompressed_value) = entry.into_raw();
             let key = AccessGuard::with_page(page.clone(), key_range);
             let value = if let Some(bytes) = decompressed_value {

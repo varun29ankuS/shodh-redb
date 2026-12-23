@@ -2420,6 +2420,15 @@ impl Database {
     /// write may be in progress at a time. If a write is in progress, this function will block
     /// until it completes.
     pub fn begin_write(&self) -> Result<WriteTransaction, TransactionError> {
+        if self.mem.should_reclaim_space()? {
+            self.start_write()?
+                .commit_to_reclaim_space()
+                .map_err(CommitError::into_storage_error)?;
+        }
+        self.start_write()
+    }
+
+    fn start_write(&self) -> Result<WriteTransaction, TransactionError> {
         // Fail early if there has been an I/O error -- nothing can be committed in that case
         self.mem.check_io_errors()?;
         // Likewise if an earlier commit failed part way through

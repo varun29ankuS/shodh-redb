@@ -2559,7 +2559,22 @@ impl WriteTransaction {
     /// which repairs it, and until then [`Database::begin_write`] fails.
     ///
     /// [`Database::begin_write`]: crate::Database::begin_write
-    pub fn commit(mut self) -> Result<(), CommitError> {
+    pub fn commit(self) -> Result<(), CommitError> {
+        let mem = self.mem.clone();
+        self.commit_and_close()?;
+        mem.allow_reclaiming_space();
+        Ok(())
+    }
+
+    /// Commit this transaction, which is empty, only to release the pages that
+    /// earlier ones have freed.
+    pub(crate) fn commit_to_reclaim_space(mut self) -> Result<(), CommitError> {
+        // Nothing has changed, so this must not push a snapshot out
+        self.history_retention = 0;
+        self.commit_and_close()
+    }
+
+    fn commit_and_close(mut self) -> Result<(), CommitError> {
         // On an error here `completed` is still false, so dropping `self` aborts
         self.prepare_commit()?;
 

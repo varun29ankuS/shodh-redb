@@ -42,6 +42,8 @@ const MAX_USABLE_REGION_SPACE: u64 = 4 * 1024 * 1024 * 1024;
 // Retained as an upper bound for page order validation.
 pub(crate) const MAX_MAX_PAGE_ORDER: u8 = 20;
 pub(super) const MIN_USABLE_PAGES: u32 = 10;
+// The smallest storage of fixed capacity on which transactions can commit.
+const MIN_FIXED_CAPACITY_PAGES: u32 = 8;
 const MIN_DESIRED_USABLE_BYTES: u64 = 1024 * 1024;
 
 // Limits for the share of a storage with fixed capacity that inserts leave free.
@@ -50,6 +52,8 @@ const MAX_RESERVED_PAGES: u64 = 256;
 // The pages from the root to a leaf, in the table and in the trees that record
 // tables and freed pages, with some margin for splits.
 const PAGES_PER_INSERT: u64 = 8;
+// Copies of the roots of the system tables, with some margin.
+const PAGES_PER_EMPTY_COMMIT: u64 = 4;
 
 pub(super) const INITIAL_REGIONS: u32 = 1000; // Enough for a 4TiB database
 
@@ -162,6 +166,10 @@ pub(crate) struct TransactionalMemory {
     // An allocation failed for lack of space. The operation that needed it may
     // have been half done, so the transaction can only be aborted.
     out_of_space: AtomicBool,
+    // An insert was refused for lack of space
+    reclaim_wanted: AtomicBool,
+    // Set once space was reclaimed, until the next other commit
+    reclaim_attempted: AtomicBool,
     /// Set when a commit slot failed its checksum on open and the other slot
     /// was used instead. Carries `(discarded_transaction_id,
     /// recovered_transaction_id)`. Written once during construction.
@@ -344,7 +352,7 @@ impl TransactionalMemory {
                         StorageError::invalid_config("page_size exceeds target integer range")
                     })?,
                 );
-                if available < page_size_u64 * u64::from(MIN_USABLE_PAGES) {
+                if available < page_size_u64 * u64::from(MIN_FIXED_CAPACITY_PAGES) {
                     return Err(StorageError::OutOfSpace.into());
                 }
                 starting_size = min(starting_size, available);
@@ -542,6 +550,8 @@ impl TransactionalMemory {
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
             out_of_space: AtomicBool::new(false),
+            reclaim_wanted: AtomicBool::new(false),
+            reclaim_attempted: AtomicBool::new(false),
             commit_slot_rollback,
             storage,
             state: Mutex::new(state),
@@ -660,6 +670,8 @@ impl TransactionalMemory {
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
             out_of_space: AtomicBool::new(false),
+            reclaim_wanted: AtomicBool::new(false),
+            reclaim_attempted: AtomicBool::new(false),
             commit_slot_rollback: None,
             storage,
             state: Mutex::new(state),
@@ -1928,30 +1940,71 @@ impl TransactionalMemory {
         (slot.blob_region_offset, slot.blob_region_length)
     }
 
-    /// Fails if storing `len` more bytes would use up the space that is kept
-    /// for deleting and committing. Both need free pages, since nothing is
-    /// overwritten in place, so without a reserve a full database would stay
-    /// full.
-    pub(crate) fn check_space_for(&self, len: usize) -> Result {
+    /// The total number of pages the B-tree part can have and how many of them
+    /// are available, if the storage has a fixed capacity.
+    fn total_and_available_pages(&self) -> Result<Option<(u64, u64)>> {
         if self.storage.capacity().is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let state = self.state.lock();
         let layout = state.header.layout();
         let (_, blob_len) = self.effective_blob_region(&state);
         let Some(max_usable) = self.max_usable_bytes(layout, blob_len) else {
-            return Ok(());
+            return Ok(None);
         };
         let page_size = u64::from(self.page_size);
         let mut available = max_usable.saturating_sub(layout.usable_bytes()) / page_size;
         for region in 0..layout.num_regions() {
             available += u64::from(state.get_region(region)?.count_free_pages());
         }
-        let reserve = (max_usable / page_size / 8).clamp(MIN_RESERVED_PAGES, MAX_RESERVED_PAGES);
+        Ok(Some((max_usable / page_size, available)))
+    }
+
+    /// Whether to make an empty commit before the next write transaction.
+    ///
+    /// The pages that a transaction frees can only be used again after the next
+    /// commit, since the previous state must survive a crash. Without this, a
+    /// full storage would refuse an insert even though enough was deleted.
+    /// True at most once for each commit that is not itself such a commit.
+    pub(crate) fn should_reclaim_space(&self) -> Result<bool> {
+        let Some((total, available)) = self.total_and_available_pages()? else {
+            return Ok(false);
+        };
+        let wanted = self.reclaim_wanted.swap(false, Ordering::AcqRel);
+        if !wanted && available >= total / 4 + PAGES_PER_INSERT {
+            return Ok(false);
+        }
+        // A commit that runs out of space half way requires a recovery
+        if available < PAGES_PER_EMPTY_COMMIT {
+            return Ok(false);
+        }
+        Ok(!self.reclaim_attempted.swap(true, Ordering::AcqRel))
+    }
+
+    /// Called after each commit that was not made to reclaim space.
+    pub(crate) fn allow_reclaiming_space(&self) {
+        self.reclaim_attempted.store(false, Ordering::Release);
+    }
+
+    /// Fails if storing `len` more bytes would use up the space that is kept
+    /// for deleting and committing. Both need free pages, since nothing is
+    /// overwritten in place, so without a reserve a full database would stay
+    /// full.
+    pub(crate) fn check_space_for(&self, len: usize) -> Result {
+        let Some((total, available)) = self.total_and_available_pages()? else {
+            return Ok(());
+        };
+        let page_size = u64::from(self.page_size);
+        // On a tiny device the usual amounts would leave no room for any data
+        let reserve = (total / 8)
+            .clamp(MIN_RESERVED_PAGES, MAX_RESERVED_PAGES)
+            .min(total / 4);
+        let overhead = PAGES_PER_INSERT.min(total / 4);
         // Allocations are rounded up to a power of two pages, and the pages on
         // the path to the entry are copied.
-        let needed = (len as u64).div_ceil(page_size).next_power_of_two() + PAGES_PER_INSERT;
+        let needed = (len as u64).div_ceil(page_size).next_power_of_two() + overhead;
         if available < reserve + needed {
+            self.reclaim_wanted.store(true, Ordering::Release);
             return Err(StorageError::OutOfSpace);
         }
         Ok(())

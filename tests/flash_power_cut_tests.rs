@@ -687,6 +687,10 @@ fn assert_rows(db: &Database, keys: &[u64], len: usize, context: &str) {
 #[test]
 fn a_full_chip_can_be_emptied_and_filled_again() {
     for (blocks, len, batch) in [
+        (24, 100, 2),
+        (32, 100, 4),
+        (48, 100, 4),
+        (64, 100, 10),
         (100, 100, 20),
         (160, 3000, 3),
         (448, 20 * 1024, 1),
@@ -733,7 +737,12 @@ fn a_full_chip_can_be_emptied_and_filled_again() {
         let stored = most * len;
         let raw = blocks as usize * SECTOR;
         eprintln!("{context}: {}% of the chip holds rows", stored * 100 / raw);
-        assert!(stored * 4 > raw, "{context}: only {stored} bytes fitted");
+        // Copies of changed pages take up most of a tiny chip
+        let share = if blocks < 100 { 100 } else { 4 };
+        assert!(
+            stored * share > raw,
+            "{context}: only {stored} bytes fitted"
+        );
     }
 }
 
@@ -774,4 +783,43 @@ fn a_transaction_that_ran_out_of_space_cannot_be_committed() {
     insert_rows(&db, &[4], 3000).unwrap();
     assert_rows(&db, &[1, 2, 3, 4], 3000, "afterwards");
     assert!(db.check_integrity().unwrap());
+}
+/// Pages that a transaction frees can only be used after another commit, which
+/// must not be the problem of the application.
+#[test]
+fn deleting_makes_room_at_once() {
+    for (blocks, len) in [
+        (24, 100),
+        (32, 100),
+        (64, 3000),
+        (160, 3000),
+        (448, 20 * 1024),
+    ] {
+        let context = format!("{blocks} blocks, {len} byte rows");
+        let chip = Chip::blank(esp32(blocks));
+        let mut db = open(&chip).unwrap();
+        let mut keys: Vec<u64> = Vec::new();
+        while insert_rows(&db, &[keys.len() as u64], len).is_ok() {
+            keys.push(keys.len() as u64);
+        }
+        assert!(keys.len() >= 2, "{context}");
+        for round in 0..10 {
+            let removed: Vec<u64> = keys.drain(..keys.len().div_ceil(2)).collect();
+            delete_rows(&db, &removed).unwrap_or_else(|e| panic!("{context}, delete: {e}"));
+            let new = 100_000 + round;
+            insert_rows(&db, &[new], len)
+                .unwrap_or_else(|e| panic!("{context}, round {round}: {e}"));
+            keys.push(new);
+            // Fill it again
+            for more in 0.. {
+                let key = 1_000_000 * (round + 1) + more;
+                if insert_rows(&db, &[key], len).is_err() {
+                    break;
+                }
+                keys.push(key);
+            }
+            assert_rows(&db, &keys, len, &context);
+        }
+        assert!(db.check_integrity().unwrap(), "{context}");
+    }
 }

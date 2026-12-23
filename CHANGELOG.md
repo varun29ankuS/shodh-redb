@@ -15,6 +15,23 @@
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.
 * On storage of fixed capacity, space that was freed can be used at once.
+* `Builder::set_region_size` sets the region size. On `no_std` the default is
+  now 16 MiB, for new databases only.
+* **Fixed data loss:**
+  * A commit that failed could damage data that later commits relied on.
+  * `insert_batch` of a vector index deleted a cluster when it did not find an
+    id in it.
+  * `FlashBackend` could lose data in a power cut, and wore out the blocks of
+    its journal.
+  * A crash while creating or growing a database could leave a file that cannot
+    be opened.
+  * A damaged list of free pages was used without verifying it, so pages in use
+    could be overwritten. It is now verified and, if necessary, rebuilt when
+    opening a database.
+* **Damaged files** no longer cause panics, stack overflows or endless loops in
+  the known cases, and stored vector index settings are verified before use.
+* **Compression** works with multimap tables, `insert_reserve`, persistent
+  savepoints and raw iteration.
 
 ## 0.6.0 - 2026-09-02
 

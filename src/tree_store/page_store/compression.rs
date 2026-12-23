@@ -387,12 +387,13 @@ mod tests {
     #[test]
     fn an_ordinary_compressed_value_still_round_trips() {
         let data = make_compressible_value(64 * 1024);
-        for config in [
+        let configs = [
             #[cfg(feature = "compression_lz4")]
             CompressionConfig::Lz4,
             #[cfg(feature = "compression_zstd")]
             CompressionConfig::Zstd { level: 3 },
-        ] {
+        ];
+        for config in configs {
             let envelope = compress_value(&data, config);
             assert_eq!(decompress_value(&envelope).unwrap().as_ref(), &data[..]);
         }

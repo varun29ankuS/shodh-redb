@@ -803,6 +803,7 @@ impl Database {
         self.mem.clone()
     }
 
+    #[cfg(feature = "std")]
     pub(crate) fn verify_primary_checksums(mem: Arc<TransactionalMemory>) -> Result<bool> {
         Self::verify_primary_checksums_except(mem, None)
     }

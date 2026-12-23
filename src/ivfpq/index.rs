@@ -14,6 +14,7 @@ use crate::observer::DatabaseObserver;
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
 use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
+use crate::table::PanicGuard;
 use crate::tree_store::hash64_with_seed;
 use crate::vector_ops::{DistanceMetric, Neighbor, dot_product, l2_normalize};
 
@@ -623,6 +624,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         #[allow(clippy::cast_possible_truncation)]
         let new_k = (model.centroids.len() / dim) as u32;
 
+        let guard = PanicGuard::new(self.txn);
         self.clear_stale_training_data(old_k as usize, new_k as usize, keep)?;
 
         {
@@ -664,6 +666,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         // Persist immediately since training is a major event.
         self.persist_config_inner()?;
         self.config_dirty = false;
+        guard.disarm();
 
         self.centroids = Some(model.centroids);
         self.codebooks = Some(model.codebooks);
@@ -741,6 +744,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         let pq_len = self.config.num_subvectors as u16;
 
+        let guard = PanicGuard::new(self.txn);
+
         // Remove from old cluster blob if moving clusters.
         if let Some(old_cid) = old_cluster
             && old_cid != cluster_id
@@ -779,6 +784,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             let mut table = self.txn.open_storage_table(def)?;
             table.st_insert(&vector_id, &cluster_id)?;
         }
+        guard.disarm();
 
         if !existed {
             self.config.num_vectors = self.config.num_vectors.saturating_add(1);
@@ -868,6 +874,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         let an = assignments_name(&self.name);
         let ad = TableDefinition::<u64, u32>::new_internal(&an);
+        let guard = PanicGuard::new(self.txn);
         let mut at = self.txn.open_storage_table(ad)?;
 
         // Track old cluster assignments for upsert cleanup.
@@ -949,6 +956,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 vt.st_insert(vid, &raw.as_slice())?;
             }
         }
+        guard.disarm();
 
         if new_count > 0 {
             self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
@@ -958,8 +966,15 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     }
 
     /// Remove a vector from the index. Returns `true` if found and removed.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn remove(&mut self, vector_id: u64) -> crate::Result<bool> {
+        let guard = PanicGuard::new(self.txn);
+        let removed = self.remove_everywhere(vector_id)?;
+        guard.disarm();
+        Ok(removed)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn remove_everywhere(&mut self, vector_id: u64) -> crate::Result<bool> {
         let cluster_id = {
             let tn = assignments_name(&self.name);
             let def = TableDefinition::<u64, u32>::new_internal(&tn);
@@ -1238,6 +1253,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         let vn = vectors_name(&self.name);
         let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
+        let guard = PanicGuard::new(self.txn);
         let mut vt = self.txn.open_storage_table(vdef)?;
         let mut new_count = 0u64;
         for (vector_id, vec) in prepared {
@@ -1246,6 +1262,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 new_count += 1;
             }
         }
+        guard.disarm();
         if new_count > 0 {
             self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
             self.config_dirty = true;
@@ -1433,10 +1450,11 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 impl<T: StorageWrite> Drop for IvfPqIndex<'_, T> {
     fn drop(&mut self) {
         if self.config_dirty {
-            // Best-effort persist on drop. Errors are silently ignored since
-            // the transaction will either commit (persisting everything) or
-            // abort (discarding everything) regardless.
-            let _ = self.persist_config_inner();
+            // The error cannot be returned, but the number of vectors must not
+            // be wrong after a commit.
+            if self.persist_config_inner().is_err() {
+                self.txn.poison();
+            }
         }
     }
 }

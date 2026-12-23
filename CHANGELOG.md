@@ -49,6 +49,12 @@
   vectors.
 * **Vector searches with a filter no longer return vectors without metadata.** Before,
   these matched every filter. To find them, give them metadata.
+* **A vector index that could not be changed completely is no longer committed.**
+  When `insert`, `insert_batch`, `remove` or `train` fails half way, for example
+  because the storage is full, `commit` now returns `TransactionPoisoned`. Before,
+  the application could commit an index whose tables did not match: vectors that
+  were counted but not found, or found but impossible to remove. The trait
+  `StorageWrite` has a new method for this, `poison`.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

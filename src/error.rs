@@ -1003,6 +1003,9 @@ pub enum CommitError {
     /// A panic interrupted a change to a table in this transaction, or one of
     /// its tables was leaked, for example with `mem::forget()`. Committing it
     /// could corrupt the database.
+    ///
+    /// Or a change of a vector index failed half way, for example because the
+    /// storage is full. Its tables would not match.
     TransactionPoisoned,
 }
 
@@ -1010,9 +1013,9 @@ impl CommitError {
     pub(crate) fn into_storage_error(self) -> StorageError {
         match self {
             CommitError::Storage(storage) => storage,
-            CommitError::TransactionPoisoned => {
-                StorageError::Internal("transaction was poisoned by a panic".into())
-            }
+            CommitError::TransactionPoisoned => StorageError::Internal(
+                "transaction was poisoned by a change that failed half way".into(),
+            ),
         }
     }
 }
@@ -1037,7 +1040,10 @@ impl Display for CommitError {
         match self {
             CommitError::Storage(storage) => storage.fmt(f),
             CommitError::TransactionPoisoned => {
-                write!(f, "Transaction was poisoned by a panic")
+                write!(
+                    f,
+                    "Transaction was poisoned by a change that failed half way"
+                )
             }
         }
     }
@@ -1067,8 +1073,9 @@ pub enum Error {
     EphemeralSavepointExists,
     /// A transaction is still in-progress
     TransactionInProgress,
-    /// A panic interrupted a change to a table in the transaction, or one of
-    /// its tables was leaked, so it cannot be committed
+    /// A panic interrupted a change to a table in the transaction, one of its
+    /// tables was leaked, or a change of a vector index failed half way, so it
+    /// cannot be committed
     TransactionPoisoned,
     /// The Database is corrupted
     Corrupted(String),
@@ -1498,7 +1505,10 @@ impl Display for Error {
                 )
             }
             Error::TransactionPoisoned => {
-                write!(f, "Transaction was poisoned by a panic")
+                write!(
+                    f,
+                    "Transaction was poisoned by a change that failed half way"
+                )
             }
             Error::TransactionInProgress => {
                 write!(

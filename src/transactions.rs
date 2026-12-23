@@ -5500,6 +5500,10 @@ impl crate::storage_traits::StorageWrite for WriteTransaction {
         self.open_table(definition)
             .map_err(|e| e.into_storage_error_or_internal("open_storage_table"))
     }
+
+    fn poison(&self) {
+        WriteTransaction::poison(self);
+    }
 }
 
 // ---------------------------------------------------------------------------

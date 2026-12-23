@@ -187,6 +187,12 @@ pub trait StorageWrite {
         &self,
         definition: TableDefinition<K, V>,
     ) -> crate::Result<Self::Table<'_, K, V>>;
+
+    /// Make it impossible to commit this transaction.
+    ///
+    /// Called when a change of several tables has failed half way, so that they
+    /// do not match any more.
+    fn poison(&self);
 }
 
 // ---------------------------------------------------------------------------

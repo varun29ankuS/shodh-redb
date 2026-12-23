@@ -459,13 +459,17 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for Table<'_, K, 
 
 impl<K: Key, V: Value> Sealed for Table<'_, K, V> {}
 
-/// Makes it impossible to commit the transaction, unless `disarm` is called. It is
-/// held while a tree is modified: that calls code of the key and value types, and
-/// if it panics, the tree may be half modified.
-pub(crate) struct PanicGuard<'a>(&'a WriteTransaction);
+/// Makes it impossible to commit the transaction, unless `disarm` is called.
+///
+/// It is held while a tree is modified: that calls code of the key and value types,
+/// and if it panics, the tree may be half modified. It is also held while several
+/// tables that belong together are modified, since each of the changes can fail.
+/// Create it before the first change, and after everything that may fail without
+/// harm, such as checking arguments and calling an iterator of the application.
+pub(crate) struct PanicGuard<'a, T: StorageWrite>(&'a T);
 
-impl<'a> PanicGuard<'a> {
-    pub(crate) fn new(transaction: &'a WriteTransaction) -> Self {
+impl<'a, T: StorageWrite> PanicGuard<'a, T> {
+    pub(crate) fn new(transaction: &'a T) -> Self {
         Self(transaction)
     }
 
@@ -474,7 +478,7 @@ impl<'a> PanicGuard<'a> {
     }
 }
 
-impl Drop for PanicGuard<'_> {
+impl<T: StorageWrite> Drop for PanicGuard<'_, T> {
     fn drop(&mut self) {
         self.0.poison();
     }
@@ -1053,7 +1057,7 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, K, 
 // storage_traits::WriteTable implementation for legacy Table
 // ---------------------------------------------------------------------------
 
-use crate::storage_traits::OwnedKv;
+use crate::storage_traits::{OwnedKv, StorageWrite};
 
 /// Iterator adapter that converts `(AccessGuard<K>, AccessGuard<V>)` pairs
 /// into `(OwnedKv<K>, OwnedKv<V>)` pairs for the storage trait interface.

@@ -449,6 +449,8 @@ pub(crate) struct BtreeExtractIf<
     predicate: F,
     free_on_drop: Vec<PageNumber>,
     master_free_list: Arc<Mutex<Vec<PageNumber>>>,
+    master_allocated: Arc<Mutex<PageTrackerPolicy>>,
+    // The pages that were allocated for the removals. `inner` does not read them
     allocated: Arc<Mutex<PageTrackerPolicy>>,
     mem: Arc<TransactionalMemory>,
     compression: CompressionConfig,
@@ -462,7 +464,7 @@ impl<'a, K: Key, V: Value, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) ->
         inner: BtreeRangeIter<K, V>,
         predicate: F,
         master_free_list: Arc<Mutex<Vec<PageNumber>>>,
-        allocated: Arc<Mutex<PageTrackerPolicy>>,
+        master_allocated: Arc<Mutex<PageTrackerPolicy>>,
         mem: Arc<TransactionalMemory>,
         compression: CompressionConfig,
     ) -> Self {
@@ -472,7 +474,8 @@ impl<'a, K: Key, V: Value, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) ->
             predicate,
             free_on_drop: vec![],
             master_free_list,
-            allocated,
+            master_allocated,
+            allocated: Arc::new(Mutex::new(PageTrackerPolicy::new_tracking())),
             mem,
             compression,
         }
@@ -557,7 +560,8 @@ impl<K: Key, V: Value, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> boo
     fn drop(&mut self) {
         self.inner.close();
         let mut master_free_list = self.master_free_list.lock();
-        let mut allocated = self.allocated.lock();
+        let mut allocated = self.master_allocated.lock();
+        allocated.extend(self.allocated.lock().close());
         for page in self.free_on_drop.drain(..) {
             match self.mem.free_if_uncommitted(page, &mut allocated) {
                 Ok(true) => {}

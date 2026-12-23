@@ -3228,6 +3228,15 @@ impl WriteTransaction {
             if !deferred.is_empty() {
                 system_freed_pages.lock().extend(deferred);
             }
+
+            // The same for those of non-durable commits. After the commit, it is
+            // no longer known which pages were unpersisted.
+            let mut system_freed_pages = system_freed_pages.lock();
+            for page in self.mem.deferred_nondurable_frees.lock().drain(..) {
+                if self.mem.unpersisted(page) {
+                    system_freed_pages.push(page);
+                }
+            }
         }
 
         let system_tree = system_tables.table_tree.flush_table_root_updates()?;
@@ -3377,15 +3386,6 @@ impl WriteTransaction {
                 for page in remaining {
                     self.mem.free(page, &mut PageTrackerPolicy::Ignore)?;
                 }
-            }
-        }
-
-        // Drain deferred non-durable frees. After a durable commit, all old
-        // non-durable snapshots are superseded and no reader can reference
-        // those pages.
-        for page in self.mem.deferred_nondurable_frees.lock().drain(..) {
-            if self.mem.unpersisted(page) {
-                self.mem.free(page, &mut PageTrackerPolicy::Ignore)?;
             }
         }
 

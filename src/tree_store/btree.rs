@@ -1052,9 +1052,17 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
         K: 'a0,
     {
         let iter = self.range(range)?;
-        let compression = self.compression();
+        Ok(self.extract_iter_if(iter, predicate))
+    }
 
-        let result = BtreeExtractIf::new(
+    // `iter` has to iterate over this tree
+    fn extract_iter_if<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
+        &mut self,
+        iter: BtreeRangeIter<K, V>,
+        predicate: F,
+    ) -> BtreeExtractIf<'_, K, V, F> {
+        let compression = self.compression();
+        BtreeExtractIf::new(
             &mut self.root,
             iter,
             predicate,
@@ -1062,9 +1070,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
             self.allocated_pages.clone(),
             self.mem.clone(),
             compression,
-        );
-
-        Ok(result)
+        )
     }
 
     pub(crate) fn retain_in<'a, KR, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
@@ -1076,35 +1082,9 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
         KR: Borrow<K::SelfType<'a>> + 'a,
     {
         let iter = self.range(&range)?;
-        let mut freed = vec![];
-        let compression = self.compression();
-        // Do not modify the existing tree, because we're iterating over it concurrently with the removals
-        // Performance: two-pass iterate-then-remove. Single-pass would require a
-        // draining iterator that modifies the tree during traversal, which is complex
-        // with the current page-locking model.
-        let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new_do_not_modify(
-            &mut self.root,
-            self.mem.clone(),
-            &mut freed,
-            self.allocated_pages.clone(),
-            compression,
-        );
-        for entry in iter {
-            let entry = entry?;
-            if !predicate(entry.key(), entry.value()) && operation.delete(&entry.key())?.is_none() {
-                return Err(StorageError::Internal(String::from(
-                    "retain_in: delete returned None for existing key",
-                )));
-            }
+        for removed in self.extract_iter_if(iter, |key, value| !predicate(key, value)) {
+            removed?;
         }
-        let mut freed_pages = self.freed_pages.lock();
-        let mut allocated_pages = self.allocated_pages.lock();
-        for page in freed {
-            if !self.mem.free_if_uncommitted(page, &mut allocated_pages)? {
-                freed_pages.push(page);
-            }
-        }
-
         Ok(())
     }
 

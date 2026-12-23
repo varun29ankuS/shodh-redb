@@ -1398,6 +1398,8 @@ impl Database {
                 && let Some(allocator_clean) = self.repair_live_state()?
             {
                 let durable_clean = self.is_durable_state_clean()?;
+                // Calculating the allocator state has marked the file as closed cleanly
+                self.mem.begin_writable()?;
                 let mut txn = self.begin_write().map_err(|e| e.into_storage_error())?;
                 txn.set_two_phase_commit(true);
                 txn.commit().map_err(CommitError::into_storage_error)?;
@@ -1549,7 +1551,7 @@ impl Database {
         }
         if self
             .transaction_tracker
-            .oldest_live_read_transaction()
+            .oldest_live_read_transaction_excluding_nondurable()
             .map_err(CompactionError::Storage)?
             .is_some()
         {
@@ -1650,7 +1652,7 @@ impl Database {
     pub fn compact_blobs(&mut self) -> core::result::Result<BlobCompactionReport, CompactionError> {
         if self
             .transaction_tracker
-            .oldest_live_read_transaction()
+            .oldest_live_read_transaction_excluding_nondurable()
             .map_err(CompactionError::Storage)?
             .is_some()
         {
@@ -1788,7 +1790,7 @@ impl Database {
     ) -> core::result::Result<BlobCompactionReport, CompactionError> {
         if self
             .transaction_tracker
-            .oldest_live_read_transaction()
+            .oldest_live_read_transaction_excluding_nondurable()
             .map_err(CompactionError::Storage)?
             .is_some()
         {
@@ -1945,7 +1947,7 @@ impl Database {
     ) -> core::result::Result<BlobCompactionHandle<'_>, CompactionError> {
         if self
             .transaction_tracker
-            .oldest_live_read_transaction()
+            .oldest_live_read_transaction_excluding_nondurable()
             .map_err(CompactionError::Storage)?
             .is_some()
         {

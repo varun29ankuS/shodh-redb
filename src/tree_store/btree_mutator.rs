@@ -98,8 +98,13 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
         }
     }
 
-    // Creates a new mutator which will not modify any existing uncommitted pages, or free any existing pages.
-    // It will still queue pages for future freeing in the freed vec
+    /// Creates a mutator for a tree that is being read at the same time, in the state it had
+    /// before the first change.
+    ///
+    /// `allocated` has to be a tracker of its own, that starts empty and is used for all changes
+    /// made during the same read. The pages in it were created by these changes. The reader does
+    /// not know them, so they are modified and freed as usual. All other pages are left as they
+    /// are, and queued in `freed` until the reader is done.
     pub(crate) fn new_do_not_modify(
         root: &'b mut Option<BtreeHeader>,
         mem: Arc<TransactionalMemory>,
@@ -132,8 +137,14 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
         }
     }
 
+    /// Whether the page can be modified, or freed, right away.
+    fn is_modifiable(&self, page_number: PageNumber) -> bool {
+        self.mem.uncommitted(page_number)
+            && (self.modify_uncommitted || self.allocated.lock().contains(page_number))
+    }
+
     fn conditional_free(&mut self, page_number: PageNumber) -> Result<()> {
-        if self.modify_uncommitted {
+        if self.is_modifiable(page_number) {
             let mut allocated = self.allocated.lock();
             if !self.mem.free_if_uncommitted(page_number, &mut allocated)? {
                 self.freed.push(page_number);
@@ -466,8 +477,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 }
 
                 // Fast-path for uncommitted pages, that can be modified in-place
-                if self.mem.uncommitted(page.get_page_number())
-                    && self.modify_uncommitted
+                if self.is_modifiable(page.get_page_number())
                     && LeafMutator::sufficient_insert_inplace_space(
                         &page,
                         position,
@@ -547,7 +557,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                     let page_number = page.get_page_number();
                     let existing_value = if found {
                         let (start, end) = accessor.value_range(position).unwrap();
-                        if self.modify_uncommitted && self.mem.uncommitted(page_number) {
+                        if self.is_modifiable(page_number) {
                             let arc = page.to_arc();
                             drop(page);
                             let mut allocated = self.allocated.lock();
@@ -590,7 +600,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                     let page_number = page.get_page_number();
                     let existing_value = if found {
                         let (start, end) = accessor.value_range(position).unwrap();
-                        if self.modify_uncommitted && self.mem.uncommitted(page_number) {
+                        if self.is_modifiable(page_number) {
                             let arc = page.to_arc();
                             drop(page);
                             let mut allocated = self.allocated.lock();
@@ -666,8 +676,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 )?;
 
                 if sub_result.additional_sibling.is_none()
-                    && self.modify_uncommitted
-                    && self.mem.uncommitted(page.get_page_number())
+                    && self.is_modifiable(page.get_page_number())
                 {
                     let page_number = page.get_page_number();
                     drop(page);
@@ -885,11 +894,10 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
             K::fixed_width(),
             self.value_width(),
         );
-        let uncommitted = self.mem.uncommitted(page.get_page_number());
+        let modifiable = self.is_modifiable(page.get_page_number());
 
         // Fast-path for dirty pages
-        if uncommitted
-            && self.modify_uncommitted
+        if modifiable
             && new_required_bytes >= self.mem.get_page_size() / 2
             && accessor.num_pairs() > 1
         {
@@ -952,7 +960,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
             Subtree(new_page.get_page_number(), DEFERRED)
         };
         let (start, end) = accessor.value_range(position).unwrap();
-        let guard = if uncommitted && self.modify_uncommitted {
+        let guard = if modifiable {
             let page_number = page.get_page_number();
             let arc = page.to_arc();
             drop(page);
@@ -964,8 +972,9 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 Some(AccessGuard::with_arc_page(arc, start..end))
             }
         } else {
-            // Won't be freed until the end of the transaction, so returning the page
-            // in the AccessGuard below is still safe
+            // Won't be freed before the reader of the old tree is done, if there is one, or
+            // else before the end of the transaction, so returning the page in the
+            // AccessGuard below is still safe
             self.freed.push(page.get_page_number());
             if self.compression.is_enabled() {
                 Some(AccessGuard::with_page_decompress(page, start..end)?)
@@ -1048,26 +1057,25 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
             return Ok(Box::new((Subtree(original_page_number, checksum), None)));
         }
         if let Subtree(new_child, new_child_checksum) = result {
-            let result_page =
-                if self.mem.uncommitted(original_page_number) && self.modify_uncommitted {
-                    drop(page);
-                    let mut mutpage = self.mem.get_page_mut(original_page_number)?;
-                    let mut mutator = BranchMutator::new(mutpage.memory_mut()?);
-                    mutator.write_child_page(child_index, new_child, new_child_checksum);
-                    original_page_number
-                } else {
-                    let mut builder = BranchBuilder::new(
-                        &self.mem,
-                        &self.allocated,
-                        accessor.count_children(),
-                        K::fixed_width(),
-                    );
-                    builder.push_all(&accessor);
-                    builder.replace_child(child_index, new_child, new_child_checksum);
-                    let new_page = builder.build()?;
-                    self.conditional_free(original_page_number)?;
-                    new_page.get_page_number()
-                };
+            let result_page = if self.is_modifiable(original_page_number) {
+                drop(page);
+                let mut mutpage = self.mem.get_page_mut(original_page_number)?;
+                let mut mutator = BranchMutator::new(mutpage.memory_mut()?);
+                mutator.write_child_page(child_index, new_child, new_child_checksum);
+                original_page_number
+            } else {
+                let mut builder = BranchBuilder::new(
+                    &self.mem,
+                    &self.allocated,
+                    accessor.count_children(),
+                    K::fixed_width(),
+                );
+                builder.push_all(&accessor);
+                builder.replace_child(child_index, new_child, new_child_checksum);
+                let new_page = builder.build()?;
+                self.conditional_free(original_page_number)?;
+                new_page.get_page_number()
+            };
             return Ok(Box::new((Subtree(result_page, DEFERRED), found)));
         }
 

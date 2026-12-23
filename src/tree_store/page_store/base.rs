@@ -367,6 +367,21 @@ impl PageTrackerPolicy {
         }
     }
 
+    pub(crate) fn contains(&self, page: PageNumber) -> bool {
+        match self {
+            PageTrackerPolicy::Ignore | PageTrackerPolicy::Closed => false,
+            PageTrackerPolicy::Track(x) => x.contains(&page),
+        }
+    }
+
+    /// Records all pages that `other` has recorded.
+    pub(crate) fn extend(&mut self, other: HashSet<PageNumber>) {
+        match self {
+            PageTrackerPolicy::Ignore | PageTrackerPolicy::Closed => {}
+            PageTrackerPolicy::Track(x) => x.extend(other),
+        }
+    }
+
     pub(super) fn remove(&mut self, page: PageNumber) {
         match self {
             PageTrackerPolicy::Ignore | PageTrackerPolicy::Closed => {}

@@ -837,11 +837,11 @@ impl TransactionalMemory {
         self.needs_recovery.load(Ordering::Acquire)
     }
 
-    /// Mark the database as needing recovery. Called when an I/O error occurs
+    /// Mark the database as needing recovery. Called when an error occurs
     /// during a critical operation (commit, rollback, resize) and the on-disk
-    /// state may be inconsistent. Once set, all subsequent write transactions
+    /// or allocator state may be inconsistent. Once set, all subsequent write transactions
     /// will fail with `RecoveryRequired` until the database is repaired.
-    fn mark_needs_recovery(&self) {
+    pub(crate) fn mark_needs_recovery(&self) {
         self.needs_recovery.store(true, Ordering::Release);
     }
 

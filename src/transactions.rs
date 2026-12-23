@@ -2551,10 +2551,40 @@ impl WriteTransaction {
     ///
     /// All writes performed in this transaction will be visible to future transactions, and are
     /// durable as consistent with the [`Durability`] level set by [`Self::set_durability`]
+    ///
+    /// If this fails, none of the transaction's writes are visible. An error
+    /// that can be foreseen, such as a change record that is too large, aborts
+    /// the transaction. After any other error the database must be reopened,
+    /// which repairs it, and until then [`Database::begin_write`] fails.
+    ///
+    /// [`Database::begin_write`]: crate::Database::begin_write
     pub fn commit(mut self) -> Result<(), CommitError> {
+        // On an error here `completed` is still false, so dropping `self` aborts
+        self.prepare_commit()?;
+
         // Set completed flag first, so that we don't go through the abort() path on drop, if this fails
         self.completed = true;
-        self.commit_inner()
+        // From here on pages freed by earlier transactions go back to the
+        // allocator, while the record that they are free is only removed if this
+        // transaction commits. Carrying on after a failure would free them a
+        // second time, when they may already hold new data.
+        let mut unless_committed = MarkRecoveryOnDrop {
+            mem: self.mem.clone(),
+            armed: true,
+        };
+        self.commit_inner()?;
+        unless_committed.armed = false;
+        Ok(())
+    }
+
+    /// The parts of a commit that can fail for a valid transaction, done while
+    /// it can still be aborted.
+    fn prepare_commit(&self) -> Result<(), CommitError> {
+        if matches!(self.durability, InternalDurability::None) {
+            self.transaction_tracker.check_non_durable_capacity()?;
+        }
+        self.flush_cdc_log()?;
+        Ok(())
     }
 
     fn commit_inner(&mut self) -> Result<(), CommitError> {
@@ -2593,7 +2623,6 @@ impl WriteTransaction {
         let dirty_page_count = allocated_pages.len() as u64;
         self.store_data_freed_pages(data_freed)?;
         self.store_allocated_pages(allocated_pages.into_iter().collect())?;
-        self.flush_cdc_log()?;
 
         #[cfg(feature = "logging")]
         debug!(
@@ -2749,7 +2778,7 @@ impl WriteTransaction {
         let mut cdc_table = system_tables.open_system_table(self, CDC_LOG_TABLE)?;
 
         // CDC events are inserted into system tables before the commit point (slot swap).
-        // If any insert fails, commit_inner() returns Err and abort_inner() is called,
+        // If any insert fails, prepare_commit() returns Err and abort_inner() is called,
         // which frees all pages in allocated_since_commit -- including these system table
         // pages. No orphaned CDC entries survive a failed commit.
         for (seq, event) in events.iter().enumerate() {
@@ -3566,6 +3595,21 @@ impl WriteTransaction {
         }
 
         Ok(())
+    }
+}
+
+/// Marks the database as needing recovery, unless disarmed. Covers a panic in a
+/// storage backend as well as an error.
+struct MarkRecoveryOnDrop {
+    mem: Arc<TransactionalMemory>,
+    armed: bool,
+}
+
+impl Drop for MarkRecoveryOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.mem.mark_needs_recovery();
+        }
     }
 }
 

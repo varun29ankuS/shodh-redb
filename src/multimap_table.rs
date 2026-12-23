@@ -1540,11 +1540,15 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                                 self.tree
                                     .insert(key.borrow(), &DynamicCollection::new(&inline_data))?;
                                 drop(page);
-                                let mut allocated_pages = self.allocated_pages.lock();
-                                if !self
-                                    .mem
-                                    .free_if_uncommitted(new_root, &mut allocated_pages)?
-                                {
+                                // B-tree mutations lock `freed_pages` first, and another
+                                // thread can be running one on another table of this
+                                // transaction. So do not hold both here.
+                                let freed = {
+                                    let mut allocated_pages = self.allocated_pages.lock();
+                                    self.mem
+                                        .free_if_uncommitted(new_root, &mut allocated_pages)?
+                                };
+                                if !freed {
                                     (*self.freed_pages).lock().push(new_root);
                                 }
                             } else {

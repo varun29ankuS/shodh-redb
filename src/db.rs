@@ -2409,6 +2409,10 @@ impl Database {
     pub fn begin_write(&self) -> Result<WriteTransaction, TransactionError> {
         // Fail early if there has been an I/O error -- nothing can be committed in that case
         self.mem.check_io_errors()?;
+        // Likewise if an earlier commit failed part way through
+        if self.mem.storage_failure() {
+            return Err(StorageError::RecoveryRequired.into());
+        }
         let guard = TransactionGuard::new_write(
             self.transaction_tracker.start_write_transaction()?,
             self.transaction_tracker.clone(),

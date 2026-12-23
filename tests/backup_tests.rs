@@ -656,7 +656,7 @@ fn commits_do_not_wait_for_a_slow_backup() {
     }
     storage.1.delay.store(2000, Ordering::Relaxed);
 
-    let (duration, commits, (number, slowest)) = thread::scope(|scope| {
+    let (duration, latencies) = thread::scope(|scope| {
         let backup = scope.spawn(|| {
             MAKES_BACKUP.set(true);
             let start = Instant::now();
@@ -665,22 +665,23 @@ fn commits_do_not_wait_for_a_slow_backup() {
         });
         let mut latencies = vec![];
         while !backup.is_finished() {
+            let len = storage.len();
             let start = Instant::now();
             put(latencies.len() as u64 % 2003);
-            latencies.push(start.elapsed());
+            let latency = start.elapsed();
+            latencies.push((latency, storage.len().saturating_sub(len)));
             thread::sleep(Duration::from_millis(1));
         }
-        {
-            let duration = backup.join().unwrap();
-            let slowest = latencies
-                .iter()
-                .copied()
-                .enumerate()
-                .max_by_key(|(_, time)| *time);
-            (duration, latencies.len(), slowest.unwrap())
-        }
+        (backup.join().unwrap(), latencies)
     });
-    println!("backup: {duration:?}, {commits} commits, slowest: {slowest:?}, number {number}");
+    let (slowest, growth) = *latencies.iter().max().unwrap();
+    let same_size = latencies.iter().filter(|(_, growth)| *growth == 0);
+    println!(
+        "backup: {duration:?}, {} commits, slowest: {slowest:?} (file grew by {growth}), \
+         without growth: {:?}",
+        latencies.len(),
+        same_size.max().unwrap().0
+    );
     assert!(duration > Duration::from_millis(500), "{duration:?}");
     assert!(slowest < duration / 5, "{slowest:?} {duration:?}");
 }
@@ -924,7 +925,7 @@ fn damaged_or_wrong_files_are_not_restored() {
         .map(|page| page * 4096 + 3000)
         .filter(|i| full[i - 200..i + 200] == [1; 400]);
     let mut tested = 0;
-    for i in (0..9).chain(12..32).chain(values.step_by(17)) {
+    for i in (0..9).chain(12..37).chain(values.step_by(17)) {
         let mut damaged = full.clone();
         damaged[i] ^= 0x10;
         std::fs::write(path("damaged"), &damaged).unwrap();
@@ -939,12 +940,26 @@ fn damaged_or_wrong_files_are_not_restored() {
         check(incremental("damaged", "delta"));
     }
 
-    // Damage to one of the two commit slots is harmless
-    let mut damaged = full.clone();
-    damaged[100] ^= 0x10;
-    std::fs::write(path("damaged"), &damaged).unwrap();
-    complete("damaged").unwrap();
-    assert_eq!(first_value(&path("restored")), 1);
+    // Both commit slots are the same, so damage to one of them is harmless, and
+    // it does not matter which is the primary one
+    for i in [9, 10, 11, 100, 228] {
+        let mut damaged = full.clone();
+        damaged[i] ^= 1;
+        std::fs::write(path("damaged"), &damaged).unwrap();
+        complete("damaged").unwrap();
+        assert_eq!(first_value(&path("restored")), 1);
+        std::fs::write(path("restored"), "previous").unwrap();
+    }
+    // In a database they differ. The older one must not be used instead.
+    drop(db);
+    let database = std::fs::read(path("database")).unwrap();
+    let primary_slot = 64 + 128 * usize::from(database[9] & 1);
+    for i in [9, primary_slot + 40] {
+        let mut damaged = database.clone();
+        damaged[i] ^= 1;
+        std::fs::write(path("damaged"), &damaged).unwrap();
+        check(complete("damaged"));
+    }
     incremental("full", "delta").unwrap();
     assert_eq!(first_value(&path("restored")), 3);
 }
@@ -969,4 +984,45 @@ fn space_is_reused_after_a_backup() {
     assert!(storage.len() <= after);
     // Four versions of 500 pages, and at most a region more
     assert!(after - before <= 4 * 500 * 4096 * 5 / 4 + 4 * 1024 * 1024);
+}
+
+/// All pages that were kept for the backup are free at once. If a single commit
+/// released them, it would take longer the longer the backup took.
+#[test]
+fn commits_after_a_long_backup_release_a_limited_number_of_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage(Arc::new(FastMemory::default()), Arc::default());
+    let mut db = Builder::new().create_with_backend(storage.clone()).unwrap();
+    fill(&db, 1);
+    fill(&db, 2);
+    // Also returns how many pages were allocated before
+    let commit = || {
+        let txn = db.begin_write().unwrap();
+        let pages = txn.stats().unwrap().allocated_pages();
+        txn.open_table(SEQUENCE).unwrap().insert((), 1).unwrap();
+        txn.commit().unwrap();
+        pages
+    };
+    commit();
+    commit();
+    let before = commit();
+    let path = dir.path().join("backup");
+    // Each replaces about 500 pages
+    during_backup(&db, &storage, &path, 1, || {
+        (0..40).for_each(|value| fill(&db, value));
+    });
+    let mut pages = commit();
+    assert!(pages > before + 40 * 500, "{before} {pages}");
+    let mut commits = 0;
+    while pages > before + 100 {
+        let left = commit();
+        // Three of the 40 transactions already exceed the limit of 1024. Each
+        // has less than 600 pages, including those of the system tables.
+        assert!(pages - left < 3 * 600, "{pages} {left}");
+        pages = left;
+        commits += 1;
+        assert!(commits < 30, "{before} {pages}");
+    }
+    assert!(commits > 10, "{commits}");
+    assert!(db.check_integrity().unwrap());
 }

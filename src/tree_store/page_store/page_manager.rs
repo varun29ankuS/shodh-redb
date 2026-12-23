@@ -606,6 +606,7 @@ impl TransactionalMemory {
         storage: Box<dyn StorageBackend>,
         page_size: usize,
         region_size: Option<u64>,
+        compression: Option<CompressionConfig>,
     ) -> core::result::Result<(Self, bool), DatabaseError> {
         let _region_size = region_size.unwrap_or(MAX_USABLE_REGION_SPACE);
         #[allow(clippy::cast_possible_truncation)]
@@ -671,7 +672,8 @@ impl TransactionalMemory {
         }
         let actual_region_size = layout.full_region_layout().len();
         let region_header_size = layout.full_region_layout().data_section().start;
-        let compression = header.compression;
+        // `None` uses what the header says
+        let compression = compression.unwrap_or(header.compression);
         let state = InMemoryState::new(header)?;
 
         let mem = Self {
@@ -2046,6 +2048,10 @@ impl TransactionalMemory {
             state.header.primary_slot()
         };
         (slot.blob_region_offset, slot.blob_region_length)
+    }
+
+    pub(crate) fn has_fixed_capacity(&self) -> bool {
+        self.storage.capacity().is_some()
     }
 
     /// The total number of pages the B-tree part can have and how many of them

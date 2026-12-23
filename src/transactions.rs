@@ -53,6 +53,8 @@ use log::{debug, warn};
 use portable_atomic::AtomicBool;
 use sha2::{Digest, Sha256};
 
+/// See `WriteTransaction::process_freed_pages_of`.
+const MAX_PAGES_FREED_PER_COMMIT: usize = 1024;
 const MAX_PAGES_PER_COMPACTION: usize = 1_000_000;
 
 fn xxh3_hash64(data: &[u8]) -> u64 {
@@ -3655,37 +3657,58 @@ impl WriteTransaction {
         // We assume below that PageNumber is length 8
         assert_eq!(PageNumber::serialized_size(), 8);
 
+        // Compaction needs all free pages, and uses 2-phase commits. Storage of
+        // fixed capacity could otherwise be full although pages are free.
+        let limit =
+            if (self.two_phase_commit && !self.quick_repair) || self.mem.has_fixed_capacity() {
+                None
+            } else {
+                // Twice as many transactions as were added since the last durable
+                // commit, so that the number of those that are left decreases,
+                // however many pages each of them has freed.
+                let durable = self.mem.get_last_durable_transaction_id()?.raw_id();
+                let added = self.transaction_id.raw_id().saturating_sub(durable);
+                Some(added.saturating_mul(2))
+            };
+        self.process_freed_pages_of(free_until, limit, DATA_FREED_TABLE)?;
+        self.process_freed_pages_of(free_until, limit, SYSTEM_FREED_TABLE)
+    }
+
+    /// After a long read transaction or backup, very many pages may be waiting.
+    /// Freeing all of them at once would make a single commit take long. So this
+    /// stops after `MAX_PAGES_FREED_PER_COMMIT` pages, unless they are from
+    /// `min_transactions` or fewer. The next commit continues with the rest.
+    fn process_freed_pages_of(
+        &self,
+        free_until: TransactionId,
+        min_transactions: Option<u64>,
+        definition: SystemTableDefinition<TransactionIdWithPagination, PageList>,
+    ) -> Result {
         let mut system_tables = self.system_tables.lock();
-
-        // Handle the data freed tree
-        {
-            let mut data_freed = system_tables.open_system_table(self, DATA_FREED_TABLE)?;
-            let key = TransactionIdWithPagination {
-                transaction_id: free_until.raw_id(),
-                pagination_id: 0,
-            };
-            for entry in data_freed.extract_from_if(..key, |_, _| true)? {
-                let (_, page_list) = entry?;
-                for i in 0..page_list.value().len() {
-                    self.mem
-                        .free(page_list.value().get(i), &mut PageTrackerPolicy::Ignore)?;
-                }
+        let mut freed = system_tables.open_system_table(self, definition)?;
+        let end = TransactionIdWithPagination {
+            transaction_id: free_until.raw_id(),
+            pagination_id: 0,
+        };
+        let mut pages = 0;
+        let mut transactions = 0;
+        let mut last_transaction = None;
+        // An entry is only removed when the iterator returns it
+        for entry in freed.extract_from_if(..end, |_, _| true)? {
+            let (key, page_list) = entry?;
+            for i in 0..page_list.value().len() {
+                self.mem
+                    .free(page_list.value().get(i), &mut PageTrackerPolicy::Ignore)?;
             }
-        }
-
-        // Handle the system freed tree
-        {
-            let mut system_freed = system_tables.open_system_table(self, SYSTEM_FREED_TABLE)?;
-            let key = TransactionIdWithPagination {
-                transaction_id: free_until.raw_id(),
-                pagination_id: 0,
-            };
-            for entry in system_freed.extract_from_if(..key, |_, _| true)? {
-                let (_, page_list) = entry?;
-                for i in 0..page_list.value().len() {
-                    self.mem
-                        .free(page_list.value().get(i), &mut PageTrackerPolicy::Ignore)?;
-                }
+            pages += page_list.value().len();
+            let transaction = key.value().transaction_id;
+            if last_transaction.replace(transaction) != Some(transaction) {
+                transactions += 1;
+            }
+            if min_transactions.is_some_and(|min| transactions > min)
+                && pages >= MAX_PAGES_FREED_PER_COMMIT
+            {
+                break;
             }
         }
 

@@ -6,6 +6,9 @@
   while it copied the file. Now it copies the last durable commit while writes
   continue. It verifies every page, and an existing backup is only replaced by a
   complete one. Opening a backup reads all of it once.
+* After a long read transaction or backup, commits release the pages that it kept
+  in steps. Before, the next commit released all of them, and took longer the
+  more had been written.
 * **Breaking: new incremental backups.** The earlier ones silently left out
   blobs, multimap tables, TTL tables and other data. `backup_incremental` now
   takes a full backup instead of a transaction id, and has everything.

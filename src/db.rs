@@ -975,7 +975,8 @@ impl Database {
             crate::tree_store::file_backend::FileBackend::new_internal(file, true)?,
         );
 
-        let (mem, header_valid) = TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None)?;
+        let (mem, header_valid) =
+            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, None)?;
 
         if level == VerifyLevel::Header {
             return Ok(VerifyReport {
@@ -1054,7 +1055,12 @@ impl Database {
             crate::tree_store::file_backend::FileBackend::new_internal(file, true)?,
         );
 
-        let (mem, _header_valid) = TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None)?;
+        let (mem, _header_valid) = TransactionalMemory::new_for_verify(
+            backend,
+            PAGE_SIZE,
+            None,
+            Some(CompressionConfig::None),
+        )?;
         let mem = Arc::new(mem);
 
         // 2. Discover tables from the data root (user table tree)

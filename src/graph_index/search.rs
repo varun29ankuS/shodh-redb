@@ -21,13 +21,17 @@ use crate::vector_ops::{
 /// A level is entered at this many nodes, the best ones of the level above.
 pub(super) const STARTS: usize = 4;
 
-/// The most nodes a search with a filter reads during the walk, unless `ef` is
-/// larger. Bounds its memory. Beyond it, all matching vectors are compared.
-pub(super) const MAX_FILTERED_READS: usize = 2048;
+/// The most nodes a search with a filter reads during the walk through a level,
+/// unless `ef` is larger. Bounds its memory. Beyond it, all matching vectors are
+/// compared.
+const MAX_FILTERED_READS: usize = 2048;
 
 /// A search with a filter reads all nodes that match, and of the others, which
 /// it only needs to find more, the nearest ones and then one in this many.
 const GUIDE_STRIDE: usize = 4;
+/// The same for the dot product. Near results are less often linked with each
+/// other, so with fewer guides more of them are missed.
+const DOT_GUIDE_STRIDE: usize = 2;
 
 /// A walk may always read this many nodes, however narrow it is.
 const MIN_READ_LIMIT: usize = 1024;
@@ -116,6 +120,8 @@ pub(super) trait Source: Nodes {
 pub(super) struct Target {
     pub vector: Vec<f32>,
     products: ProductTable,
+    /// See [`GUIDE_STRIDE`].
+    guide_stride: usize,
     /// Walk by dot product instead of Euclidean distance. The latter also gives
     /// the order of the cosine distance, because vectors are normalized for it.
     by_dot_product: bool,
@@ -126,6 +132,11 @@ impl Target {
         Self {
             vector,
             products: ProductTable::new(rotated),
+            guide_stride: if by_dot_product {
+                DOT_GUIDE_STRIDE
+            } else {
+                GUIDE_STRIDE
+            },
             by_dot_product,
         }
     }
@@ -508,7 +519,7 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
     fn scan_is_cheaper(&self, results: &Results) -> bool {
         let missing = results.nearest.limit - results.nearest.found.len();
         let checks = missing.saturating_mul(self.checked) / self.matched.max(1);
-        let walk = missing + checks / GUIDE_STRIDE;
+        let walk = missing + checks / self.target.guide_stride;
         let scan = match &self.filter.allowed {
             Some(allowed) => allowed.len(),
             None => {
@@ -557,7 +568,7 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
                 self.checked += 1;
                 self.matched += usize::from(is_match);
                 if !is_match {
-                    if guides >= self.ef / 2 && skipped + 1 < GUIDE_STRIDE {
+                    if guides >= self.ef / 2 && skipped + 1 < self.target.guide_stride {
                         skipped += 1;
                         continue;
                     }
@@ -754,15 +765,13 @@ pub(super) fn search(
     let ef = params.ef.unwrap_or(config.ef_search).clamp(1, MAX_EF) as usize;
     let ef = ef.max(k);
     // With a filter, the walk goes on until it has more than `k`, so that it also
-    // looks behind vectors that do not match. The estimates are less exact for
-    // the dot product.
-    let margin = if by_dot_product { ef / 2 } else { ef / 4 };
-    let collect = if filter.is_none() { k } else { k + margin };
+    // looks behind vectors that do not match.
+    let collect = if filter.is_none() { k } else { k + ef / 4 };
     // How far a walk has to go for vectors that are in the list, if they are
     // spread evenly. It costs less to compare all of a shorter list.
     let is_short = filter.allowed.as_ref().is_some_and(|allowed| {
         let checks = collect.saturating_mul(num_vectors / allowed.len().max(1));
-        allowed.len() <= collect + checks / GUIDE_STRIDE
+        allowed.len() <= collect + checks / target.guide_stride
     });
     let nearest = if ef >= candidates || ef > MAX_EF as usize || is_short {
         None
@@ -771,7 +780,7 @@ pub(super) fn search(
         let first_level = u8::from(by_dot_product).min(config.top_level);
         let mut results = Results::new(collect, first_level > 0);
         let size = (k, ef);
-        let max_reads = MAX_FILTERED_READS.max(ef.saturating_mul(2));
+        let max_reads = MAX_FILTERED_READS.max(ef * 2) * (usize::from(first_level) + 1);
         let mut filtered = FilteredWalk::new(source, config, &target, filter, size, max_reads);
         let mut starts = descend(source, shape, config, &target, first_level)?;
         let mut is_complete = true;

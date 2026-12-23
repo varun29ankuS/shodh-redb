@@ -1088,7 +1088,7 @@ fn is_index_table(name: &str) -> bool {
 fn check_not_in_graph_index(name: &str) -> Result<(), TableError> {
     if name.starts_with(GRAPH_INDEX_PREFIX) {
         return Err(TableError::Storage(StorageError::invalid_index_config(
-            format!("the table '{name}' is part of a graph index, see delete_graph_index()"),
+            alloc::format!("the table '{name}' is part of a graph index, see delete_graph_index()"),
         )));
     }
     Ok(())
@@ -1853,7 +1853,7 @@ impl WriteTransaction {
             // Without some of its tables, the rest of the index is damaged.
             existed |= (tables.delete_table(self, &table)).inspect_err(|_| {
                 if existed {
-                    self.poison()
+                    self.poison();
                 }
             })?;
         }

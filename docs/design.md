@@ -577,7 +577,7 @@ shortest new ones, for which a full node gives up a link that is not kept. If al
 another node of its part has room: following kept links without turning back ends at a node with only one.
 
 **Filters.** A link has the id of the vector it leads to, so a search with a filter reads all vectors near the query
-that match, but of the others only the nearest ones and then one in four, to see where to go on. It compares all that
+that match, but of the others only the nearest ones and then one in four (one in two for the dot product), to see where to go on. It compares all that
 match instead as soon as that seems to need fewer reads.
 
 **Changes that fail.** An insert changes several tables. If one of these changes fails, the transaction can no longer

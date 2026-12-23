@@ -281,6 +281,10 @@ impl<'a> Writer<'a> {
     fn commit(&mut self, durability: Durability) {
         self.sequence += 1;
         let n = self.sequence;
+        // Changes are only removed once they have been consumed. Compaction also
+        // uses transaction ids, so they are ahead of `sequence`.
+        let consumed = self.db.begin_read().unwrap();
+        let consumed = consumed.latest_cdc_transaction_id().unwrap().unwrap_or(0);
         let mut txn = self.db.begin_write().unwrap();
         txn.set_durability(durability).unwrap();
         txn.set_quick_repair(n % 5 == 0 && matches!(durability, Durability::Immediate));
@@ -330,7 +334,7 @@ impl<'a> Writer<'a> {
             let (_, oldest) = self.blobs[self.blobs.len() - 6];
             txn.delete_blob(&oldest).unwrap();
         }
-        txn.advance_cdc_cursor("cursor", n).unwrap();
+        txn.advance_cdc_cursor("cursor", consumed).unwrap();
         txn.commit().unwrap();
     }
 

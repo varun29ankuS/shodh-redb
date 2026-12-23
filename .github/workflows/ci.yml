@@ -25,6 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # RocksDB, which the benchmarks compare with, generates its bindings
+      - name: Install libclang
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
+
       - name: Cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -115,6 +119,11 @@ jobs:
             cas: unsafe-assume-single-core
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # RocksDB, which the benchmarks compare with, generates its bindings
+      - name: Install libclang
+        if: matrix.args
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
 
       - name: Cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -211,6 +220,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # RocksDB, which the benchmarks compare with, generates its bindings
+      - name: Install libclang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
 
       - name: Cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -430,6 +444,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # RocksDB, which the benchmarks compare with, generates its bindings
+      - name: Install libclang
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
+
       - name: Cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -456,6 +474,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # RocksDB, which the benchmarks compare with, generates its bindings
+      - name: Install libclang
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
 
       - name: Install MSRV toolchain
         run: |

@@ -18,6 +18,7 @@ const LEAF: u8 = 1;
 /// A case normally takes a few hundredths of a second.
 const TIME_LIMIT: Duration = Duration::from_secs(20);
 
+const OTHER: TableDefinition<u64, &[u8]> = TableDefinition::new("other");
 const FIXED: TableDefinition<u64, u64> = TableDefinition::new("fixed");
 const VARIABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("variable");
 const MULTIMAP: MultimapTableDefinition<u64, &[u8]> = MultimapTableDefinition::new("multimap");
@@ -220,12 +221,6 @@ fn damaged_pages_do_not_panic() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let message = info.to_string();
-        // Debug builds keep a list of the pages in use to find mistakes in this
-        // crate. Damage to the saved allocator state looks the same to it, and
-        // a release build has neither the list nor the check.
-        if cfg!(debug_assertions) && message.contains("Allocated a page that is") {
-            return;
-        }
         let seed = *hook_seed.lock().unwrap();
         let key = info.location().map(ToString::to_string).unwrap_or_default();
         hook_locations
@@ -328,4 +323,74 @@ fn a_branch_that_is_its_own_child_is_an_error() {
     assert!(table.range(5..).is_err());
     drop((table, txn, db));
     exercise(&image);
+}
+
+/// Opening a database normally does not verify it. If the saved list of free
+/// pages is damaged, later writes must still not overwrite pages in use.
+#[test]
+fn damaged_free_page_list_does_not_overwrite_data() {
+    fn content(db: &Database) -> Option<Vec<(u64, u64)>> {
+        let table = db.begin_read().ok()?.open_table(FIXED).ok()?;
+        table
+            .iter()
+            .ok()?
+            .map(|entry| entry.ok().map(|(k, v)| (k.value(), v.value())))
+            .collect()
+    }
+
+    /// The database if it could be opened after rebuilding the list.
+    fn open_and_rebuild(damaged: &[u8]) -> Option<Database> {
+        let backend = InMemoryBackend::new();
+        backend.set_len(damaged.len() as u64).unwrap();
+        backend.write(0, damaged).unwrap();
+        let rebuilt = Arc::new(Mutex::new(false));
+        let callback = rebuilt.clone();
+        let db = builder()
+            .set_repair_callback(move |_| *callback.lock().unwrap() = true)
+            .create_with_backend(backend)
+            .ok()?;
+        let rebuilt = *rebuilt.lock().unwrap();
+        rebuilt.then_some(db)
+    }
+
+    let pristine = image(true);
+    let expected = content(&open(&pristine).unwrap()).unwrap();
+    let mut rebuilt = 0;
+    for page in 1..pristine.len() / 4096 {
+        let page = page * 4096..(page + 1) * 4096;
+        let used: Vec<usize> = page.filter(|i| pristine[*i] != 0).collect();
+        if used.len() < 8 {
+            continue;
+        }
+        let damage = |offset: usize| {
+            let mut damaged = pristine.clone();
+            damaged[offset] = !damaged[offset];
+            open_and_rebuild(&damaged)
+        };
+        // Only pages with the list matter here
+        if [4, 3, 2]
+            .iter()
+            .all(|n| damage(used[used.len() / n]).is_none())
+        {
+            continue;
+        }
+        for offset in used.iter().skip(1).step_by(used.len().div_ceil(20)) {
+            let Some(db) = damage(*offset) else { continue };
+            assert!(content(&db).as_ref() == Some(&expected), "offset {offset}");
+            rebuilt += 1;
+            for round in 0..3 {
+                let txn = db.begin_write().unwrap();
+                {
+                    let mut table = txn.open_table(OTHER).unwrap();
+                    for i in 0..100 {
+                        table.insert(&i, [round; 300].as_slice()).unwrap();
+                    }
+                }
+                txn.commit().unwrap();
+            }
+            assert!(content(&db).as_ref() == Some(&expected), "offset {offset}");
+        }
+    }
+    // Damage to the list alone does not make the data inaccessible
+    assert!(rebuilt > 0);
 }

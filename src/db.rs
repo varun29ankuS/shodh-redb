@@ -804,13 +804,22 @@ impl Database {
     }
 
     pub(crate) fn verify_primary_checksums(mem: Arc<TransactionalMemory>) -> Result<bool> {
+        Self::verify_primary_checksums_except(mem, None)
+    }
+
+    /// Like `verify_primary_checksums`, but the entries of the system table
+    /// `rebuildable` may be damaged.
+    fn verify_primary_checksums_except(
+        mem: Arc<TransactionalMemory>,
+        rebuildable: Option<&str>,
+    ) -> Result<bool> {
         let table_tree = TableTree::new(
             mem.get_data_root(),
             PageHint::None,
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
-        if !table_tree.verify_checksums()? {
+        if !table_tree.verify_checksums(None)? {
             return Ok(false);
         }
         let system_table_tree = TableTree::new(
@@ -819,7 +828,7 @@ impl Database {
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
-        if !system_table_tree.verify_checksums()? {
+        if !system_table_tree.verify_checksums(rebuildable)? {
             return Ok(false);
         }
 
@@ -2078,7 +2087,10 @@ impl Database {
         mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
         repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
     ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
-        if !Self::verify_primary_checksums(mem.clone())? {
+        // This recreates the allocator state, so it does not matter whether the
+        // saved one is damaged
+        let rebuildable = Some(ALLOCATOR_STATE_TABLE_NAME);
+        if !Self::verify_primary_checksums_except(mem.clone(), rebuildable)? {
             if mem.used_two_phase_commit() {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
                     "Primary is corrupted despite 2-phase commit".to_string(),
@@ -2097,7 +2109,7 @@ impl Database {
             // have poisoned it with pages that just got rolled back by repair_primary_corrupted(), since
             // that rolls back a partially committed transaction.
             mem.clear_read_cache();
-            if !Self::verify_primary_checksums(mem.clone())? {
+            if !Self::verify_primary_checksums_except(mem.clone(), rebuildable)? {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
                     "Failed to repair database. All roots are corrupted".to_string(),
                 )));
@@ -2373,6 +2385,12 @@ impl Database {
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
+        // Everything that is allocated from now on depends on this state. With a
+        // damaged one, pages in use would be overwritten, so verify it even
+        // though other tables are not verified when opening a database.
+        if !system_table_tree.verify_table_list_checksum()? {
+            return Ok(None);
+        }
         let Some(allocator_state_table) = system_table_tree
             .get_table::<AllocatorStateKey, &[u8]>(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
             .map_err(|e| e.into_storage_error_or_internal("Unexpected TableError"))?
@@ -2392,6 +2410,12 @@ impl Database {
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
+
+        if !tree.verify_checksum()? {
+            #[cfg(feature = "logging")]
+            warn!("The saved allocator state is damaged");
+            return Ok(None);
+        }
 
         // Make sure this isn't stale allocator state left over from a previous transaction
         if !mem.is_valid_allocator_state(&tree)? {

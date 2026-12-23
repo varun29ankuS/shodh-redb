@@ -1199,7 +1199,17 @@ impl RawBtree {
 
     pub(crate) fn verify_checksum(&self) -> Result<bool> {
         if let Some(header) = self.root {
-            self.verify_checksum_helper(header.root, header.checksum, 0, &mut 0)
+            self.verify_checksum_helper(header.root, header.checksum, true, 0, &mut 0)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Like `verify_checksum`, but accepts damaged entries. Only what is needed
+    /// to find and free all pages of the tree has to be intact.
+    pub(crate) fn verify_page_references(&self) -> Result<bool> {
+        if let Some(header) = self.root {
+            self.verify_checksum_helper(header.root, header.checksum, false, 0, &mut 0)
         } else {
             Ok(true)
         }
@@ -1209,6 +1219,7 @@ impl RawBtree {
         &self,
         page_number: PageNumber,
         expected_checksum: Checksum,
+        verify_leaves: bool,
         depth: u32,
         visited: &mut u64,
     ) -> Result<bool> {
@@ -1217,6 +1228,7 @@ impl RawBtree {
         let page = self.mem.get_page(page_number)?;
         let node_mem = page.memory();
         Ok(match node_mem[0] {
+            LEAF if !verify_leaves => true,
             LEAF => {
                 if let Ok(computed) =
                     leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size)
@@ -1242,7 +1254,13 @@ impl RawBtree {
                     let checksum = accessor
                         .child_checksum(i)
                         .ok_or_else(|| StorageError::invalid_child_checksum(page_number, i))?;
-                    if !self.verify_checksum_helper(child, checksum, depth + 1, visited)? {
+                    if !self.verify_checksum_helper(
+                        child,
+                        checksum,
+                        verify_leaves,
+                        depth + 1,
+                        visited,
+                    )? {
                         return Ok(false);
                     }
                 }

@@ -116,13 +116,21 @@ impl TableTree {
         self.tree.transaction_guard()
     }
 
-    pub(crate) fn verify_checksums(&self) -> Result<bool> {
+    /// Verifies only the list of tables, not the tables.
+    pub(crate) fn verify_table_list_checksum(&self) -> Result<bool> {
+        self.tree.verify_checksum()
+    }
+
+    /// Verifies all tables. The entries of `rebuildable`, a table whose content
+    /// can be recreated from the others, may be damaged.
+    pub(crate) fn verify_checksums(&self, rebuildable: Option<&str>) -> Result<bool> {
         if !self.tree.verify_checksum()? {
             return Ok(false);
         }
 
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
+            let is_rebuildable = rebuildable == Some(entry.key());
             let definition = entry.value_checked()?;
             match definition {
                 InternalTableDefinition::Normal {
@@ -136,15 +144,18 @@ impl TableTree {
                     } else {
                         fixed_value_size
                     };
-                    if let Some(header) = table_root
-                        && !RawBtree::new(
-                            Some(header),
-                            fixed_key_size,
-                            effective_value_size,
-                            self.mem.clone(),
-                        )
-                        .verify_checksum()?
-                    {
+                    let tree = RawBtree::new(
+                        table_root,
+                        fixed_key_size,
+                        effective_value_size,
+                        self.mem.clone(),
+                    );
+                    let intact = if is_rebuildable {
+                        tree.verify_page_references()?
+                    } else {
+                        tree.verify_checksum()?
+                    };
+                    if !intact {
                         return Ok(false);
                     }
                 }

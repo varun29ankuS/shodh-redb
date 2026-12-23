@@ -2,8 +2,8 @@
 #![cfg(feature = "compression_lz4")]
 
 use shodh_redb::{
-    Builder, CompressionConfig, Database, MultimapTableDefinition, ReadableDatabase,
-    ReadableMultimapTable, ReadableTable, ReadableTableMetadata, TableDefinition,
+    Builder, CompressionConfig, Database, MultimapTableDefinition, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
 };
 
 const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("compressed_values");
@@ -18,7 +18,7 @@ fn compressed_db(file: &tempfile::NamedTempFile) -> Database {
 }
 
 fn multimap_value(i: u64) -> Vec<u8> {
-    let mut value = i.to_be_bytes().to_vec();
+    let mut value = format!("{i:08}").into_bytes();
     value.resize(100, 7);
     value
 }

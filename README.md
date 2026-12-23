@@ -62,7 +62,7 @@ Every edge vector database (sqlite-vec, LanceDB, Qdrant) bolts vector search ont
 - **TTL tables** -- per-key expiration for sessions, caches, and ephemeral agent state
 - **CDC** -- row-level change capture for replication and reactive pipelines
 - **Composite queries** -- ranked fusion across semantic, temporal, and causal signals
-- **Runs anywhere** -- `no_std` core compiles to wasm32, ARM Cortex, RISC-V. No allocator, no filesystem required
+- **Runs anywhere** -- `no_std` core compiles to wasm32, ARM Cortex, RISC-V. Needs a heap, but no operating system or filesystem. See [`embedded`](embedded/README.md) for running it on a board
 
 One binary. One file. ACID crash-safe.
 

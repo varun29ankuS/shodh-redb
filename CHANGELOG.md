@@ -41,6 +41,8 @@
   their files stay as they are. Versions before 0.7 report an index that is not
   or not completely trained as not trained. Calling `train` there removes its
   vectors.
+* **Vector searches with a filter no longer return vectors without metadata.** Before,
+  these matched every filter. To find them, give them metadata.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

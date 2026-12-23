@@ -174,7 +174,8 @@ pub struct SearchParams {
     /// Diversity-aware probe selection. Default: disabled (lambda=0.0).
     pub diversity: DiversityConfig,
     /// Optional metadata filter. When set, candidates whose metadata does not
-    /// match this predicate are excluded before entering the top-K heap.
+    /// match this predicate, or that have no metadata, are excluded before entering
+    /// the top-K heap.
     pub filter: Option<MetadataFilter>,
 }
 

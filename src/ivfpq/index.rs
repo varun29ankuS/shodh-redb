@@ -1170,12 +1170,12 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                     let dist = adc.to_f32(raw) - cluster_bias;
                     let vid = blob.vector_id(i);
 
-                    // Vectors without metadata pass the filter -- absence
-                    // of metadata is not a filter match failure.
+                    // Vectors without metadata do not match any filter
                     if let Some(ref filter) = params.filter
                         && let Some(ref mt) = meta_table
-                        && let Some(guard) = mt.st_get(&vid)?
-                        && !passes_filter(guard.value(), filter)
+                        && !mt
+                            .st_get(&vid)?
+                            .is_some_and(|guard| passes_filter(guard.value(), filter))
                     {
                         continue;
                     }
@@ -1542,11 +1542,11 @@ macro_rules! impl_exact_search {
                 query,
                 metric,
                 params.k,
-                // Vectors without metadata pass the filter, as in the clusters
+                // Vectors without metadata do not match, as in the clusters
                 |id| match filter {
                     Some((filter, ref metadata)) => Ok(metadata
                         .st_get(&id)?
-                        .is_none_or(|bytes| passes_filter(bytes.value(), filter))),
+                        .is_some_and(|bytes| passes_filter(bytes.value(), filter))),
                     None => Ok(true),
                 },
             )
@@ -1901,12 +1901,12 @@ impl ReadOnlyIvfPqIndex {
                     let dist = adc.to_f32(raw) - cluster_bias;
                     let vid = blob.vector_id(i);
 
-                    // Vectors without metadata pass the filter -- absence
-                    // of metadata is not a filter match failure.
+                    // Vectors without metadata do not match any filter
                     if let Some(ref filter) = params.filter
                         && let Some(ref mt) = meta_table
-                        && let Some(guard) = mt.st_get(&vid)?
-                        && !passes_filter(guard.value(), filter)
+                        && !mt
+                            .st_get(&vid)?
+                            .is_some_and(|guard| passes_filter(guard.value(), filter))
                     {
                         continue;
                     }

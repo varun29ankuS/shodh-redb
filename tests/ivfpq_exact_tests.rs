@@ -6,7 +6,7 @@ use shodh_redb::{
     Neighbor, ReadableDatabase, SearchParams, StorageBackend, backends::InMemoryBackend, l2_norm,
     l2_normalized,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DIM: usize = 16;
 
@@ -190,9 +190,9 @@ fn an_empty_index_finds_nothing() {
     }
 }
 
-/// Vectors without metadata pass every filter, as in a trained index.
+/// Vectors without metadata do not match any filter, before training and after.
 #[test]
-fn filters_apply_to_exact_search() {
+fn filters_only_find_matching_metadata() {
     let definition = definition(DistanceMetric::EuclideanSq, false);
     let db = database();
     let mut random = Random(5);
@@ -218,7 +218,8 @@ fn filters_apply_to_exact_search() {
     }
     txn.commit().unwrap();
 
-    model.retain(|id, _| id % 10 == 0 || id % 3 == 2 || *id == 1);
+    let vectors: Vec<_> = model.iter().map(|(id, v)| (*id, v.clone())).collect();
+    model.retain(|id, _| id % 10 != 0 && id % 3 == 2);
     let filter = MetadataFilter::Eq("group".into(), MetadataValue::U64(2));
     let txn = db.begin_read().unwrap();
     let index = txn.open_ivfpq_index(&definition).unwrap();
@@ -231,6 +232,25 @@ fn filters_apply_to_exact_search() {
             brute_force(&model, DistanceMetric::EuclideanSq, true, &query, k)
         );
     }
+    drop(index);
+    drop(txn);
+
+    let mut params = SearchParams::top_k(500).with_filter(filter);
+    params.nprobe = u32::MAX;
+    params.candidates = 500;
+    let ids = |found: &[Neighbor<u64>]| -> BTreeSet<u64> { found.iter().map(|n| n.key).collect() };
+    let expected: BTreeSet<u64> = model.keys().copied().collect();
+    let query = random.vector();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut index = txn.open_ivfpq_index(&definition).unwrap();
+        index.train(vectors.into_iter(), 5).unwrap();
+        assert_eq!(ids(&index.search(&query, &params).unwrap()), expected);
+    }
+    txn.commit().unwrap();
+    let txn = db.begin_read().unwrap();
+    let index = txn.open_ivfpq_index(&definition).unwrap();
+    assert_eq!(ids(&index.search(&txn, &query, &params).unwrap()), expected);
 }
 
 #[test]

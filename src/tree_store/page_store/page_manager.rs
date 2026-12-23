@@ -199,7 +199,6 @@ pub(crate) struct TransactionalMemory {
 }
 
 impl TransactionalMemory {
-    #[allow(clippy::too_many_arguments)]
     /// Whether a file without a magic number is what a crash during the
     /// initialization below leaves behind.
     ///
@@ -238,6 +237,7 @@ impl TransactionalMemory {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         file: Box<dyn StorageBackend>,
         // Allow initializing a new database in an empty file

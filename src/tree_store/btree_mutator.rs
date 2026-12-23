@@ -8,7 +8,9 @@ use crate::tree_store::btree_base::{
 use crate::tree_store::btree_mutator::DeletionResult::{
     DeletedBranch, DeletedLeaf, PartialBranch, PartialLeaf, Subtree,
 };
-use crate::tree_store::page_store::compression::{CompressionConfig, compress_value};
+use crate::tree_store::page_store::compression::{
+    CompressionConfig, UNCOMPRESSED_ENVELOPE_SIZE, compress_value, store_uncompressed,
+};
 use crate::tree_store::page_store::{Page, PageImpl, PageMut};
 use crate::tree_store::{
     AccessGuardMutInPlace, BtreeHeader, PageNumber, PageTrackerPolicy, RawLeafBuilder,
@@ -294,8 +296,35 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
         // Shorter values -> more fit per leaf -> fewer pages -> smaller files.
         let raw_value_bytes = V::as_bytes(value);
         let compressed_value = compress_value(raw_value_bytes.as_ref(), self.compression);
-        let value_bytes_ref = compressed_value.as_slice();
+        self.insert_stored(key, &compressed_value)
+    }
 
+    /// Insert a value that the caller fills in through the returned guard.
+    ///
+    /// It is never compressed: the bytes the caller will write are not known
+    /// yet, and the guard has to cover all of them in place.
+    pub(crate) fn insert_reserved(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> Result<AccessGuardMutInPlace<'a, V>> {
+        let bytes = V::as_bytes(value);
+        let bytes = bytes.as_ref();
+        if !self.compression.is_enabled() || bytes.is_empty() {
+            return Ok(self.insert_stored(key, bytes)?.1);
+        }
+        let (_, mut guard) = self.insert_stored(key, &store_uncompressed(bytes))?;
+        guard.skip_prefix(UNCOMPRESSED_ENVELOPE_SIZE);
+        Ok(guard)
+    }
+
+    /// Insert a value in the form in which it is stored in the leaf.
+    #[allow(clippy::type_complexity)]
+    fn insert_stored(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value_bytes_ref: &[u8],
+    ) -> Result<(Option<AccessGuard<'a, V>>, AccessGuardMutInPlace<'a, V>)> {
         let (new_root, old_value, guard) = if let Some(BtreeHeader {
             root: p,
             checksum,

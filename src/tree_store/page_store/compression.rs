@@ -96,6 +96,9 @@ const MIN_VALUE_COMPRESS_SIZE: usize = 64;
 /// Size of the compressed value envelope header (flags + `original_size`).
 const VALUE_ENVELOPE_SIZE: usize = 5;
 
+/// Bytes that [`store_uncompressed`] puts in front of a value.
+pub(crate) const UNCOMPRESSED_ENVELOPE_SIZE: usize = 1;
+
 /// Flags byte encoding for compressed values.
 const VALUE_FLAG_COMPRESSED: u8 = 0x01;
 #[cfg(feature = "compression_lz4")]
@@ -144,8 +147,14 @@ pub(crate) fn compress_value(data: &[u8], config: CompressionConfig) -> Vec<u8> 
         }
     }
 
-    // Compression not attempted or not beneficial -- prepend 0x00 flags byte
-    let mut out = Vec::with_capacity(1 + data.len());
+    // Compression not attempted or not beneficial
+    store_uncompressed(data)
+}
+
+/// Wrap `data` the way a compressed database stores values it did not compress:
+/// a 0x00 flags byte followed by the bytes themselves.
+pub(crate) fn store_uncompressed(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UNCOMPRESSED_ENVELOPE_SIZE + data.len());
     out.push(0x00);
     out.extend_from_slice(data);
     out

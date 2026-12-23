@@ -124,7 +124,7 @@ impl GraphIndexDefinition {
             next_node: 0,
             entry: 0,
             top_level: 0,
-            length_scale: 0.0,
+            mean_weight: 0.0,
         }
     }
 }
@@ -186,10 +186,10 @@ pub struct GraphIndexConfig {
     /// The node where searches begin, on the top level.
     pub(super) entry: u64,
     pub(super) top_level: u8,
-    /// Times the sixth power of its length, this is the probability that a vector
-    /// gets on level 1. Follows the lengths of the inserted vectors. Only for the
-    /// dot product, and zero until there is a vector that is not zero.
-    pub(super) length_scale: f64,
+    /// Mean of the weights of the last vectors, which decide on which level a
+    /// vector is. Only for the dot product, and zero until there is a vector that
+    /// is not zero.
+    pub(super) mean_weight: f64,
 }
 
 fn metric_byte(metric: DistanceMetric) -> u8 {
@@ -228,7 +228,7 @@ impl GraphIndexConfig {
 
     /// Layout, little-endian: version (1), metric (1), top level (1), zero (1),
     /// dim (4), links (2), max degree (2), ef construction (4), ef search (4),
-    /// zero (4), seed (8), vectors (8), next node (8), entry (8), length scale (8),
+    /// zero (4), seed (8), vectors (8), next node (8), entry (8), mean weight (8),
     /// zero (8).
     pub(super) fn encode(&self) -> [u8; CONFIG_SIZE] {
         let mut buf = [0; CONFIG_SIZE];
@@ -244,7 +244,7 @@ impl GraphIndexConfig {
         buf[32..40].copy_from_slice(&self.num_vectors.to_le_bytes());
         buf[40..48].copy_from_slice(&self.next_node.to_le_bytes());
         buf[48..56].copy_from_slice(&self.entry.to_le_bytes());
-        buf[56..64].copy_from_slice(&self.length_scale.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.mean_weight.to_le_bytes());
         buf
     }
 
@@ -284,7 +284,7 @@ impl GraphIndexConfig {
             next_node: u64_at(40),
             entry: u64_at(48),
             top_level: data[2],
-            length_scale: f64::from_bits(u64_at(56)),
+            mean_weight: f64::from_bits(u64_at(56)),
         };
         if config.validate().is_err() {
             return Err(corrupted("value out of range"));
@@ -293,8 +293,8 @@ impl GraphIndexConfig {
             || config.next_node > MAX_NODES
             || config.num_vectors > config.next_node
             || (config.num_vectors > 0 && config.entry >= config.next_node)
-            || !config.length_scale.is_finite()
-            || config.length_scale < 0.0
+            || !config.mean_weight.is_finite()
+            || config.mean_weight < 0.0
         {
             return Err(corrupted("inconsistent"));
         }

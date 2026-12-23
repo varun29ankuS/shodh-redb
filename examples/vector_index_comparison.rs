@@ -14,8 +14,8 @@ mod vectors;
 use shodh_redb::backends::FileBackend;
 use shodh_redb::{
     BackendError, Builder, Database, DistanceMetric, GraphIndexDefinition, GraphSearchParams,
-    IvfPqIndexDefinition, Neighbor, ReadTransaction, ReadableDatabase, SearchParams,
-    StorageBackend,
+    IvfPqIndexDefinition, MetadataFilter, MetadataMap, MetadataValue, Neighbor, ReadTransaction,
+    ReadableDatabase, SearchParams, StorageBackend,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -372,6 +372,19 @@ fn main() {
         println!("\nonly some vectors match, without a relation to their position");
         let definition = GraphIndexDefinition::new("graph", dim, metric);
         let path = dir.path().join("graph");
+        {
+            let (db, _) = open(&path, LARGE_CACHE);
+            let txn = db.begin_write().unwrap();
+            {
+                let mut index = txn.open_graph_index(&definition).unwrap();
+                for id in 0..(data.vectors.len() + data.more.len()) as u64 {
+                    let mut metadata = MetadataMap::new();
+                    metadata.insert("group", MetadataValue::U64(id % 30));
+                    index.insert_metadata(id, &metadata).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
         for one_in in [2, 10, 30, 100, 300, 1000] {
             let matches = |id: u64| id.is_multiple_of(one_in);
             let total = (data.vectors.len() + data.more.len()) as u64;
@@ -379,7 +392,11 @@ fn main() {
             let truth = data.truth(matches);
             let params = GraphSearchParams::top_k(K);
             let open = |txn: &ReadTransaction| txn.open_graph_index(&definition).unwrap();
-            let settings = [
+            // Finding so many is not possible by walking.
+            let all = GraphSearchParams::top_k(5000);
+            let group = MetadataFilter::Eq("group".into(), MetadataValue::U64(0));
+            let by_metadata = GraphSearchParams::top_k(K).with_filter(group);
+            let mut settings = vec![
                 Setting {
                     name: format!("1 in {one_in}, predicate"),
                     search: Box::new(|txn, query| {
@@ -395,6 +412,24 @@ fn main() {
                     }),
                 },
             ];
+            if one_in == 30 {
+                settings.push(Setting {
+                    name: format!("1 in {one_in}, metadata"),
+                    search: Box::new(|txn, query| {
+                        open(txn).search(txn, query, &by_metadata).unwrap()
+                    }),
+                });
+            }
+            if one_in >= 30 {
+                settings.push(Setting {
+                    name: format!("1 in {one_in}, comparing all of them"),
+                    search: Box::new(|txn, query| {
+                        let mut found = open(txn).search_ids(txn, query, &all, &allowed).unwrap();
+                        found.truncate(K);
+                        found
+                    }),
+                });
+            }
             measure(&path, &data, &truth, &settings);
         }
     }

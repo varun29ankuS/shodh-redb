@@ -543,7 +543,7 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
         let mut guides = 0;
         let mut skipped = 0;
         while let Some(Reverse(next)) = open.pop() {
-            if reads >= self.ef
+            if reads >= self.ef + self.ef / 2
                 && results.nearest.is_full()
                 && (results.nearest.found.peek()).is_some_and(|x| next.estimate >= x.distance)
             {
@@ -750,14 +750,20 @@ pub(super) fn search(
 
     let ef = params.ef.unwrap_or(config.ef_search).clamp(1, MAX_EF) as usize;
     let ef = ef.max(k);
-    let nearest = if ef >= candidates || ef > MAX_EF as usize {
+    // With a filter, the walk goes on until it has more than `k`, so that it also
+    // looks behind vectors that do not match.
+    let collect = if filter.is_none() { k } else { k + ef / 4 };
+    // How far a walk has to go for vectors that are in the list, if they are
+    // spread evenly. It costs less to compare all of a shorter list.
+    let is_short = filter.allowed.as_ref().is_some_and(|allowed| {
+        let checks = collect.saturating_mul(num_vectors / allowed.len().max(1));
+        allowed.len() <= collect + checks / GUIDE_STRIDE
+    });
+    let nearest = if ef >= candidates || ef > MAX_EF as usize || is_short {
         None
     } else {
         // The upper level has the longest vectors, which are likely results.
         let first_level = u8::from(by_dot_product).min(config.top_level);
-        // With a filter, the walk goes on until it has more than `k`, so that it
-        // also looks behind vectors that do not match.
-        let collect = if filter.is_none() { k } else { k + ef / 8 };
         let mut results = Results::new(collect, first_level > 0);
         let size = (k, ef);
         let mut filtered =

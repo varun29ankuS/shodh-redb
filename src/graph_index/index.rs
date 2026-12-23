@@ -23,6 +23,7 @@ use crate::ivfpq::MetadataMap;
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
 use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
+use crate::table::PanicGuard;
 use crate::vector_ops::{DistanceMetric, Neighbor, euclidean_distance_sq, sqrt_f32};
 
 const CONFIG_KEY: &str = "config";
@@ -975,10 +976,15 @@ impl Groups {
     }
 }
 
-/// Which part of the vectors is on level 1 for the dot product.
-const LONG_VECTORS: f64 = 1.0 / 8.0;
+/// How many vectors the mean weight is taken of, more or less. With fewer it
+/// varies more, with more it takes longer to follow the data.
+const MEAN_OF: u64 = 1024;
+/// A single vector counts at most this many times the mean, so that it does not
+/// keep the next ones from the upper levels.
+const MAX_WEIGHT: f64 = 300.0;
 
 /// Choose the highest level of a new node.
+#[allow(clippy::cast_precision_loss)] // A small number
 pub(super) fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f32]) -> u8 {
     let mut random = Random(config.seed ^ node.wrapping_mul(0xD6E8_FEB8_6659_FD93));
     let mut probability = 1.0 / 16.0;
@@ -987,17 +993,15 @@ pub(super) fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f
         // The sixth power of the length was best in measurements.
         let length_sq: f64 = vector.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
         let weight = length_sq * length_sq * length_sq;
+        probability = 0.0;
         if weight > 0.0 {
-            if config.length_scale == 0.0 {
-                config.length_scale = LONG_VECTORS / weight;
+            let mean = &mut config.mean_weight;
+            if *mean == 0.0 {
+                *mean = weight;
             }
-            probability = (config.length_scale * weight).min(1.0);
-            // Changes slowly, so a single vector has little influence, but goes
-            // on until the right part of the vectors is chosen.
-            config.length_scale *= 1.0 + 0.2 * (LONG_VECTORS - probability);
-            config.length_scale = config.length_scale.clamp(1e-300, 1e300);
-        } else {
-            probability = 0.0;
+            let count = (node + 1).min(MEAN_OF) as f64;
+            *mean += (weight.min(MAX_WEIGHT * *mean) - *mean) / count;
+            probability = weight / *mean / 8.0;
         }
     }
     let mut level = 0;
@@ -1099,8 +1103,10 @@ fn select(candidates: &[Candidate], links: usize) -> Vec<u64> {
 /// A graph vector index opened for writing.
 ///
 /// Obtained via [`crate::WriteTransaction::open_graph_index`]. Every operation
-/// leaves a complete index in the transaction, and none if it fails because of
-/// its arguments or of damaged data.
+/// leaves a complete index in the transaction, also if it fails because of its
+/// arguments or of damaged data. If it fails because it cannot write, such as for
+/// lack of space, the transaction can no longer be committed: see
+/// [`CommitError::TransactionPoisoned`](crate::CommitError::TransactionPoisoned).
 pub struct GraphIndex<'txn, T: StorageWrite> {
     txn: &'txn T,
     name: String,
@@ -1128,17 +1134,20 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
             config
         } else {
             // Readers expect all tables to exist.
+            let guard = PanicGuard::new(txn);
             let nodes = txn.open_storage_table(bytes_table::<u64>(&nodes_name(&name)))?;
             let ids = txn.open_storage_table(ids_table(&ids_name(&name)))?;
             txn.open_storage_table(bytes_table::<u64>(&metadata_name(&name)))?;
             if nodes.st_range(None, None, true, true)?.next().is_some()
                 || ids.st_range(None, None, true, true)?.next().is_some()
             {
+                guard.disarm();
                 return Err(StorageError::Corrupted(format!(
                     "graph index '{name}': there are vectors, but the settings are missing"
                 )));
             }
             settings.st_insert(&CONFIG_KEY, &requested.encode().as_slice())?;
+            guard.disarm();
             requested
         };
         drop(settings);
@@ -1187,8 +1196,11 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         }))
     }
 
-    /// Run operations that change nodes, and store what they changed, also if a
-    /// later one of them fails.
+    /// Run operations that change several tables. The transaction can only be
+    /// committed if all their changes are stored.
+    ///
+    /// The result of `run` is an error if an operation was not possible, which
+    /// leaves the ones before it. Everything else that fails goes the way of `?`.
     #[allow(clippy::type_complexity)]
     fn change<R>(
         &mut self,
@@ -1196,7 +1208,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
             &mut Editor<T::Table<'txn, u64, &'static [u8]>>,
             &mut T::Table<'txn, u64, u64>,
             &mut GraphIndexConfig,
-        ) -> crate::Result<R>,
+        ) -> crate::Result<crate::Result<R>>,
     ) -> crate::Result<R> {
         // Another handle may have changed the index.
         let before = self.read_config()?;
@@ -1224,16 +1236,19 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         let mut ids = self
             .txn
             .open_storage_table(ids_table(&ids_name(&self.name)))?;
+        let table_name = settings_name(&self.name);
+        let mut settings = self
+            .txn
+            .open_storage_table(bytes_table::<&str>(&table_name))?;
         let mut config = before.clone();
-        let result = run(&mut editor, &mut ids, &mut config);
+
+        let guard = PanicGuard::new(self.txn);
+        let result = run(&mut editor, &mut ids, &mut config)?;
         editor.flush()?;
         if config != before {
-            let table_name = settings_name(&self.name);
-            let mut table = self
-                .txn
-                .open_storage_table(bytes_table::<&str>(&table_name))?;
-            table.st_insert(&CONFIG_KEY, &config.encode().as_slice())?;
+            settings.st_insert(&CONFIG_KEY, &config.encode().as_slice())?;
         }
+        guard.disarm();
         self.config = config;
         result
     }
@@ -1252,6 +1267,9 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
     /// Writes less than single inserts, because each record that several of them
     /// change is written once. If a vector is not valid, this fails, and the ones
     /// before it are inserted.
+    ///
+    /// Vectors are written while the iterator is read, to limit the memory. So if
+    /// the iterator panics, the transaction can no longer be committed.
     pub fn insert_batch<I, V>(&mut self, vectors: I) -> crate::Result<u64>
     where
         I: IntoIterator<Item = (u64, V)>,
@@ -1262,19 +1280,26 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         self.change(|nodes, ids, config| {
             let mut new = 0;
             for (id, vector) in vectors {
-                let vector = prepare_vector(&name, config, vector.as_ref())?;
+                let vector = match prepare_vector(&name, config, vector.as_ref()) {
+                    Ok(vector) => vector,
+                    Err(error) => return Ok(Err(error)),
+                };
                 let old = ids.st_get(&id)?.map(|x| x.value());
                 let mut next = config.clone();
-                let result = replace(nodes, &mut next, id, old, vector);
-                let Some(node) = result.inspect_err(|_| nodes.operation.clear())? else {
-                    continue;
+                let node = match replace(nodes, &mut next, id, old, vector) {
+                    Ok(Some(node)) => node,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        nodes.operation.clear();
+                        return Ok(Err(error));
+                    }
                 };
                 ids.st_insert(&id, &node)?;
                 *config = next;
                 nodes.finish_operation(memory)?;
                 new += u64::from(old.is_none());
             }
-            Ok(new)
+            Ok(Ok(new))
         })
     }
 
@@ -1285,7 +1310,8 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
 
     /// Remove vectors and their metadata. Returns how many were there.
     ///
-    /// Writes less than removing them one at a time.
+    /// Writes less than removing them one at a time. If the iterator panics, the
+    /// transaction can no longer be committed.
     pub fn remove_batch(&mut self, ids: impl IntoIterator<Item = u64>) -> crate::Result<u64> {
         let memory = self.batch_memory;
         let mut metadata = self
@@ -1298,16 +1324,17 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
                     continue;
                 };
                 let mut next = config.clone();
-                nodes
-                    .remove(&mut next, node)
-                    .inspect_err(|_| nodes.operation.clear())?;
+                if let Err(error) = nodes.remove(&mut next, node) {
+                    nodes.operation.clear();
+                    return Ok(Err(error));
+                }
                 nodes_by_id.st_remove(&id)?;
                 metadata.st_remove(&id)?;
                 *config = next;
                 nodes.finish_operation(memory)?;
                 removed += 1;
             }
-            Ok(removed)
+            Ok(Ok(removed))
         })
     }
 
@@ -1317,6 +1344,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
     /// [`crate::WriteTransaction::delete_graph_index`].
     pub fn clear(&mut self) -> crate::Result<()> {
         let mut config = self.read_config()?;
+        let guard = PanicGuard::new(self.txn);
         self.txn
             .open_storage_table(bytes_table::<u64>(&nodes_name(&self.name)))?
             .st_drain_all()?;
@@ -1330,11 +1358,12 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         config.next_node = 0;
         config.entry = 0;
         config.top_level = 0;
-        config.length_scale = 0.0;
+        config.mean_weight = 0.0;
         let table_name = settings_name(&self.name);
         self.txn
             .open_storage_table(bytes_table::<&str>(&table_name))?
             .st_insert(&CONFIG_KEY, &config.encode().as_slice())?;
+        guard.disarm();
         self.config = config;
         Ok(())
     }

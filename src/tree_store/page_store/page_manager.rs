@@ -489,15 +489,9 @@ impl TransactionalMemory {
             if read_only {
                 return Err(DatabaseError::RepairAborted);
             }
-            let layout = header.layout();
-            let region_max_pages = layout.full_region_layout().num_pages();
-            let region_header_pages = layout.full_region_layout().get_header_pages();
-            header.set_layout(DatabaseLayout::recalculate(
-                btree_file_len,
-                region_header_pages,
-                region_max_pages,
-                page_size.try_into().unwrap(),
-            )?);
+            // The layout has to be that of the commit which is used
+            header.pick_primary_for_repair(repair_info)?;
+            btree_file_len = Self::recalculate_layout(&storage, &mut header)?;
             // A trailing fragment shorter than a page holds no database page.
             // It is what a crash leaves behind while `write_mirror_header` is
             // appending the EOF mirror: the file has been extended, but the
@@ -511,7 +505,6 @@ impl TransactionalMemory {
             {
                 btree_file_len = recovered_len;
             }
-            header.pick_primary_for_repair(repair_info)?;
             if repair_info.invalid_magic_number {
                 return Err(
                     StorageError::format_error("Invalid magic number during recovery").into(),
@@ -638,16 +631,6 @@ impl TransactionalMemory {
         let needs_recovery =
             header.recovery_required || header.layout().len() != effective_file_len;
         if needs_recovery {
-            // Recalculate layout in memory -- never write to the file
-            let layout = header.layout();
-            let region_max_pages = layout.full_region_layout().num_pages();
-            let region_header_pages = layout.full_region_layout().get_header_pages();
-            header.set_layout(DatabaseLayout::recalculate(
-                effective_file_len,
-                region_header_pages,
-                region_max_pages,
-                page_size.try_into().unwrap(),
-            )?);
             // pick_primary_for_repair can return Err for both-slots-corrupted
             match header.pick_primary_for_repair(repair_info) {
                 Ok(primary_was_valid) => {
@@ -655,6 +638,8 @@ impl TransactionalMemory {
                 }
                 Err(e) => return Err(e.into()),
             }
+            // Recalculate layout in memory -- never write to the file
+            Self::recalculate_layout(&storage, &mut header)?;
         }
 
         let layout = header.layout();
@@ -917,9 +902,35 @@ impl TransactionalMemory {
         self.commit_slot_rollback
     }
 
-    pub(crate) fn repair_primary_corrupted(&self) {
+    /// Use the commit before the last one, which did not reach the disk completely.
+    pub(crate) fn repair_primary_corrupted(&self) -> Result {
         let mut state = self.state.lock();
         state.header.swap_primary_slot();
+        // The last commit may have removed the legacy blob region, or moved it.
+        // Then the layout includes the space where this commit has it, and new
+        // pages would overwrite the blobs.
+        if state.header.primary_slot().blob_region_offset > 0 {
+            Self::recalculate_layout(&self.storage, &mut state.header)?;
+        }
+        Ok(())
+    }
+
+    /// Set the layout to what the file has room for before the legacy blob
+    /// region of the primary commit, if there is one. Returns the length of that
+    /// part of the file.
+    fn recalculate_layout(storage: &PagedCachedFile, header: &mut DatabaseHeader) -> Result<u64> {
+        let blob_region_offset = header.primary_slot().blob_region_offset;
+        let file_len = Self::effective_btree_file_len(storage, blob_region_offset)?;
+        let old_layout = header.layout();
+        let full_region = old_layout.full_region_layout();
+        let layout = DatabaseLayout::recalculate(
+            file_len,
+            full_region.get_header_pages(),
+            full_region.num_pages(),
+            header.page_size(),
+        )?;
+        header.set_layout(layout);
+        Ok(file_len)
     }
 
     pub(crate) fn begin_repair(&self) -> Result<()> {

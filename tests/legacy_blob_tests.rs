@@ -69,6 +69,8 @@ struct DiskState {
     operations: usize,
 }
 
+const ONLY_HEADER: u64 = u64::MAX;
+
 #[derive(Clone)]
 struct Disk(Arc<Mutex<DiskState>>);
 
@@ -110,10 +112,18 @@ impl Disk {
     }
 
     /// What is on the disk after losing power. Of the operations since the last
-    /// sync, any may be missing.
+    /// sync, any may be missing. With `ONLY_HEADER`, it is all but the header.
     fn after_power_cut(&self, mut seed: u64) -> Vec<u8> {
         let disk = self.0.lock().unwrap();
         let mut bytes = disk.durable.clone();
+        if seed == ONLY_HEADER {
+            for op in &disk.pending {
+                if matches!(op, Op::SetLen(_) | Op::Write(0, _)) {
+                    apply(&mut bytes, op);
+                }
+            }
+            return bytes;
+        }
         seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         for op in &disk.pending {
             seed ^= seed << 13;
@@ -367,7 +377,7 @@ fn power_cuts_while_converting_lose_nothing() {
         drop(reference);
 
         for cut in 0..operations {
-            for seed in 0..3 {
+            for seed in [0, 1, 2, ONLY_HEADER] {
                 let context = format!("{name}, cut after {cut} of {operations}, seed {seed}");
                 let disk = Disk::new(original.clone());
                 disk.0.lock().unwrap().remaining = Some(cut);
@@ -379,7 +389,7 @@ fn power_cuts_while_converting_lose_nothing() {
                 second.0.lock().unwrap().remaining = Some(cut / 2 + 3);
                 drop(open(&second));
 
-                let last = Disk::new(second.after_power_cut(seed + 7));
+                let last = Disk::new(second.after_power_cut(seed.wrapping_add(7)));
                 let mut db = open(&last).unwrap_or_else(|e| panic!("{context}: {e}"));
                 for (id, blob) in &expected {
                     assert!(read(&db, id) == *blob, "{context}: {id:?}");

@@ -2109,7 +2109,7 @@ impl Database {
                 return Err(DatabaseError::RepairAborted);
             }
 
-            mem.repair_primary_corrupted();
+            mem.repair_primary_corrupted()?;
             // We need to invalidate the userspace cache, because walking the tree in verify_primary_checksums() may
             // have poisoned it with pages that just got rolled back by repair_primary_corrupted(), since
             // that rolls back a partially committed transaction.

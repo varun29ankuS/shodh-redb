@@ -7,6 +7,7 @@ use core::cmp::Ordering as CmpOrdering;
 use crate::TableDefinition;
 #[cfg(feature = "metrics")]
 use crate::compat::Arc;
+use crate::compat::HashMap;
 use crate::error::StorageError;
 #[cfg_attr(target_has_atomic = "ptr", allow(unused_imports))]
 use crate::observer::DatabaseObserver;
@@ -16,7 +17,7 @@ use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
 use crate::vector_ops::{DistanceMetric, Neighbor, dot_product, l2_normalize};
 
 use super::adc::{IntAdcTable, uses_query_residual};
-use super::cluster_blob::{ClusterBlobRef, merge_into_blob, remove_from_blob};
+use super::cluster_blob::{BlobRemoval, ClusterBlobRef, merge_into_blob, remove_from_blob};
 use super::config::{
     FORMAT_V0_LEGACY, IndexConfig, IvfPqIndexDefinition, STATE_TRAINED, SearchParams,
 };
@@ -28,6 +29,15 @@ use super::types::{decode_index_config, encode_index_config};
 
 /// Owned entry for cluster blob operations: `(vector_id, pq_codes, optional_raw_bytes)`.
 type OwnedBlobEntry = (u64, Vec<u8>, Option<Vec<u8>>);
+
+/// One vector of an `insert_batch` call, encoded but not yet written.
+struct EncodedVector {
+    vector_id: u64,
+    cluster_id: u32,
+    pq_codes: Vec<u8>,
+    /// Little-endian f32 bytes, present only when the index stores raw vectors.
+    raw: Option<Vec<u8>>,
+}
 
 /// Maximum number of rerank candidates to prevent pathological allocations.
 /// 1M entries * 12 bytes each = ~12 MB, well within reasonable bounds.
@@ -714,7 +724,12 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     /// Groups vectors by cluster and performs one blob read-modify-write per
     /// cluster touched, regardless of how many vectors go into it.
     ///
-    /// If a `vector_id` already exists, the old entry is replaced (upsert semantics).
+    /// If a `vector_id` already exists, the old entry is replaced (upsert
+    /// semantics). The same applies within the batch: when an id appears more
+    /// than once, the last occurrence wins.
+    ///
+    /// Every vector is validated before anything is written, so a batch that
+    /// fails validation leaves the index unchanged.
     #[allow(clippy::cast_possible_truncation)]
     pub fn insert_batch<I>(&mut self, vectors: I) -> crate::Result<u64>
     where
@@ -730,22 +745,15 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         let codebooks = self.load_codebooks()?;
 
-        // Phase 1: Compute cluster assignments and PQ codes for all vectors.
-        // grouped[cluster_id] = Vec<(vector_id, pq_codes, None)>  -- PQ only
-        let mut grouped: Vec<Vec<OwnedBlobEntry>> = Vec::new();
-        grouped.resize_with(num_clusters, Vec::new);
-
-        // Raw vectors stored separately (vector_id, raw_bytes).
-        let mut raw_vectors: Vec<(u64, Vec<u8>)> = Vec::new();
-
-        let an = assignments_name(&self.name);
-        let ad = TableDefinition::<u64, u32>::new_internal(&an);
-        let mut at = self.txn.open_storage_table(ad)?;
-
-        // Track old cluster assignments for upsert cleanup.
-        let mut old_assignments: Vec<(u64, u32)> = Vec::new();
-        let mut new_count = 0u64;
-
+        // Phase 1: Validate and encode every vector without touching a table.
+        //
+        // Assignments and cluster blobs must change together. Writing an
+        // assignment here, as each vector is read, would strand it if a later
+        // vector failed validation. It would also make a repeated id look like
+        // an existing vector whose blob entry needs removing, when that entry
+        // has not been written yet.
+        let mut encoded: Vec<EncodedVector> = Vec::new();
+        let mut position: HashMap<u64, usize> = HashMap::new();
         for (vector_id, mut vec) in vectors {
             if vec.len() != dim {
                 return Err(StorageError::dimension_mismatch(&self.name, dim, vec.len()));
@@ -765,9 +773,46 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 .map(|(d, &v)| v - centroids[c_offset + d])
                 .collect();
 
-            let pq_codes = codebooks.encode(&residual);
-            if store_raw {
-                raw_vectors.push((vector_id, f32_slice_to_le_bytes(&vec)));
+            let entry = EncodedVector {
+                vector_id,
+                cluster_id,
+                pq_codes: codebooks.encode(&residual),
+                raw: store_raw.then(|| f32_slice_to_le_bytes(&vec)),
+            };
+            if let Some(&existing) = position.get(&vector_id) {
+                encoded[existing] = entry;
+            } else {
+                position.insert(vector_id, encoded.len());
+                encoded.push(entry);
+            }
+        }
+        drop(position);
+
+        // Phase 2: Record the new assignments and group entries by cluster.
+        // grouped[cluster_id] = Vec<(vector_id, pq_codes, None)>  -- PQ only
+        let mut grouped: Vec<Vec<OwnedBlobEntry>> = Vec::new();
+        grouped.resize_with(num_clusters, Vec::new);
+
+        // Raw vectors stored separately (vector_id, raw_bytes).
+        let mut raw_vectors: Vec<(u64, Vec<u8>)> = Vec::new();
+
+        let an = assignments_name(&self.name);
+        let ad = TableDefinition::<u64, u32>::new_internal(&an);
+        let mut at = self.txn.open_storage_table(ad)?;
+
+        // Track old cluster assignments for upsert cleanup.
+        let mut old_assignments: Vec<(u64, u32)> = Vec::new();
+        let mut new_count = 0u64;
+
+        for EncodedVector {
+            vector_id,
+            cluster_id,
+            pq_codes,
+            raw,
+        } in encoded
+        {
+            if let Some(raw) = raw {
+                raw_vectors.push((vector_id, raw));
             }
 
             // Check for existing assignment.
@@ -785,14 +830,14 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
         drop(at);
 
-        // Phase 2: Remove vectors that moved to different clusters.
+        // Phase 3: Remove vectors that moved to different clusters.
         if !old_assignments.is_empty() {
             for &(vid, old_cid) in &old_assignments {
                 self.remove_from_cluster_blob(old_cid, vid, pq_len)?;
             }
         }
 
-        // Phase 3: For each cluster touched, read-modify-write the PQ blob.
+        // Phase 4: For each cluster touched, read-modify-write the PQ blob.
         {
             let tn = clusters_name(&self.name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
@@ -816,7 +861,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
 
-        // Phase 4: Write raw vectors to separate table.
+        // Phase 5: Write raw vectors to separate table.
         if !raw_vectors.is_empty() {
             let vn = vectors_name(&self.name);
             let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
@@ -1210,23 +1255,20 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
         let mut table = self.txn.open_storage_table(def)?;
 
-        let new_blob_or_empty = {
-            let existing = table.st_get(&cluster_id)?;
-            if let Some(guard) = existing {
+        let removal = match table.st_get(&cluster_id)? {
+            Some(guard) => {
                 let blob = ClusterBlobRef::new(guard.value(), pq_len, dim)?;
-                Some(remove_from_blob(&blob, vector_id, pq_len))
-            } else {
-                None
+                remove_from_blob(&blob, vector_id, pq_len)
             }
+            None => BlobRemoval::NotFound,
         };
-        if let Some(result) = new_blob_or_empty {
-            match result {
-                Some(new_blob) => {
-                    table.st_insert(&cluster_id, &new_blob.as_slice())?;
-                }
-                None => {
-                    table.st_remove(&cluster_id)?;
-                }
+        match removal {
+            BlobRemoval::NotFound => {}
+            BlobRemoval::Emptied => {
+                table.st_remove(&cluster_id)?;
+            }
+            BlobRemoval::Rewritten(new_blob) => {
+                table.st_insert(&cluster_id, &new_blob.as_slice())?;
             }
         }
         Ok(())

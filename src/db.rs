@@ -162,6 +162,19 @@ const NO_STD_DEFAULT_CACHE_SIZE: usize = 1024 * 1024; // 1 MiB
 /// builds for, including the bare-metal ones that run no tests at all.
 const _: () = assert!(NO_STD_DEFAULT_CACHE_SIZE < STD_MIN_CACHE_SIZE);
 
+/// Default region size for newly created databases. `None` selects the format's
+/// maximum of 4 GiB.
+///
+/// The allocator's bitmaps are sized by region capacity, so a 4 GiB region
+/// costs about 260 KiB of heap, 128 KiB of it contiguous, before a single row
+/// is stored. That is negligible on a host and more than most microcontrollers
+/// can supply. 16 MiB brings it down to about 1 KiB per region, while still
+/// covering the whole of a typical external flash chip with one region.
+#[cfg(feature = "std")]
+const DEFAULT_REGION_SIZE: Option<u64> = None;
+#[cfg(not(feature = "std"))]
+const DEFAULT_REGION_SIZE: Option<u64> = Some(16 * 1024 * 1024);
+
 /// `detect_system_cache_size` passes these to `clamp`, which panics if the
 /// bounds are inverted. Ordering them is not obviously worth a runtime check,
 /// but it costs nothing here.
@@ -3040,7 +3053,7 @@ impl Builder {
             // including MacOS with 16k pages. Therefore, users are not allowed to configure it at the moment.
             // It is part of the file format, so can be enabled in the future.
             page_size: PAGE_SIZE,
-            region_size: None,
+            region_size: DEFAULT_REGION_SIZE,
             read_cache_size_bytes: 0,
             write_cache_size_bytes: 0,
             compression: CompressionConfig::None,
@@ -3302,9 +3315,33 @@ impl Builder {
         self
     }
 
-    #[cfg(any(test, fuzzing))]
+    /// Set the region size (in bytes) for a newly created database.
+    ///
+    /// The file is divided into regions, and the allocator keeps free-space
+    /// bitmaps in memory for each one, sized by the region's capacity rather
+    /// than by how much of it is in use. The region size therefore sets the
+    /// minimum heap an open database needs: roughly 260 KiB per region at
+    /// 4 GiB, including one contiguous 128 KiB allocation, but only about 1 KiB
+    /// per region at 16 MiB.
+    ///
+    /// The trade-off is value size. A key-value pair has to fit inside one
+    /// region with two pages to spare, and a key, or a multimap value, inside a
+    /// quarter of one. Inserting anything larger fails with
+    /// [`StorageError::ValueTooLarge`] and leaves the transaction usable.
+    ///
+    /// The size is recorded in the file at creation. Opening an existing
+    /// database always uses the recorded size, and this setting is ignored.
+    ///
+    /// ## Valid values
+    ///
+    /// A power of two, at least one page. Sizes above 4 GiB are treated as
+    /// 4 GiB. Any other value makes creating or opening the database fail with
+    /// [`StorageError::InvalidConfiguration`].
+    ///
+    /// ## Defaults
+    ///
+    /// 4 GiB, or 16 MiB on `no_std`.
     pub fn set_region_size(&mut self, size: u64) -> &mut Self {
-        assert!(size.is_power_of_two());
         self.region_size = Some(size);
         self
     }

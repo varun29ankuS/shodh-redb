@@ -678,6 +678,10 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
             key,
             V::as_bytes(value).as_ref().len()
         );
+        self.mem.check_pair_fits_region(
+            K::as_bytes(key).as_ref().len(),
+            V::as_bytes(value).as_ref().len(),
+        )?;
         let compression = self.compression();
         let mut freed_pages = self.freed_pages.lock();
         let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new(
@@ -1075,6 +1079,8 @@ impl<'a, K: Key + 'a, V: MutInPlaceValue + 'a> BtreeMut<'a, K, V> {
             "Btree(root={:?}): Inserting {:?} with {} reserved bytes for the value",
             &self.root, key, value_length
         );
+        self.mem
+            .check_pair_fits_region(K::as_bytes(key).as_ref().len(), value_length)?;
         let compression = self.compression();
         let mut freed_pages = self.freed_pages.lock();
         let mut value = vec![0u8; value_length];

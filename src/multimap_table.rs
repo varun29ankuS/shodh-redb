@@ -1255,6 +1255,10 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
         if value_bytes_ref.len() + key_len > MAX_PAIR_LENGTH {
             return Err(StorageError::ValueTooLarge(value_bytes_ref.len() + key_len));
         }
+        // Values are the keys of a per-key subtree. Both are checked here
+        // because the conversion below allocates before it inserts.
+        self.mem.check_pair_fits_region(value_bytes_ref.len(), 0)?;
+        self.mem.check_pair_fits_region(key_len, 0)?;
         let get_result = self.tree.get(key.borrow())?;
         let existed = if get_result.is_some() {
             #[allow(clippy::unnecessary_unwrap)]

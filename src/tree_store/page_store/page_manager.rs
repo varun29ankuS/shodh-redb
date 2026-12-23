@@ -7,7 +7,7 @@ use crate::transaction_tracker::TransactionId;
 use crate::transactions::{AllocatorStateKey, AllocatorStateTree, AllocatorStateTreeMut};
 use crate::tree_store::btree_base::{BtreeHeader, Checksum};
 use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, PageHint};
-use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
+use crate::tree_store::page_store::buddy_allocator::{BuddyAllocator, calculate_usable_order};
 use crate::tree_store::page_store::cached_file::PagedCachedFile;
 use crate::tree_store::page_store::compression::CompressionConfig;
 use crate::tree_store::page_store::fast_hash::PageNumberHashSet;
@@ -222,13 +222,19 @@ impl TransactionalMemory {
         }
 
         let region_size = requested_region_size.unwrap_or(MAX_USABLE_REGION_SPACE);
+        // Checked before clamping, so that an invalid size is reported rather
+        // than silently replaced by the maximum. A region smaller than a page
+        // has no pages, which `RegionLayout::new` rightly asserts against.
+        if !region_size.is_power_of_two() || region_size < page_size as u64 {
+            return Err(StorageError::invalid_config(
+                "region_size must be a power of two and at least one page",
+            )
+            .into());
+        }
         let region_size = min(
             region_size,
             (u64::from(MAX_PAGE_INDEX) + 1) * page_size as u64,
         );
-        if !region_size.is_power_of_two() {
-            return Err(StorageError::invalid_config("region_size must be a power of two").into());
-        }
 
         let storage = PagedCachedFile::new(
             file,
@@ -1773,6 +1779,41 @@ impl TransactionalMemory {
         self.unpersisted.lock().contains(&page)
     }
 
+    /// Reject a pair that could make a B-tree node larger than a region.
+    ///
+    /// Callers must check this before they start changing a tree. An insert
+    /// allocates several pages and frees the ones they replace along the way,
+    /// so discovering part way through that a page cannot be allocated leaks
+    /// pages at best, and at worst leaves the root pointing at freed ones.
+    ///
+    /// * A leaf holds one oversized pair plus, at most, what already fitted in
+    ///   a page. The second page of headroom covers the per-pair overhead.
+    /// * Keys are also copied into branches, which cannot be split below two
+    ///   keys, so a branch may hold two oversized keys and briefly gain a
+    ///   third. Limiting a key to a quarter of a region covers that.
+    pub(crate) fn check_pair_fits_region(&self, key_len: usize, value_len: usize) -> Result {
+        let pages = self
+            .state
+            .lock()
+            .header
+            .layout()
+            .full_region_layout()
+            .num_pages();
+        let page_size = u64::from(self.page_size);
+        // Allocations are rounded up to a power of two pages.
+        let largest = page_size << calculate_usable_order(pages);
+        let headroom = 2 * page_size;
+        let key_len_u64 = key_len as u64;
+        let pair_len = key_len_u64 + value_len as u64;
+        if pair_len > page_size && pair_len + headroom > largest {
+            return Err(StorageError::ValueTooLarge(key_len + value_len));
+        }
+        if key_len_u64 > page_size && 4 * key_len_u64 + headroom > largest {
+            return Err(StorageError::ValueTooLarge(key_len));
+        }
+        Ok(())
+    }
+
     pub(crate) fn allocate_helper(
         &self,
         allocation_size: usize,
@@ -1783,6 +1824,16 @@ impl TransactionalMemory {
         let required_order = ceil_log2(required_pages);
 
         let mut state = self.state.lock();
+
+        // An allocation never spans regions, so one larger than a full region
+        // cannot be satisfied however far the file grows. Reject it up front:
+        // `grow` would extend the file for nothing, and the failed retry would
+        // then report a healthy database as corrupted. `check_pair_fits_region`
+        // rejects oversized user data before it gets here; this is the backstop.
+        let region_pages = state.header.layout().full_region_layout().num_pages();
+        if required_order > calculate_usable_order(region_pages) {
+            return Err(StorageError::ValueTooLarge(allocation_size));
+        }
 
         let page_number = if let Some(page_number) =
             Self::allocate_helper_retry(&mut state, required_order, lowest)?

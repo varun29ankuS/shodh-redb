@@ -8,6 +8,9 @@ on:
   # for three months.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   # Debug assertions are ON in every fuzz build here, deliberately -- see
   # fuzz/Cargo.toml. This job used to set CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
@@ -17,10 +20,10 @@ jobs:
     name: Extended Fuzzing
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -50,7 +53,7 @@ jobs:
       # `run_id` is unique per run, so the key never hits exactly and the save
       # always happens; `restore-keys` then picks up the most recent corpus.
       - name: Restore fuzz corpus
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
@@ -62,7 +65,7 @@ jobs:
           rustup component add clippy
 
       - name: Install tools
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-fuzz@0.13.1,cargo-deny@0.19.0
 
@@ -174,14 +177,14 @@ jobs:
       # keeping.
       - name: Save fuzz corpus
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
 
       - name: Upload corpus and artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-artifacts-${{ github.run_id }}
           path: |

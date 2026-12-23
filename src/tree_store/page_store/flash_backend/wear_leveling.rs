@@ -63,45 +63,6 @@ impl EraseCountTable {
             .unwrap_or(u32::MAX)
     }
 
-    /// Find the block with the lowest erase count among the given candidate blocks.
-    ///
-    /// Returns `None` if `candidates` is empty.
-    pub fn pick_lowest(&self, candidates: &[u32]) -> Option<u32> {
-        candidates.iter().copied().min_by_key(|&b| self.get(b))
-    }
-
-    /// Check if a static wear-leveling swap is warranted.
-    ///
-    /// Returns `Some((hot_physical, cold_physical))` if the erase count delta
-    /// between the most-worn and least-worn blocks exceeds `threshold`.
-    ///
-    /// `in_use_blocks` are physical block indices currently mapped to logical blocks.
-    pub fn check_static_swap(
-        &self,
-        threshold: u32,
-        in_use_blocks: &[u32],
-        free_blocks: &[u32],
-    ) -> Option<(u32, u32)> {
-        if in_use_blocks.is_empty() || free_blocks.is_empty() {
-            return None;
-        }
-
-        // Find the most-worn in-use block
-        let hot = in_use_blocks.iter().copied().max_by_key(|&b| self.get(b))?;
-
-        // Find the least-worn free block
-        let cold = free_blocks.iter().copied().min_by_key(|&b| self.get(b))?;
-
-        let hot_count = self.get(hot);
-        let cold_count = self.get(cold);
-
-        if hot_count.saturating_sub(cold_count) >= threshold {
-            Some((hot, cold))
-        } else {
-            None
-        }
-    }
-
     /// Total number of blocks tracked.
     #[allow(dead_code, clippy::cast_possible_truncation)]
     pub fn len(&self) -> u32 {

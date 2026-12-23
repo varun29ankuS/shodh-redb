@@ -21,7 +21,8 @@ use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker}
 use crate::tree_store::{
     Btree, BtreeHeader, BtreeMut, InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page,
     PageHint, PageListMut, PageNumber, PageTrackerPolicy, SerializedSavepoint, ShrinkPolicy,
-    TableTree, TableTreeMut, TableType, TransactionalMemory, hash64_with_seed, hash128_with_seed,
+    TableTree, TableTreeMut, TableType, TransactionalMemory, Xxh3StreamHasher, hash64_with_seed,
+    hash128_with_seed,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -2117,6 +2118,197 @@ impl WriteTransaction {
         Ok(())
     }
 
+    /// Store the blobs that version 0.4 has written behind the pages in tables,
+    /// as later versions do.
+    ///
+    /// Versions 0.5 and 0.6 have opened such databases without doing this, and
+    /// may have added blobs, whose sequence numbers started from zero again.
+    pub(crate) fn migrate_legacy_blobs(&self) -> Result {
+        let Some(region) = self.mem.legacy_blob_region() else {
+            return Ok(());
+        };
+
+        let mut blobs = Vec::new();
+        let mut shared = HashSet::new();
+        {
+            let mut system_tables = self.system_tables.lock();
+            let blob_table = system_tables.open_system_table(self, BLOB_TABLE)?;
+            let mut next_sequence = region.next_sequence;
+            for entry in blob_table.range::<BlobId>(..)? {
+                let (id, meta) = entry?;
+                let id = id.value();
+                next_sequence = next_sequence.max(id.sequence.saturating_add(1));
+                blobs.push((id, meta.value()));
+            }
+            drop(blob_table);
+            let dedup_map = system_tables.open_system_table(self, BLOB_DEDUP_MAP)?;
+            for entry in dedup_map.range::<BlobId>(..)? {
+                shared.insert(entry?.0.value());
+            }
+            drop(dedup_map);
+
+            // New blobs must not take the place of existing ones
+            let mut counters = system_tables.open_system_table(self, BLOB_COUNTERS)?;
+            for (counter, legacy) in [
+                (BLOB_COUNTER_NEXT_SEQ, next_sequence),
+                (BLOB_COUNTER_HLC, region.hlc_state),
+            ] {
+                let current = counters.get(&counter)?.map_or(0, |value| value.value());
+                counters.insert(&counter, &current.max(legacy))?;
+            }
+        }
+
+        // Blobs with the same content share it if they are in the dedup index.
+        // The key is where it was stored, the value the sequence number that
+        // its chunks have now.
+        let mut moved: HashMap<(u64, u64, u128), u64> = HashMap::new();
+        for (id, mut meta) in blobs {
+            let blob_ref = meta.blob_ref;
+            // Written by a later version
+            if blob_ref.offset == u64::MAX {
+                continue;
+            }
+            let key = (blob_ref.offset, blob_ref.length, blob_ref.checksum);
+            let is_shared = shared.contains(&id);
+            let existing = moved.get(&key).copied().filter(|_| is_shared);
+            let source = if blob_ref.length == 0 {
+                id.sequence
+            } else if let Some(sequence) = existing {
+                sequence
+            } else {
+                let sequence = if self.has_blob_chunks(id.sequence)? {
+                    self.next_blob_sequence()?
+                } else {
+                    id.sequence
+                };
+                if self.copy_legacy_blob(sequence, &blob_ref)? {
+                    if is_shared {
+                        moved.insert(key, sequence);
+                    }
+                    sequence
+                } else if self.has_blob_with_checksum(&blob_ref)? {
+                    // Written by a later version, which shares the chunks
+                    continue;
+                } else {
+                    // The data was damaged before. Reading the blob reports
+                    // that, since it has no chunks.
+                    #[cfg(feature = "logging")]
+                    warn!("The data of blob {} is damaged", id.sequence);
+                    sequence
+                }
+            };
+            meta.blob_ref.offset = if source == id.sequence {
+                u64::MAX
+            } else {
+                source
+            };
+            let mut system_tables = self.system_tables.lock();
+            let mut blob_table = system_tables.open_system_table(self, BLOB_TABLE)?;
+            blob_table.insert(&id, &meta)?;
+        }
+
+        // An entry whose content no longer exists would make new blobs refer to
+        // nothing.
+        let mut entries = Vec::new();
+        {
+            let mut system_tables = self.system_tables.lock();
+            let index = system_tables.open_system_table(self, BLOB_DEDUP_INDEX)?;
+            for entry in index.range::<Sha256Key>(..)? {
+                let (key, value) = entry?;
+                entries.push((key.value(), value.value()));
+            }
+        }
+        for (sha_key, mut entry) in entries {
+            let key = (entry.offset, entry.length, entry.checksum);
+            let sequence = moved.get(&key).copied();
+            let is_valid = sequence.is_some()
+                || self.has_blob_with_checksum(&BlobRef {
+                    offset: entry.offset,
+                    length: entry.length,
+                    checksum: entry.checksum,
+                    ref_count: 1,
+                    content_type: 0,
+                    compression: 0,
+                })?;
+            let mut system_tables = self.system_tables.lock();
+            let mut index = system_tables.open_system_table(self, BLOB_DEDUP_INDEX)?;
+            if let Some(sequence) = sequence {
+                entry.offset = sequence;
+                index.insert(&sha_key, &entry)?;
+            } else if !is_valid {
+                index.remove(&sha_key)?;
+            }
+        }
+
+        self.dirty.store(true, Ordering::Release);
+        self.mem.remove_legacy_blob_region();
+        Ok(())
+    }
+
+    /// Copy a blob from the legacy region to chunks. If its data is damaged,
+    /// this returns false and stores nothing.
+    fn copy_legacy_blob(&self, sequence: u64, blob_ref: &BlobRef) -> Result<bool> {
+        let region_length = self
+            .mem
+            .legacy_blob_region()
+            .map_or(0, |region| region.region_length);
+        if blob_ref
+            .offset
+            .checked_add(blob_ref.length)
+            .is_none_or(|end| end > region_length)
+        {
+            return Ok(false);
+        }
+        let mut hasher = Xxh3StreamHasher::new(0);
+        let mut copied = 0;
+        let mut chunk_index = 0;
+        while copied < blob_ref.length {
+            let len = (blob_ref.length - copied).min(BLOB_CHUNK_SIZE as u64);
+            #[allow(clippy::cast_possible_truncation)]
+            let data = self
+                .mem
+                .read_legacy_blob(blob_ref.offset + copied, len as usize)?;
+            hasher.update(&data);
+            self.blob_write_chunk(sequence, chunk_index, &data)?;
+            copied += len;
+            chunk_index += 1;
+        }
+        if hasher.finish_128() == blob_ref.checksum {
+            return Ok(true);
+        }
+        self.delete_blob_chunks(sequence)?;
+        Ok(false)
+    }
+
+    fn has_blob_chunks(&self, sequence: u64) -> Result<bool> {
+        let mut system_tables = self.system_tables.lock();
+        let chunks = system_tables.open_system_table(self, BLOB_CHUNKS)?;
+        let found = chunks
+            .range(BlobChunkKey::new(sequence, 0)..=BlobChunkKey::new(sequence, u32::MAX))?
+            .next()
+            .transpose()?
+            .is_some();
+        Ok(found)
+    }
+
+    /// Whether there are chunks with the sequence number `blob_ref.offset` that
+    /// have the content described by `blob_ref`.
+    fn has_blob_with_checksum(&self, blob_ref: &BlobRef) -> Result<bool> {
+        let mut system_tables = self.system_tables.lock();
+        let chunks = system_tables.open_system_table(self, BLOB_CHUNKS)?;
+        let mut hasher = Xxh3StreamHasher::new(0);
+        let mut length = 0;
+        let sequence = blob_ref.offset;
+        for entry in
+            chunks.range(BlobChunkKey::new(sequence, 0)..=BlobChunkKey::new(sequence, u32::MAX))?
+        {
+            let (_, data) = entry?;
+            hasher.update(data.value());
+            length += data.value().len() as u64;
+        }
+        Ok(length == blob_ref.length && hasher.finish_128() == blob_ref.checksum)
+    }
+
     /// Resolve the source sequence for reading a blob's chunks.
     /// Non-deduped blobs (`offset == u64::MAX`) use their own sequence.
     /// Deduped blobs store the source sequence in `BlobRef.offset`.
@@ -3929,8 +4121,20 @@ impl ReadTransaction {
         }
     }
 
+    /// Opening a database that version 0.4 has written converts its blobs, but
+    /// a read-only database cannot be changed.
+    fn check_blobs_converted(&self) -> Result {
+        if self.mem.legacy_blob_region().is_some() {
+            return Err(StorageError::invalid_config(
+                "the blobs were written by version 0.4; open the database for writing once to convert them",
+            ));
+        }
+        Ok(())
+    }
+
     /// Read all chunks for a blob sequence from the read-only `BLOB_CHUNKS` btree.
     fn read_blob_chunks(&self, source_sequence: u64, expected_length: u64) -> Result<Vec<u8>> {
+        self.check_blobs_converted()?;
         let Some(chunks_btree) = self.open_system_btree(BLOB_CHUNKS)? else {
             return Err(StorageError::Corrupted(alloc::format!(
                 "blob seq {source_sequence}: BLOB_CHUNKS table missing"
@@ -3966,6 +4170,7 @@ impl ReadTransaction {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>> {
+        self.check_blobs_converted()?;
         let Some(chunks_btree) = self.open_system_btree(BLOB_CHUNKS)? else {
             return Err(StorageError::Corrupted(alloc::format!(
                 "blob seq {source_sequence}: BLOB_CHUNKS table missing"

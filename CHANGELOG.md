@@ -1,5 +1,21 @@
 # redb - Changelog
 
+## Unreleased
+
+* **Blobs written by 0.4 are readable again.** 0.5.0 changed where blobs are
+  stored without converting existing ones: 0.5 and 0.6 report them as corrupted,
+  and may replace them, because they number new blobs from zero. Opening a
+  database for writing now converts them, and also repairs databases that 0.5 or
+  0.6 have changed since. Blobs that were replaced cannot be restored. While
+  converting, the file grows by up to four times the size of its blobs.
+* **Breaking for chips without atomic compare-and-swap (Cortex-M0+, RV32IMC):**
+  the firmware now selects the `portable-atomic` strategy, usually through its
+  HAL. Before, builds for the ESP32-C2 and C3 with `esp-hal` failed. See the
+  comment in `Cargo.toml`.
+* `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
+  that has an `embedded-storage` driver.
+* On storage of fixed capacity, space that was freed can be used at once.
+
 ## 0.6.0 - 2026-09-02
 
 Hardening release. 69 commits since 0.5.0.

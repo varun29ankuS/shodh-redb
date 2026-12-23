@@ -103,7 +103,10 @@ impl<F: NorFlash + Send + 'static> FlashHardware for NorFlashRange<F> {
     fn read(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), BackendError> {
         let address = self.locate(offset, buf.len())?;
         let unit = F::READ_SIZE.max(1);
+        // Less than a unit, and the address is a u32
         let skip = address as usize % unit;
+        #[allow(clippy::cast_possible_truncation)]
+        let start = address - skip as u32;
         let mut flash = self.flash.lock();
         if skip == 0 && buf.len() % unit == 0 {
             return flash
@@ -113,7 +116,7 @@ impl<F: NorFlash + Send + 'static> FlashHardware for NorFlashRange<F> {
         // The driver only reads whole units, so read more and copy a part
         let mut aligned: Vec<u8> = vec![0; (skip + buf.len()).next_multiple_of(unit)];
         flash
-            .read(address - skip as u32, &mut aligned)
+            .read(start, &mut aligned)
             .map_err(|e| device_error("read", &e))?;
         buf.copy_from_slice(&aligned[skip..skip + buf.len()]);
         Ok(())

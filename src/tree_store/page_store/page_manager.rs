@@ -473,7 +473,12 @@ impl TransactionalMemory {
         // Exclude the EOF mirror (if present) from the B-tree file length.
         let blob_region_offset = header.primary_slot().blob_region_offset;
         let mut btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
-        if btree_file_len < header.layout().len() {
+        // The commit slots share one layout. If growing before a legacy blob
+        // region was interrupted, that is already the new layout, while the
+        // region of the last commit is where the old one ends. Recovery
+        // calculates the layout from there.
+        let growth_interrupted = header.recovery_required && blob_region_offset > 0;
+        if btree_file_len < header.layout().len() && !growth_interrupted {
             return Err(StorageError::format_error(
                 "B-tree file length is less than the database layout length",
             )
@@ -768,25 +773,6 @@ impl TransactionalMemory {
         }
     }
 
-    /// Set pending blob state to be committed in the next transaction.
-    #[allow(dead_code)]
-    pub(crate) fn set_pending_blob_state(&self, state: BlobCommitState) {
-        *self.pending_blob_state.lock() = state;
-    }
-
-    /// Write blob data directly to the file (bypasses page cache).
-    #[allow(dead_code)]
-    pub(crate) fn blob_write(&self, file_offset: u64, data: &[u8]) -> Result {
-        self.storage.ensure_len(file_offset + data.len() as u64)?;
-        self.storage.write_direct(file_offset, data)
-    }
-
-    /// Read blob data directly from the file (bypasses page cache).
-    #[allow(dead_code)]
-    pub(crate) fn blob_read(&self, file_offset: u64, length: usize) -> Result<Vec<u8>> {
-        self.storage.read_direct(file_offset, length)
-    }
-
     /// Get the current data-end file length, excluding the EOF mirror header.
     /// Used for initializing the blob region offset.
     #[allow(dead_code)]
@@ -794,18 +780,6 @@ impl TransactionalMemory {
         let raw = self.storage.raw_file_len()?;
         let mirror = self.eof_mirror_size.load(Ordering::Acquire);
         Ok(raw.saturating_sub(mirror))
-    }
-
-    /// Truncate the file to the given length.
-    ///
-    /// Used by blob compaction to reclaim space after the blob region shrinks.
-    /// The caller must ensure `len` is at least `layout().len()` (the B-tree
-    /// region size) and covers the committed blob region.
-    #[allow(dead_code)]
-    pub(crate) fn truncate_to(&self, len: u64) -> Result {
-        // Truncation destroys the EOF mirror; the next commit will rewrite it.
-        self.eof_mirror_size.store(0, Ordering::Release);
-        self.storage.resize(len)
     }
 
     pub(crate) fn cache_stats(&self) -> CacheStats {
@@ -1414,7 +1388,9 @@ impl TransactionalMemory {
 
         let mut state = self.state.lock();
         // Trim surplus file space, before finalizing the commit
-        let shrunk = if !matches!(shrink_policy, ShrinkPolicy::Never) {
+        // The previous commit must stay usable, including its legacy blob region
+        let has_legacy_blobs = Self::has_legacy_blob_region(&state.header);
+        let shrunk = if !has_legacy_blobs && !matches!(shrink_policy, ShrinkPolicy::Never) {
             Self::try_shrink(&mut state, matches!(shrink_policy, ShrinkPolicy::Maximum))?
         } else {
             false
@@ -1455,10 +1431,16 @@ impl TransactionalMemory {
 
         // Compute the data region end for the mirror and shrink logic
         let btree_len = header.layout().len();
-        let blob_end = blob_state
-            .region_offset
-            .saturating_add(blob_state.region_length);
-        let data_end = btree_len.max(blob_end);
+        // The commit before this one is still needed if this one does not become
+        // durable, so the mirror must not overwrite its blob region either.
+        let data_end = [header.primary_slot(), header.secondary_slot()]
+            .iter()
+            .filter(|slot| slot.blob_region_offset > 0)
+            .map(|slot| {
+                slot.blob_region_offset
+                    .saturating_add(slot.blob_region_length)
+            })
+            .fold(btree_len, max);
 
         // Write the new header to disk
         self.write_header(&header)?;
@@ -1960,6 +1942,128 @@ impl TransactionalMemory {
         Ok(Some((max_usable / page_size, available)))
     }
 
+    /// Where a database that was written by version 0.4 stores its blobs, which
+    /// is behind the pages. Later versions store them in a table.
+    pub(crate) fn legacy_blob_region(&self) -> Option<BlobCommitState> {
+        Some(self.get_committed_blob_state()).filter(|region| region.region_offset > 0)
+    }
+
+    /// Whether the last commit or the one before it has a legacy blob region.
+    fn has_legacy_blob_region(header: &DatabaseHeader) -> bool {
+        header.primary_slot().blob_region_offset > 0
+            || header.secondary_slot().blob_region_offset > 0
+    }
+
+    /// Read a part of the legacy blob region.
+    pub(crate) fn read_legacy_blob(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let region = self.get_committed_blob_state();
+        let end = offset.checked_add(len as u64);
+        if region.region_offset == 0 || end.is_none_or(|end| end > region.region_length) {
+            return Err(StorageError::Corrupted(alloc::format!(
+                "blob data at {offset} with length {len} is outside of the blob region"
+            )));
+        }
+        self.storage.read_direct(region.region_offset + offset, len)
+    }
+
+    /// Add pages for `additional` bytes and move the legacy blob region behind
+    /// them, to where it does not overlap its current place.
+    ///
+    /// The next commit makes this durable. Until then the current region must
+    /// stay intact, so no page may be allocated before it.
+    pub(crate) fn make_room_before_legacy_blobs(&self, additional: u64) -> Result {
+        const COPY_SIZE: u64 = 1024 * 1024;
+
+        // An earlier attempt may have been interrupted after making room
+        if self.count_free_pages()? * u64::from(self.page_size) >= additional {
+            return Ok(());
+        }
+        let region = self.get_committed_blob_state();
+        let mut state = self.state.lock();
+        let layout = state.header.layout();
+        let old_end = region
+            .region_offset
+            .checked_add(region.region_length)
+            .ok_or_else(|| StorageError::Corrupted("blob region overflows".into()))?;
+        let desired = old_end
+            .saturating_sub(layout.len())
+            .checked_add(additional)
+            .and_then(|size| size.checked_add(layout.usable_bytes()))
+            .ok_or(StorageError::OutOfSpace)?;
+        let new_layout = DatabaseLayout::calculate(
+            desired,
+            layout.full_region_layout().num_pages(),
+            layout.full_region_layout().get_header_pages(),
+            self.page_size,
+        );
+        let new_offset = new_layout.len();
+        if new_offset < old_end || new_offset < layout.len() {
+            return Err(StorageError::Internal(
+                "blob region was not moved far enough".into(),
+            ));
+        }
+        let new_end = new_offset + region.region_length;
+        if self
+            .storage
+            .capacity()
+            .is_some_and(|capacity| new_end + DB_HEADER_SIZE as u64 > capacity)
+        {
+            return Err(StorageError::OutOfSpace);
+        }
+
+        self.eof_mirror_size.store(0, Ordering::Release);
+        self.storage.resize(new_end)?;
+        let mut copied = 0;
+        while copied < region.region_length {
+            let len = COPY_SIZE.min(region.region_length - copied);
+            #[allow(clippy::cast_possible_truncation)]
+            let data = self
+                .storage
+                .read_direct(region.region_offset + copied, len as usize)?;
+            self.storage.write_direct(new_offset + copied, &data)?;
+            copied += len;
+        }
+        // The region has no checksum that recovery verifies, so it must be on
+        // the disk before a commit slot that refers to it.
+        self.storage.flush()?;
+
+        state.allocators.resize_to(new_layout)?;
+        state.header.set_layout(new_layout);
+        drop(state);
+        *self.pending_blob_state.lock() = BlobCommitState {
+            region_offset: new_offset,
+            ..region
+        };
+        Ok(())
+    }
+
+    /// Let the current transaction remove the legacy blob region.
+    pub(crate) fn remove_legacy_blob_region(&self) {
+        let region = self.get_committed_blob_state();
+        *self.pending_blob_state.lock() = BlobCommitState {
+            region_offset: 0,
+            region_length: 0,
+            // Not zero, which would mean that nothing is pending
+            next_sequence: region.next_sequence.max(1),
+            hlc_state: region.hlc_state,
+        };
+    }
+
+    /// Cut off what follows the pages, once there is no legacy blob region.
+    pub(crate) fn truncate_after_pages(&self) -> Result {
+        let state = self.state.lock();
+        if Self::has_legacy_blob_region(&state.header) {
+            return Err(StorageError::Internal(
+                "the blob region is still in use".into(),
+            ));
+        }
+        let len = state.header.layout().len();
+        drop(state);
+        // The next commit writes the mirror again
+        self.eof_mirror_size.store(0, Ordering::Release);
+        self.storage.resize(len)
+    }
+
     /// Whether to make an empty commit before the next write transaction.
     ///
     /// The pages that a transaction frees can only be used again after the next
@@ -2255,60 +2359,14 @@ impl TransactionalMemory {
             )));
         }
 
-        // Determine the effective blob boundary. The pending state (current
-        // transaction) takes priority; if empty, fall back to the committed
-        // header. We must not grow the B-tree layout into either.
-        let mut pending_blob = self.pending_blob_state.lock();
-        let (blob_offset, blob_len) = if pending_blob.region_offset > 0 {
-            (pending_blob.region_offset, pending_blob.region_length)
-        } else {
-            let slot = if self.read_from_secondary.load(Ordering::Acquire) {
-                state.header.secondary_slot()
-            } else {
-                state.header.primary_slot()
-            };
-            (slot.blob_region_offset, slot.blob_region_length)
-        };
-
-        // If the new B-tree layout would overlap the blob region, relocate
-        // the blob data past the new layout boundary.
-        if blob_offset > 0 && new_layout.len() > blob_offset {
-            let new_blob_offset = new_layout.len();
-            if blob_len > 0 {
-                #[allow(clippy::cast_possible_truncation)]
-                let old_data = self.storage.read_direct(blob_offset, blob_len as usize)?;
-                self.storage.ensure_len(new_blob_offset + blob_len)?;
-                self.storage.write_direct(new_blob_offset, &old_data)?;
-            }
-            // Update pending state so commit_inner writes the new offset.
-            // Carry forward all other fields from the effective state.
-            if pending_blob.region_offset > 0 {
-                pending_blob.region_offset = new_blob_offset;
-            } else {
-                let slot = if self.read_from_secondary.load(Ordering::Acquire) {
-                    state.header.secondary_slot()
-                } else {
-                    state.header.primary_slot()
-                };
-                *pending_blob = BlobCommitState {
-                    region_offset: new_blob_offset,
-                    region_length: slot.blob_region_length,
-                    next_sequence: slot.blob_next_sequence,
-                    hlc_state: slot.blob_hlc_state,
-                };
-            }
+        // Blobs written by version 0.4 follow the pages. New pages there would
+        // overwrite them before the commit that no longer needs them, so a
+        // crash would lose them. Opening a database moves them out of the way,
+        // see `make_room_before_legacy_blobs`.
+        if self.effective_blob_region(state).0 > 0 {
+            return Err(StorageError::OutOfSpace);
         }
-        let file_target = if pending_blob.region_offset > 0 {
-            new_layout
-                .len()
-                .max(pending_blob.region_offset + pending_blob.region_length)
-        } else if blob_offset > 0 {
-            // Committed blob not relocated (layout fits before it)
-            new_layout.len().max(blob_offset + blob_len)
-        } else {
-            new_layout.len()
-        };
-        drop(pending_blob);
+        let file_target = new_layout.len();
 
         // Growing the file overwrites the EOF mirror; the next commit will rewrite it.
         self.eof_mirror_size.store(0, Ordering::Release);

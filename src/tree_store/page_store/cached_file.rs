@@ -543,19 +543,6 @@ impl PagedCachedFile {
         self.file.write(offset, data)
     }
 
-    /// Ensure the file is at least `len` bytes, extending with zeros if needed.
-    pub(super) fn ensure_len(&self, len: u64) -> Result {
-        let current = self.file.len()?;
-        if len > current {
-            // Refused here because an error from the backend is fatal
-            if self.capacity().is_some_and(|capacity| len > capacity) {
-                return Err(StorageError::OutOfSpace);
-            }
-            self.file.set_len(len)?;
-        }
-        Ok(())
-    }
-
     // Read directly from the file, ignoring any cached data
     pub(super) fn read_direct(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         let mut buffer = vec![0; len];

@@ -141,6 +141,9 @@ impl MultimapTableHandle for UntypedMultimapTableHandle {
 
 impl Sealed for UntypedMultimapTableHandle {}
 
+// What converting the blobs of version 0.4 may need besides their own size.
+const LEGACY_BLOB_MARGIN: u64 = 1024 * 1024;
+
 /// Lower clamp for the cache budget detected on `std` targets.
 const STD_MIN_CACHE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 
@@ -2230,9 +2233,29 @@ impl Database {
         }
 
         mem.begin_writable()?;
+
+        // Version 0.4 stored blobs behind the pages. Make room for storing them
+        // in a table before anything else is written.
+        if let Some(region) = mem.legacy_blob_region() {
+            // A chunk takes up at most twice its size, since pages are a power
+            // of two. The rest is for small entries and the trees.
+            let room = region
+                .region_length
+                .saturating_mul(3)
+                .saturating_add(LEGACY_BLOB_MARGIN);
+            mem.make_room_before_legacy_blobs(room)?;
+            let transaction_id = mem.get_last_committed_transaction_id()?.next()?;
+            mem.commit(
+                mem.get_data_root(),
+                mem.get_system_root(),
+                transaction_id,
+                true,
+                ShrinkPolicy::Never,
+            )?;
+        }
         let next_transaction_id = mem.get_last_committed_transaction_id()?.next()?;
 
-        let db = Database {
+        let mut db = Database {
             mem,
             transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
             blob_dedup_config: blob_dedup_config.clone(),
@@ -2280,6 +2303,30 @@ impl Database {
             }
         }
         txn.abort()?;
+
+        if db.mem.legacy_blob_region().is_some() {
+            let txn = db.begin_write().map_err(|e| e.into_storage_error())?;
+            txn.migrate_legacy_blobs()?;
+            txn.commit().map_err(CommitError::into_storage_error)?;
+            // The file still holds the commit before, which needs the region.
+            // This one replaces it.
+            db.start_write()
+                .map_err(|e| e.into_storage_error())?
+                .commit_to_reclaim_space()
+                .map_err(CommitError::into_storage_error)?;
+            db.mem.truncate_after_pages()?;
+            // Give back the room that was not needed
+            match db.compact() {
+                Ok(_)
+                | Err(
+                    CompactionError::PersistentSavepointExists
+                    | CompactionError::EphemeralSavepointExists
+                    | CompactionError::TransactionInProgress
+                    | CompactionError::Cancelled,
+                ) => {}
+                Err(CompactionError::Storage(error)) => return Err(error.into()),
+            }
+        }
 
         // If retention is disabled but leftover history entries exist, purge them
         // in a committed transaction so the pages can be freed.

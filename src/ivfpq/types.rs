@@ -148,62 +148,6 @@ impl Key for PostingKey {
 }
 
 // ---------------------------------------------------------------------------
-// AssignmentValue -- u32 cluster_id stored as a value in the assignments table
-// ---------------------------------------------------------------------------
-
-/// Thin wrapper so we can use `u32` cluster IDs as values in the assignments
-/// table without conflicting with the built-in `u32` Value impl (which uses
-/// little-endian). We also use little-endian here for consistency as a value.
-pub struct AssignmentValue;
-
-impl fmt::Debug for AssignmentValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AssignmentValue")
-    }
-}
-
-impl Value for AssignmentValue {
-    type SelfType<'a>
-        = u32
-    where
-        Self: 'a;
-    type AsBytes<'a>
-        = [u8; 4]
-    where
-        Self: 'a;
-
-    fn fixed_width() -> Option<usize> {
-        Some(4)
-    }
-
-    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
-    where
-        Self: 'a,
-    {
-        debug_assert!(
-            data.len() >= 4,
-            "AssignmentValue::from_bytes: truncated data ({} < 4)",
-            data.len(),
-        );
-        if data.len() < 4 {
-            return 0;
-        }
-        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
-    }
-
-    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
-    where
-        Self: 'b,
-    {
-        value.to_le_bytes()
-    }
-
-    fn type_name() -> TypeName {
-        TypeName::internal("shodh_redb::ivfpq::AssignmentValue")
-    }
-}
-
-// ---------------------------------------------------------------------------
 // IndexConfigValue -- fixed-width serialisation of IndexConfig for the meta table
 // ---------------------------------------------------------------------------
 

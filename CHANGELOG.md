@@ -16,6 +16,12 @@
   verify them. Files of the earlier format cannot be read. `export_incremental`,
   `import_incremental`, `apply_incremental_backup`, `IncrementalSnapshot` and
   `IncrementalImportReport` were removed.
+* **Graph vector index** (`open_graph_index`), a second kind of vector index. It
+  needs no training, and vectors can be inserted, replaced and removed at any
+  time. Searches can be limited by metadata, a list of ids, a predicate, or a
+  maximum distance, and return `k` results if so many vectors match. A vector
+  without metadata does not match a filter. Table names that begin with
+  `__graph:` are now reserved.
 * **Blobs written by 0.4 are readable again.** 0.5.0 changed where blobs are
   stored without converting existing ones: 0.5 and 0.6 report them as corrupted,
   and may replace them, because they number new blobs from zero. Opening a

@@ -66,3 +66,55 @@ SIFT1M_PATH=./sift cargo bench -p shodh-redb-bench --bench recall_benchmark
 | Rust | 1.89.0 |
 | Profile | release (optimized + debuginfo) |
 | Date | 2026-04-13 |
+
+## Graph Index
+
+The graph index and the IVF-PQ index, on the same data, measured by `examples/vector_index_comparison.rs`. The vectors are synthetic: 384 dimensions, 100 clusters, fixed seed, Euclidean distance, 200 queries from the same clusters. Real embeddings can give other numbers.
+
+"Reads" are the pages or runs of pages read from the file per query with a page cache of 4 MiB. The machine (Windows 11, an SSD) was shared with other builds: the queries per second (q/s) of the same setting usually differed by up to a factor of two between runs, and in single cases by far more, so compare the reads. The recall, reads and bytes written were the same in every run. No SD card was measured.
+
+**100,000 vectors**
+
+| Index | Setting | recall@10 | q/s, all cached | q/s, 4 MiB cache | Reads | KiB read |
+|---|---|---|---|---|---|---|
+| graph | ef 64 | 0.9500 | 1,868 | 538 | 111 | 445 |
+| graph | default (ef 96) | 0.9845 | 1,607 | 363 | 167 | 670 |
+| graph | ef 192 | 0.9995 | 1,058 | 177 | 335 | 1,341 |
+| IVF-PQ, 48 subvectors | nprobe 5, 50 reranked | 0.9175 | 340 | 193 | 176 | 1,172 |
+| IVF-PQ, 48 subvectors | nprobe 10, 100 reranked | 0.9785 | 188 | 128 | 326 | 1,988 |
+| IVF-PQ, 48 subvectors | nprobe 20, 400 reranked | 1.0000 | 129 | 50 | 986 | 4,959 |
+| IVF-PQ, 192 subvectors | nprobe 2, 50 reranked | 0.8680 | 269 | 180 | 142 | 778 |
+| IVF-PQ, 192 subvectors | nprobe 5, 50 reranked | 0.9995 | 153 | 108 | 234 | 1,416 |
+
+| 100,000 vectors | Training | Build | Written per insert, 1000 / 100 / 1 in a transaction | Pages used | File |
+|---|---|---|---|---|---|
+| graph | none | 266 s | 49 / 81 / 165 KB | 446 MB | 542 MB |
+| IVF-PQ, 48 subvectors | 12 s | 41 s | 8 / 30 / 90 KB | 219 MB | 379 MB |
+| IVF-PQ, 192 subvectors | 36 s | 111 s | 23 / 98 / 187 KB | 240 MB | 538 MB |
+
+**10,000 vectors**
+
+| Index | Setting | recall@10 | q/s, all cached | q/s, 4 MiB cache | Reads | KiB read |
+|---|---|---|---|---|---|---|
+| graph | ef 48 | 0.9980 | 3,401 | 1,087 | 42 | 167 |
+| graph | default (ef 96) | 1.0000 | 1,819 | 488 | 88 | 350 |
+| IVF-PQ, 48 subvectors | nprobe 5, 50 reranked | 0.9985 | 470 | 337 | 68 | 391 |
+| IVF-PQ, 192 subvectors | nprobe 5, 50 reranked | 1.0000 | 134 | 111 | 128 | 786 |
+
+| 10,000 vectors | Training | Build | Written per insert, 1000 / 100 / 1 in a transaction | Pages used | File |
+|---|---|---|---|---|---|
+| graph | none | 15 s | 24 / 45 / 121 KB | 44 MB | 134 MB |
+| IVF-PQ, 48 subvectors | 3 s | 5 s | 3 / 8 / 55 KB | 22 MB | 33 MB |
+| IVF-PQ, 192 subvectors | 15 s | 24 s | 4 / 24 / 85 KB | 25 MB | 33 MB |
+
+With 100,000 vectors, the graph index needs about half the reads for a recall of 0.98, and answers several times as many queries if all is cached. For a recall of 0.9995, IVF-PQ with 192 subvectors needs fewer reads, though more KiB. IVF-PQ always takes about half the space, and with 48 subvectors it writes much less.
+
+The graph index at default settings with 100,000 vectors and other metrics: cosine 0.9770 with 169 reads, dot product 0.9825 with 544 reads (vectors of different lengths, ef 192).
+
+**Layout.** Before it was built, a simulation with 100,000 vectors compared layouts at equal recall (0.979, ef 96): vector and codes of the neighbours in one record took 174 reads, and in two tables 344. Two tables write 12 to 14% less for batches of 1000 or 100 inserts, and as much for single ones. With more dimensions they save more. One code per vector instead of one per link never got above a recall of 0.92 when 80 vectors were reranked.
+
+**Replacing vectors.** With 20,000 vectors and the cosine distance, half of them were replaced, four times. The recall@10 stayed at 0.9995 or above, and the reads between 97 and 102.
+
+```sh
+cargo run --release --example vector_index_comparison -- 100000 384 euclidean both
+```

@@ -1799,6 +1799,21 @@ impl WriteTransaction {
         .map_err(TableError::Storage)
     }
 
+    /// Open or create a graph vector index for writing.
+    #[track_caller]
+    pub fn open_graph_index(
+        &self,
+        definition: &crate::graph_index::GraphIndexDefinition,
+    ) -> Result<crate::graph_index::GraphIndex<'_, Self>, TableError> {
+        crate::graph_index::GraphIndex::open(
+            self,
+            definition,
+            #[cfg(feature = "metrics")]
+            Arc::clone(&self.db_metrics),
+        )
+        .map_err(TableError::Storage)
+    }
+
     /// Open the given table
     ///
     /// The table will be created if it does not exist
@@ -4425,6 +4440,22 @@ impl ReadTransaction {
         definition: &crate::ivfpq::config::IvfPqIndexDefinition,
     ) -> Result<crate::ivfpq::index::ReadOnlyIvfPqIndex, TableError> {
         crate::ivfpq::index::ReadOnlyIvfPqIndex::open(
+            self,
+            definition,
+            #[cfg(feature = "metrics")]
+            Arc::clone(&self.db_metrics),
+        )
+        .map_err(TableError::Storage)
+    }
+
+    /// Open a graph vector index for reading.
+    ///
+    /// Returns an error if the index does not exist.
+    pub fn open_graph_index(
+        &self,
+        definition: &crate::graph_index::GraphIndexDefinition,
+    ) -> Result<crate::graph_index::ReadOnlyGraphIndex, TableError> {
+        crate::graph_index::ReadOnlyGraphIndex::open(
             self,
             definition,
             #[cfg(feature = "metrics")]

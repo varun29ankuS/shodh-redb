@@ -124,6 +124,9 @@ pub use blob_store::{
 };
 pub use cdc::{CdcConfig, CdcKey, CdcRecord, ChangeOp, ChangeStream};
 pub use composite::{BlobQueryProvider, CompositeQuery, ScoredBlob, SignalScores, SignalWeights};
+pub use graph_index::{
+    GraphIndex, GraphIndexConfig, GraphIndexDefinition, GraphSearchParams, ReadOnlyGraphIndex,
+};
 pub use ivfpq::{
     Codebooks, IndexConfig, IvfPqIndex, IvfPqIndexDefinition, IvfPqTrainingOptions,
     IvfPqTrainingOutcome, IvfPqTrainingProgress, MetadataFilter, MetadataMap, MetadataValue,
@@ -184,6 +187,7 @@ mod complex_types;
 pub mod composite;
 mod db;
 pub mod error;
+pub mod graph_index;
 #[cfg(feature = "std")]
 pub mod group_commit;
 #[cfg(feature = "std")]

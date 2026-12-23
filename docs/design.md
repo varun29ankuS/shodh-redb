@@ -514,6 +514,62 @@ Rules for changing the format, which keep this promise:
 * Code that reads an old format is not removed.
 * Each release adds a file that it wrote to `tests/data`, and a test that opens it.
 
+# Graph vector index
+A graph index consists of ordinary tables, so it needs nothing from the file format. `<name>` is the name
+of the index. All numbers are little-endian.
+
+| Table | Key | Value |
+|---|---|---|
+| `__graph:<name>:meta` | `"config"` | settings and state |
+| `__graph:<name>:nodes` | `u64`: level (4 bits), node number (48 bits) | record of the node on this level |
+| `__graph:<name>:ids` | `u64`: id of the vector | `u64`: node number |
+| `__graph:<name>:vmeta` | `u64`: id of the vector | metadata, encoded as for the IVF-PQ index |
+
+`config` has 72 bytes, and begins with the version of the layout. Other versions than 1 are rejected.
+* 1 byte: layout version
+* 1 byte: metric. 0 is cosine, 1 Euclidean, 2 dot product
+* 1 byte: highest level that has nodes
+* 1 byte: zero
+* 4 bytes: dimensions
+* 2 bytes: how many nodes a new one is linked to
+* 2 bytes: how many links a node may have
+* 4 bytes: how many nodes an insert reads
+* 4 bytes: how many nodes a search reads by default
+* 4 bytes: zero
+* 8 bytes: seed
+* 8 bytes: number of vectors
+* 8 bytes: next node number
+* 8 bytes: node where searches begin, on the highest level
+* 8 bytes: `f64`, sum of the sixth powers of the lengths of all vectors inserted. Only for the dot product
+* 8 bytes: zero
+
+The record of a node:
+* 8 bytes: id of the vector
+* 1 byte: highest level of the node. It has a record on each level up to this one
+* 7 bytes: zero
+* 4 bytes per dimension: the vector, `f32`. Normalized for the cosine distance
+* repeating for each link:
+* * 6 bytes: node number
+* * 4 bytes: `f32`, factor
+* * 4 bytes: `f32`, offset
+* * 1 bit per dimension: signs. At least 128 bits, and a multiple of 64
+
+**Links.** Let `P` be the rotation given by the seed, and `v = P(b - a)` for a link from `a` to `b`. The signs are
+those of `v`, `factor = |v|^2 / sum(|v_i|)`, and `offset = |v|^2 + 2 * factor * <signs, P(a)>`. This estimates the
+distance of a query `q` from `b`, without reading `b`: `|q - a|^2 + offset - 2 * factor * <signs, P(q)>`, or
+`<q, a> + factor * <signs, P(q)>` for the dot product. The rotation is described in `src/graph_index/quantize.rs`.
+Changing it, or how the seed is used, needs a new layout version.
+
+**Invariants**, which `verify` checks:
+* A link from `a` to `b` exists if and only if one from `b` to `a` does. Removing a node therefore finds all links
+  to it.
+* Node numbers are never used again. A new vector for an existing id gets a new node, so no code is ever outdated.
+
+**One record per node.** The vector and the codes of its neighbours share a record, so a step of a search reads one
+record, and gets the exact distance of one node and estimates for all its neighbours. A record that changes is
+written with the vector, which has not changed. The alternatives read more for the same recall. See
+"Graph index" in `BENCHMARKS.md` for the measurements.
+
 # Assumptions about underlying media
 redb is designed to be safe even in the event of power failure or on poorly behaved media.
 Therefore, we make only a few assumptions about the guarantees provided by the underlying filesystem:

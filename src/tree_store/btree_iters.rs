@@ -99,7 +99,7 @@ impl RangeIterState {
                             fixed_key_size,
                             fixed_value_size,
                             expected,
-                            &manager,
+                            manager,
                         )?,
                         BRANCH => branch_checksum(&child_page, fixed_key_size)? == expected,
                         _ => {

@@ -6,6 +6,7 @@ use crate::tree_store::TransactionalMemory;
 use crate::{Key, Result, Savepoint, TypeName, Value};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::mem;
 use core::mem::size_of;

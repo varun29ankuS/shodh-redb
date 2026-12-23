@@ -3,8 +3,8 @@
 
 use shodh_redb::{
     Builder, CdcConfig, ContentType, Database, DistanceMetric, IvfPqIndexDefinition,
-    MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, SearchParams, StoreOptions, TableDefinition, TtlTableDefinition,
+    MultimapTableDefinition, ReadableDatabase, ReadableTable, ReadableTableMetadata, SearchParams,
+    StoreOptions, TableDefinition, TtlTableDefinition,
 };
 use std::path::Path;
 

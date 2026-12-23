@@ -7,7 +7,7 @@ use crate::db::TransactionGuard;
 use crate::key_prefix::KeyPrefix;
 use crate::multimap_table::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::sealed::Sealed;
-use crate::table::{DRAIN_BATCH, PanicGuard, ReadableTableMetadata, TableStats};
+use crate::table::{PanicGuard, ReadableTableMetadata, TableStats};
 use crate::tree_store::{
     AllPageNumbersBtreeIter, BRANCH, BranchAccessor, BranchMutator, Btree, BtreeHeader, BtreeMut,
     BtreeRangeIter, BtreeStats, Checksum, DEFERRED, LEAF, LeafAccessor, LeafMutator,
@@ -1691,6 +1691,8 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     /// If change data capture is enabled, every value is recorded as one deletion. These records
     /// are kept in memory until the transaction is committed.
     pub fn drain_prefix(&mut self, prefix: impl KeyPrefix<K>) -> Result<u64> {
+        // Only so many keys are kept in memory
+        const DRAIN_BATCH: usize = 256;
         let mut count = 0;
         loop {
             let keys = self

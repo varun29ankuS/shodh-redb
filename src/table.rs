@@ -21,10 +21,6 @@ use core::marker::PhantomData;
 use core::mem;
 use core::ops::RangeBounds;
 
-/// How many entries `drain_prefix()` removes at a time. Pages that become unused
-/// are only reused after each time.
-pub(crate) const DRAIN_BATCH: usize = 256;
-
 /// Informational storage stats about a table
 #[derive(Debug, Clone, Copy)]
 pub struct TableStats {
@@ -243,19 +239,11 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     /// value. These records are kept in memory until the transaction is committed.
     pub fn drain_prefix(&mut self, prefix: impl KeyPrefix<K>) -> Result<u64> {
         let mut count = 0;
-        loop {
-            let mut removed = 0;
-            let inner = self.tree.extract_prefix_if(&prefix, |_, _| true)?;
-            let extracted = ExtractIf::for_table(inner, self.transaction, &self.name);
-            for result in extracted.take(DRAIN_BATCH) {
-                result?;
-                removed += 1;
-            }
-            count += removed as u64;
-            if removed < DRAIN_BATCH {
-                return Ok(count);
-            }
+        for result in self.extract_prefix_if(prefix, |_, _| true)? {
+            result?;
+            count += 1;
         }
+        Ok(count)
     }
 
     /// Removes all key-value pairs from the table

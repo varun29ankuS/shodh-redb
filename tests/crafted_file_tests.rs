@@ -9,6 +9,7 @@ use shodh_redb::{
 };
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,9 +233,9 @@ fn damaged_pages_do_not_panic() {
     }));
     let started = Arc::new(Mutex::new((0, Instant::now())));
     let watched = started.clone();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_millis(500));
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        while stopped.recv_timeout(Duration::from_millis(500)) == Err(RecvTimeoutError::Timeout) {
             let (case, since) = *watched.lock().unwrap();
             if since.elapsed() > TIME_LIMIT {
                 eprintln!("case {case} is still running after {TIME_LIMIT:?}");
@@ -249,8 +250,8 @@ fn damaged_pages_do_not_panic() {
         opened += usize::from(catch_unwind(AssertUnwindSafe(|| exercise(image))).unwrap_or(true));
     }
     std::panic::set_hook(previous);
-    // Stops the watchdog from firing while the results are reported
-    let _finished = started.lock().unwrap();
+    drop(stop);
+    watchdog.join().unwrap();
     let locations = locations.lock().unwrap();
     eprintln!("{opened} of {} files could be opened", damaged.len());
     // Otherwise the code behind opening was not tested

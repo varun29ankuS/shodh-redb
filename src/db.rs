@@ -2088,9 +2088,13 @@ impl Database {
         mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
         repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
     ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
-        // This recreates the allocator state, so it does not matter whether the
-        // saved one is damaged
-        let rebuildable = Some(ALLOCATOR_STATE_TABLE_NAME);
+        // This recreates the allocator state, so damage to the saved one does not
+        // matter if the commit was complete, which 2-phase commit guarantees.
+        // Otherwise, it means that the commit did not reach the disk completely.
+        // Then nothing else in it can be relied on, and the previous one is used.
+        let rebuildable = mem
+            .used_two_phase_commit()
+            .then_some(ALLOCATOR_STATE_TABLE_NAME);
         if !Self::verify_primary_checksums_except(mem.clone(), rebuildable)? {
             if mem.used_two_phase_commit() {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
@@ -2110,7 +2114,7 @@ impl Database {
             // have poisoned it with pages that just got rolled back by repair_primary_corrupted(), since
             // that rolls back a partially committed transaction.
             mem.clear_read_cache();
-            if !Self::verify_primary_checksums_except(mem.clone(), rebuildable)? {
+            if !Self::verify_primary_checksums_except(mem.clone(), None)? {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
                     "Failed to repair database. All roots are corrupted".to_string(),
                 )));

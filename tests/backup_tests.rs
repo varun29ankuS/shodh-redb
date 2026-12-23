@@ -1030,3 +1030,27 @@ fn commits_after_a_long_backup_release_a_limited_number_of_pages() {
     assert!(commits > 10, "{commits}");
     assert!(db.check_integrity().unwrap());
 }
+
+/// With a loss window, a backup lacks at most what a power cut would undo.
+#[test]
+fn with_a_loss_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Builder::new()
+        .set_max_loss_window(Duration::from_secs(3600))
+        .create(dir.path().join("database"))
+        .unwrap();
+    fill(&db, 1);
+    db.make_durable().unwrap();
+    fill(&db, 2);
+    assert_eq!(db.loss_window_status().unwrap().pending_commits, 1);
+
+    // While a transaction is open, this could not make anything durable
+    let txn = db.begin_write().unwrap();
+    db.backup(dir.path().join("pending")).unwrap();
+    txn.abort().unwrap();
+    assert_eq!(first_value(&dir.path().join("pending")), 1);
+
+    assert!(db.make_durable().unwrap());
+    db.backup(dir.path().join("complete")).unwrap();
+    assert_eq!(first_value(&dir.path().join("complete")), 2);
+}

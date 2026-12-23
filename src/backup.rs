@@ -7,7 +7,7 @@
 //! transaction, and to copy exactly those pages. What else is in the file, and
 //! how it changes in the meantime, does not matter.
 
-use crate::atomic_file::{io_error, write_atomically};
+use crate::atomic_file::{before_change, io_error, write_atomically};
 use crate::transaction_tracker::{TransactionId, TransactionTracker};
 use crate::tree_store::{SnapshotHeader, TransactionalMemory, visit_snapshot_pages};
 use crate::{Database, StorageError};
@@ -70,7 +70,8 @@ pub(crate) fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> Result<(),
 
 pub(crate) fn write_at(file: &File, offset: u64, data: &[u8]) -> Result<(), StorageError> {
     let mut file = file;
-    file.seek(SeekFrom::Start(offset))
+    before_change()
+        .and_then(|()| file.seek(SeekFrom::Start(offset)))
         .and_then(|_| file.write_all(data))
         .map_err(io_error)
 }
@@ -82,7 +83,9 @@ fn write_snapshot(
     out: &File,
 ) -> Result<(), StorageError> {
     // Pages that are not written remain zero
-    out.set_len(header.file_len()).map_err(io_error)?;
+    before_change()
+        .and_then(|()| out.set_len(header.file_len()))
+        .map_err(io_error)?;
     visit_snapshot_pages(header, read, |offset, pages| write_at(out, offset, pages))?;
     write_header(header, out)
 }
@@ -129,7 +132,11 @@ impl Database {
     /// call: all tables of every kind, blobs, change data capture, vector
     /// indexes, persistent savepoints and the transaction history. Commits with
     /// [`Durability::None`](crate::Durability::None) are only included once a
-    /// durable commit has followed.
+    /// durable commit has followed. The same applies to commits within a loss
+    /// window, see [`Builder::set_max_loss_window`](crate::Builder::set_max_loss_window):
+    /// a backup lacks at most what a power cut would undo. To include everything,
+    /// call [`make_durable`](Self::make_durable) first. This does not do it by
+    /// itself, because it would have to wait for an open write transaction.
     ///
     /// The result is a database file. Open it with [`Database::open`], which
     /// first has to read all of it, or copy it back with
@@ -184,5 +191,92 @@ impl Database {
         write_atomically(dest.as_ref(), &[backup], |out| {
             write_snapshot(&header, read, out)
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::atomic_file::REMAINING_OPERATIONS;
+    use crate::{Database, ReadableDatabase, StorageError, TableDefinition};
+    use std::path::Path;
+    use std::vec::Vec;
+
+    const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("table");
+
+    fn fill(db: &Database, content: u8) {
+        let txn = db.begin_write().unwrap();
+        for key in 0..300 {
+            let mut table = txn.open_table(TABLE).unwrap();
+            table.insert(key, [content; 1000].as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = dir
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Whichever operation fails, the file that was to be replaced is unchanged,
+    /// and what was written until then does not take up space.
+    #[test]
+    fn a_full_destination_keeps_what_it_has() {
+        let source = tempfile::tempdir().unwrap();
+        let db = Database::create(source.path().join("database")).unwrap();
+        fill(&db, 1);
+        let full = source.path().join("full");
+        db.backup(&full).unwrap();
+        fill(&db, 2);
+        let delta = source.path().join("delta");
+        db.backup_incremental(&delta, &full).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::copy(&full, path("backup")).unwrap();
+        std::fs::write(path("restored"), "something else").unwrap();
+        std::fs::copy(&delta, path("delta")).unwrap();
+        let before = files(dir.path());
+        assert_eq!(before.len(), 3);
+        fill(&db, 3);
+
+        let operations: [&dyn Fn() -> Result<(), StorageError>; 4] = [
+            &|| db.backup(path("backup")),
+            &|| db.backup_incremental(path("delta"), &full).map(|_| ()),
+            &|| Database::restore_backup(&full, path("restored")),
+            &|| Database::restore_incremental(&full, &delta, path("restored")),
+        ];
+        for (i, operation) in operations.iter().enumerate() {
+            let mut failures = 0;
+            loop {
+                REMAINING_OPERATIONS.set(Some(failures));
+                let result = operation();
+                REMAINING_OPERATIONS.set(None);
+                let Err(error) = result else {
+                    break;
+                };
+                assert!(matches!(error, StorageError::Io(_)), "{i}: {error}");
+                assert!(files(dir.path()) == before, "{i}, operation {failures}");
+                failures += 1;
+            }
+            // Several writes, the sync and the renaming
+            assert!(failures > 4, "{i}: {failures}");
+            // Now there was enough space
+            assert!(files(dir.path()) != before, "{i}");
+            for (name, content) in &before {
+                std::fs::write(dir.path().join(name), content).unwrap();
+            }
+        }
+
+        // The database is not affected
+        db.backup(path("backup")).unwrap();
+        let copy = Database::open(path("backup")).unwrap();
+        let table = copy.begin_read().unwrap().open_table(TABLE).unwrap();
+        assert_eq!(table.get(299).unwrap().unwrap().value(), [3; 1000]);
     }
 }

@@ -14,6 +14,29 @@ pub(crate) fn io_error(error: io::Error) -> StorageError {
     StorageError::Io(BackendError::Io(error))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many more operations on destinations work in this thread, before the
+    /// storage is full
+    pub(crate) static REMAINING_OPERATIONS: core::cell::Cell<Option<u64>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Comes before every operation that changes a destination, so that tests can
+/// make each of them fail.
+#[cfg_attr(not(test), allow(clippy::unnecessary_wraps))]
+#[inline]
+pub(crate) fn before_change() -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(remaining) = REMAINING_OPERATIONS.get() {
+        let Some(remaining) = remaining.checked_sub(1) else {
+            return Err(io::ErrorKind::StorageFull.into());
+        };
+        REMAINING_OPERATIONS.set(Some(remaining));
+    }
+    Ok(())
+}
+
 /// Create or replace `path` with what `write` writes. The file only appears
 /// under its name once it is complete and on the disk.
 ///
@@ -41,11 +64,19 @@ pub(crate) fn write_atomically(
 
     let (mut file, temporary) = create_temporary(&path)?;
     let result = write(&mut file)
-        .and_then(|()| file.sync_all().map_err(io_error))
+        .and_then(|()| {
+            before_change()
+                .and_then(|()| file.sync_all())
+                .map_err(io_error)
+        })
         // It may have been opened in the meantime
         .and_then(|()| check_replaceable(&path))
         // The file is still open, and locked, so nobody removes it as abandoned
-        .and_then(|()| std::fs::rename(&temporary, &path).map_err(io_error));
+        .and_then(|()| {
+            before_change()
+                .and_then(|()| std::fs::rename(&temporary, &path))
+                .map_err(io_error)
+        });
     drop(file);
     if result.is_err() {
         // The first error is the one that matters

@@ -20,7 +20,7 @@
 //! The header of the full backup has the checksums of the roots of its trees,
 //! which depend on all of its content.
 
-use crate::atomic_file::{io_error, write_atomically};
+use crate::atomic_file::{before_change, io_error, write_atomically};
 use crate::backup::{file_len, open_backup, read_at, verify_and_repair_header, write_at};
 use crate::tree_store::{SnapshotHeader, visit_snapshot_pages};
 use crate::{Database, StorageError};
@@ -73,7 +73,9 @@ impl<W: Write> DeltaWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
         self.hash.update(bytes);
         self.bytes_written += bytes.len() as u64;
-        self.out.write_all(bytes).map_err(io_error)
+        before_change()
+            .and_then(|()| self.out.write_all(bytes))
+            .map_err(io_error)
     }
 
     fn write_run(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
@@ -95,8 +97,10 @@ impl<W: Write> DeltaWriter<W> {
         self.write(&END.to_le_bytes())?;
         self.write(&0u32.to_le_bytes())?;
         let hash = self.hash.finalize();
-        self.out.write_all(&hash).map_err(io_error)?;
-        self.out.flush().map_err(io_error)?;
+        before_change()
+            .and_then(|()| self.out.write_all(&hash))
+            .and_then(|()| self.out.flush())
+            .map_err(io_error)?;
         Ok((self.bytes_written + HASH_SIZE as u64, self.changed_bytes))
     }
 }
@@ -245,8 +249,11 @@ fn restore(full: &FullBackup, delta: &File, out: &mut File) -> Result<(), Storag
 
     let mut full_file = &full.file;
     full_file.rewind().map_err(io_error)?;
-    io::copy(&mut full_file.take(database_len), out).map_err(io_error)?;
-    out.set_len(database_len).map_err(io_error)?;
+    before_change()
+        .and_then(|()| io::copy(&mut full_file.take(database_len), out))
+        .and_then(|_| before_change())
+        .and_then(|()| out.set_len(database_len))
+        .map_err(io_error)?;
     let mut buffer = vec![0; CHUNK_SIZE];
     while let Some(run) = delta.run_header(database_len)? {
         let mut position = run.start;

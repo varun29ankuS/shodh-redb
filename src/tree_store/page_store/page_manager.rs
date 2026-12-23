@@ -51,11 +51,12 @@ const MIN_DESIRED_USABLE_BYTES: u64 = 1024 * 1024;
 // Limits for the share of a storage with fixed capacity that inserts leave free.
 const MIN_RESERVED_PAGES: u64 = 16;
 const MAX_RESERVED_PAGES: u64 = 256;
+// The part of it that is left for removing a history snapshot or a persistent
+// savepoint. That needs a commit, and only then are the pages free that they keep.
+const MAX_LAST_PAGES: u64 = 16;
 // The pages from the root to a leaf, in the table and in the trees that record
 // tables and freed pages, with some margin for splits.
 const PAGES_PER_INSERT: u64 = 8;
-// Copies of the roots of the system tables, with some margin.
-const PAGES_PER_EMPTY_COMMIT: u64 = 4;
 
 pub(super) const INITIAL_REGIONS: u32 = 1000; // Enough for a 4TiB database
 
@@ -162,6 +163,15 @@ pub(crate) struct BlobCommitState {
     pub(crate) region_length: u64,
     pub(crate) next_sequence: u64,
     pub(crate) hlc_state: u64,
+}
+
+/// Whether to release pages before the next write transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimSpace {
+    No,
+    IfPossible,
+    /// A transaction has failed because there was not enough space
+    Urgent,
 }
 
 pub(crate) struct TransactionalMemory {
@@ -1063,6 +1073,15 @@ impl TransactionalMemory {
         #[cfg(debug_assertions)]
         // Idempotent: corrupted on-disk data may reference the same page twice.
         self.allocated_pages.lock().insert(page_number);
+        Ok(())
+    }
+
+    /// Undoes freeing a page that is not in use.
+    pub(crate) fn take_back(&self, page: PageNumber, unpersisted: bool) -> Result {
+        self.mark_page_allocated(page)?;
+        if unpersisted {
+            self.unpersisted.lock().insert(page);
+        }
         Ok(())
     }
 
@@ -2201,25 +2220,76 @@ impl TransactionalMemory {
     /// The pages that a transaction frees can only be used again after the next
     /// commit, since the previous state must survive a crash. Without this, a
     /// full storage would refuse an insert even though enough was deleted.
-    /// True at most once for each commit that is not itself such a commit.
-    pub(crate) fn should_reclaim_space(&self) -> Result<bool> {
+    /// Not `No` at most once for each commit that is not itself such a commit.
+    pub(crate) fn should_reclaim_space(&self) -> Result<ReclaimSpace> {
         let Some((total, available)) = self.total_and_available_pages()? else {
-            return Ok(false);
+            return Ok(ReclaimSpace::No);
         };
         let wanted = self.reclaim_wanted.swap(false, Ordering::AcqRel);
-        if !wanted && available >= total / 4 + PAGES_PER_INSERT {
-            return Ok(false);
+        if !wanted && !Self::is_short(total, available) {
+            return Ok(ReclaimSpace::No);
         }
-        // A commit that runs out of space half way requires a recovery
-        if available < PAGES_PER_EMPTY_COMMIT {
-            return Ok(false);
-        }
-        Ok(!self.reclaim_attempted.swap(true, Ordering::AcqRel))
+        Ok(if self.reclaim_attempted.swap(true, Ordering::AcqRel) {
+            ReclaimSpace::No
+        } else if wanted {
+            ReclaimSpace::Urgent
+        } else {
+            ReclaimSpace::IfPossible
+        })
     }
 
-    /// Called after each commit that was not made to reclaim space.
+    fn is_short(total: u64, available: u64) -> bool {
+        available < total / 4 + PAGES_PER_INSERT
+    }
+
+    pub(crate) fn is_short_of_space(&self) -> Result<bool> {
+        Ok(self
+            .total_and_available_pages()?
+            .is_some_and(|(total, available)| Self::is_short(total, available)))
+    }
+
+    /// Whether there is space for inserting a small entry.
+    pub(crate) fn can_insert(&self) -> Result<bool> {
+        Ok(self
+            .total_and_available_pages()?
+            .is_none_or(|(total, available)| {
+                available >= Self::pages_reserved_for_deleting(total) + 2 * PAGES_PER_INSERT
+            }))
+    }
+
+    /// Called when a transaction has failed because there is not enough space.
+    pub(crate) fn request_reclaiming_space(&self) {
+        self.reclaim_wanted.store(true, Ordering::Release);
+        self.allow_reclaiming_space();
+    }
+
+    /// Called after each commit that was not made to reclaim space, and if there
+    /// was nothing to reclaim yet.
     pub(crate) fn allow_reclaiming_space(&self) {
         self.reclaim_attempted.store(false, Ordering::Release);
+    }
+
+    fn pages_reserved_for_deleting(total: u64) -> u64 {
+        // On a tiny device the usual amounts would leave no room for any data
+        (total / 8)
+            .clamp(MIN_RESERVED_PAGES, MAX_RESERVED_PAGES)
+            .min(total / 4)
+    }
+
+    /// Whether so few pages are left that they must be kept for removing a history
+    /// snapshot or a persistent savepoint.
+    pub(crate) fn only_last_pages_left(&self) -> Result<bool> {
+        Ok(self
+            .total_and_available_pages()?
+            .is_some_and(|(total, available)| available < MAX_LAST_PAGES.min(total / 8)))
+    }
+
+    /// How many pages can be used without touching those that are kept for
+    /// deleting, or `None` if the storage can grow.
+    pub(crate) fn unreserved_pages(&self) -> Result<Option<u64>> {
+        Ok(self.total_and_available_pages()?.map(|(total, available)| {
+            available.saturating_sub(Self::pages_reserved_for_deleting(total))
+        }))
     }
 
     /// Fails if storing `len` more bytes would use up the space that is kept
@@ -2231,10 +2301,7 @@ impl TransactionalMemory {
             return Ok(());
         };
         let page_size = u64::from(self.page_size);
-        // On a tiny device the usual amounts would leave no room for any data
-        let reserve = (total / 8)
-            .clamp(MIN_RESERVED_PAGES, MAX_RESERVED_PAGES)
-            .min(total / 4);
+        let reserve = Self::pages_reserved_for_deleting(total);
         let overhead = PAGES_PER_INSERT.min(total / 4);
         // Allocations are rounded up to a power of two pages, and the pages on
         // the path to the entry are copied.
@@ -2314,6 +2381,17 @@ impl TransactionalMemory {
             })?
         };
 
+        drop(state);
+        self.open_allocated_page(page_number, allocation_size, transactional)
+    }
+
+    /// Prepares a page for writing that has just been taken from the allocator.
+    fn open_allocated_page(
+        &self,
+        page_number: PageNumber,
+        allocation_size: usize,
+        transactional: bool,
+    ) -> Result<PageMut> {
         #[cfg(all(debug_assertions, not(fuzzing)))]
         {
             debug_assert!(
@@ -2534,6 +2612,76 @@ impl TransactionalMemory {
 
     pub(crate) fn allocate_lowest(&self, allocation_size: usize) -> Result<PageMut> {
         self.allocate_helper(allocation_size, true, true)
+    }
+
+    /// Allocates the lowest free page of this order. Returns `None` rather than
+    /// making the file larger, or if there is none before the page `before`.
+    pub(crate) fn allocate_free(
+        &self,
+        order: u8,
+        before: Option<PageNumber>,
+    ) -> Result<Option<PageMut>> {
+        if self.out_of_space.load(Ordering::Acquire) {
+            return Err(StorageError::OutOfSpace);
+        }
+        let mut state = self.state.lock();
+        let Some(page) = Self::allocate_helper_retry(&mut state, order, true)? else {
+            return Ok(None);
+        };
+        let region_pages = state.header.layout().full_region_layout().num_pages();
+        if before.is_some_and(|before| {
+            Self::page_end_in(page, region_pages) >= Self::page_end_in(before, region_pages)
+        }) {
+            state
+                .get_region_mut(page.region)?
+                .free(page.page_index, page.page_order)?;
+            state
+                .get_region_tracker_mut()
+                .mark_free(page.page_order, page.region)?;
+            return Ok(None);
+        }
+        drop(state);
+        self.open_allocated_page(page, self.get_page_size() << order, true)
+            .map(Some)
+    }
+
+    fn page_end_in(page: PageNumber, region_pages: u32) -> u64 {
+        u64::from(page.region) * u64::from(region_pages)
+            + ((u64::from(page.page_index) + 1) << page.page_order)
+    }
+
+    /// The number of pages of the smallest size up to the end of this one, from
+    /// the beginning of the file.
+    pub(crate) fn page_end(&self, page: PageNumber) -> u64 {
+        let state = self.state.lock();
+        Self::page_end_in(page, state.header.layout().full_region_layout().num_pages())
+    }
+
+    /// The number of pages the file has room for.
+    pub(crate) fn end_of_pages(&self) -> u64 {
+        let layout = self.state.lock().header.layout();
+        let full = u64::from(layout.full_region_layout().num_pages());
+        let trailing = layout
+            .trailing_region_layout()
+            .map_or(0, |region| u64::from(region.num_pages()));
+        u64::from(layout.num_full_regions()) * full + trailing
+    }
+
+    /// The number of free pages, or a number of at least `limit` if there are
+    /// that many. Regions that are known to be full are skipped, so this does not
+    /// depend on the size of the file in practice.
+    pub(crate) fn free_pages_up_to(&self, limit: u64) -> Result<u64> {
+        let state = self.state.lock();
+        let mut free = 0;
+        for region in 0..state.header.layout().num_regions() {
+            if free >= limit {
+                break;
+            }
+            if state.allocators.region_tracker.may_have_free(region) {
+                free += u64::from(state.get_region(region)?.count_free_pages());
+            }
+        }
+        Ok(free)
     }
 
     pub(crate) fn count_allocated_pages(&self) -> Result<u64> {

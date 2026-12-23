@@ -112,6 +112,13 @@ impl RegionTracker {
             .and_then(|tracker| tracker.find_first_unset())
     }
 
+    /// False only if no page of the region is free.
+    pub(crate) fn may_have_free(&self, region: u32) -> bool {
+        self.order_trackers.first().is_none_or(|tracker| {
+            region >= tracker.len() || !matches!(tracker.get(region), Ok(true))
+        })
+    }
+
     pub(crate) fn mark_free(&mut self, order: u8, region: u32) -> crate::Result<()> {
         let order: usize = order.into();
         if order >= self.order_trackers.len() {

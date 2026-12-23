@@ -21,9 +21,9 @@ use crate::temporal::HybridLogicalClock;
 use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker};
 use crate::tree_store::{
     Btree, BtreeHeader, BtreeMut, InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page,
-    PageHint, PageListMut, PageNumber, PageTrackerPolicy, SerializedSavepoint, ShrinkPolicy,
-    TableTree, TableTreeContents, TableTreeMut, TableType, TransactionalMemory, Xxh3StreamHasher,
-    hash64_with_seed, hash128_with_seed,
+    PageHint, PageListMut, PageNumber, PageTrackerPolicy, RelocationPosition, RelocationWork,
+    SerializedSavepoint, ShrinkPolicy, TableTree, TableTreeContents, TableTreeMut, TableType,
+    TransactionalMemory, Xxh3StreamHasher, hash64_with_seed, hash128_with_seed,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -1020,6 +1020,15 @@ impl TableNamespace<'_> {
     }
 }
 
+/// See [`WriteTransaction::pending_frees`].
+#[derive(Default)]
+pub(crate) struct PendingFrees {
+    /// Lists of pages that the next commit can release, or as many as were counted
+    pub(crate) releasable_lists: usize,
+    /// Pages that readers may still need, or enough of them to matter
+    pub(crate) pinned_pages: u64,
+}
+
 /// A read/write transaction
 ///
 /// Only a single [`WriteTransaction`] may exist at a time
@@ -1035,6 +1044,15 @@ pub struct WriteTransaction {
     durability: InternalDurability,
     two_phase_commit: bool,
     shrink_policy: ShrinkPolicy,
+    /// How many entries of each table of freed or allocated pages the commit
+    /// processes. The rest is left for later commits.
+    max_freed_lists: usize,
+    /// The same, but not changed if this transaction does not add a snapshot
+    database_history_retention: u64,
+    /// Snapshots that are not kept anymore if this is committed
+    expired_snapshots: Mutex<Vec<TransactionId>>,
+    /// Set while a commit can still be undone, see [`CommitUndo`]
+    undo: Mutex<Option<CommitUndo>>,
     quick_repair: bool,
     // Persistent savepoints created during this transaction
     created_persistent_savepoints: Mutex<HashSet<(SavepointId, TransactionId)>>,
@@ -1092,6 +1110,9 @@ impl WriteTransaction {
             two_phase_commit: false,
             quick_repair: false,
             shrink_policy: ShrinkPolicy::Default,
+            max_freed_lists: usize::MAX,
+            expired_snapshots: Mutex::new(vec![]),
+            undo: Mutex::new(None),
             created_persistent_savepoints: Mutex::new(Default::default()),
             deleted_persistent_savepoints: Mutex::new(vec![]),
             invalidated_savepoints: Mutex::new(Default::default()),
@@ -1105,6 +1126,7 @@ impl WriteTransaction {
             },
             cdc_config,
             history_retention,
+            database_history_retention: history_retention,
             loss_window: None,
             sync_policy: SyncPolicy::WhenCommitting,
             observer,
@@ -1155,6 +1177,84 @@ impl WriteTransaction {
 
     pub(crate) fn set_shrink_policy(&mut self, shrink_policy: ShrinkPolicy) {
         self.shrink_policy = shrink_policy;
+    }
+
+    pub(crate) fn id(&self) -> TransactionId {
+        self.transaction_id
+    }
+
+    pub(crate) fn limit_freed_lists(&mut self, lists: usize) {
+        self.max_freed_lists = lists;
+    }
+
+    /// Pages that earlier transactions have replaced, but that are not free yet.
+    /// Counts up to `max_lists` in each table that the next commit can release.
+    pub(crate) fn pending_frees(&self, max_lists: usize) -> Result<PendingFrees> {
+        // The number of lists to look at until there are enough pages to matter
+        const MAX_PINNED_LISTS: usize = 64;
+
+        let free_until = self
+            .transaction_tracker
+            .oldest_live_read_transaction()?
+            .map(TransactionId::next)
+            .transpose()?
+            .unwrap_or(self.transaction_id);
+        let key = || TransactionIdWithPagination {
+            transaction_id: free_until.raw_id(),
+            pagination_id: 0,
+        };
+        let mut pending = PendingFrees::default();
+        let mut system_tables = self.system_tables.lock();
+        for definition in [DATA_FREED_TABLE, SYSTEM_FREED_TABLE] {
+            let table = system_tables.open_system_table(self, definition)?;
+            let mut lists = 0;
+            for entry in table.range(..key())?.take(max_lists) {
+                entry?;
+                lists += 1;
+            }
+            pending.releasable_lists = pending.releasable_lists.max(lists);
+            for entry in table.range(key()..)?.take(MAX_PINNED_LISTS) {
+                let (_, list) = entry?;
+                let list = list.value();
+                for i in 0..list.len() {
+                    pending.pinned_pages += 1 << list.get(i).page_order;
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Whether the last retained snapshots include the one of this transaction
+    pub(crate) fn has_history_snapshot(&self, id: TransactionId) -> Result<bool> {
+        if self.history_retention == 0 {
+            return Ok(false);
+        }
+        let mut system_tables = self.system_tables.lock();
+        let table = system_tables.open_system_table(self, HISTORY_TABLE)?;
+        let found = table.get(&id.raw_id())?.is_some();
+        Ok(found)
+    }
+
+    /// Continues a sweep that moves pages towards the beginning of the file.
+    /// Returns whether it is finished. There must be no savepoint, and this must
+    /// be the first change of the transaction.
+    pub(crate) fn relocate_some(
+        &self,
+        position: &mut RelocationPosition,
+        work: &mut RelocationWork<'_>,
+    ) -> Result<bool> {
+        let mut tables = self.tables.lock();
+        tables.set_dirty(self);
+        if !position.is_in_system_tables() {
+            if !tables.table_tree.relocate_some(position, work)? {
+                return Ok(false);
+            }
+            position.start_system_tables();
+        }
+        self.system_tables
+            .lock()
+            .table_tree
+            .relocate_some(position, work)
     }
 
     pub(crate) fn pending_free_pages(&self) -> Result<bool> {
@@ -2828,7 +2928,8 @@ impl WriteTransaction {
     ///
     /// If this fails, none of the transaction's writes are visible. An error
     /// that can be foreseen, such as a change record that is too large, aborts
-    /// the transaction. After any other error the database must be reopened,
+    /// the transaction, and so does [`StorageError::OutOfSpace`] on storage of
+    /// fixed capacity. After any other error the database must be reopened,
     /// which repairs it, and until then [`Database::begin_write`] fails.
     ///
     /// [`Database::begin_write`]: crate::Database::begin_write
@@ -2848,6 +2949,59 @@ impl WriteTransaction {
         self.commit_and_close()
     }
 
+    /// Whether the oldest reader is a snapshot of the history, so that its pages can
+    /// only be released by removing it.
+    pub(crate) fn is_held_by_history(&self) -> Result<bool> {
+        let oldest = self
+            .transaction_tracker
+            .oldest_live_read_transaction_excluding_nondurable()?;
+        match oldest {
+            Some(id) => self.has_history_snapshot(id),
+            None => Ok(false),
+        }
+    }
+
+    /// Remove the older half of the history snapshots, and commit this transaction,
+    /// which is otherwise empty. If there is hardly any space left, remove all,
+    /// since each of these commits needs some pages, too.
+    pub(crate) fn commit_to_drop_history(self) -> Result<(), CommitError> {
+        let ids = self.list_history_snapshot_ids()?;
+        let count = if self.mem.only_last_pages_left()? {
+            ids.len()
+        } else {
+            ids.len().div_ceil(2)
+        };
+        {
+            let mut system_tables = self.system_tables.lock();
+            let mut history = system_tables.open_system_table(&self, HISTORY_TABLE)?;
+            let mut expired = self.expired_snapshots.lock();
+            for id in &ids[..count] {
+                history.remove(id)?;
+                expired.push(TransactionId::new(*id));
+            }
+        }
+        self.commit_to_reclaim_space()
+    }
+
+    /// Fails if this commit would use pages that are needed to remove a history
+    /// snapshot or a persistent savepoint. Without them, nothing could release the
+    /// pages that these keep, and the storage would stay full forever.
+    fn keep_last_pages(&self) -> Result {
+        // Any durable commit can push out a snapshot, which does not count
+        let removes_history =
+            self.history_retention == 0 && !self.expired_snapshots.lock().is_empty();
+        let releases = removes_history || !self.deleted_persistent_savepoints.lock().is_empty();
+        if self.undo.lock().is_none() || releases || !self.mem.only_last_pages_left()? {
+            return Ok(());
+        }
+        if self.database_history_retention > 0
+            || self.transaction_tracker.any_persistent_savepoint_exists()?
+        {
+            return Err(StorageError::OutOfSpace);
+        }
+        Ok(())
+    }
+
     fn commit_and_close(mut self) -> Result<(), CommitError> {
         let loss_window = self.loss_window.take().map(|window| {
             let now = window.now();
@@ -2864,16 +3018,104 @@ impl WriteTransaction {
         // From here on pages freed by earlier transactions go back to the
         // allocator, while the record that they are free is only removed if this
         // transaction commits. Carrying on after a failure would free them a
-        // second time, when they may already hold new data.
+        // second time, when they may already hold new data. Only running out of
+        // space is undone, see `CommitUndo`.
         let mut unless_committed = MarkRecoveryOnDrop {
             mem: self.mem.clone(),
             armed: true,
         };
-        self.commit_inner()?;
+        if self.mem.has_fixed_capacity() {
+            *self.undo.lock() = Some(CommitUndo::default());
+        }
+        let result = self.commit_inner();
+        let undo = self.undo.lock().take();
+        if let (Err(CommitError::Storage(StorageError::OutOfSpace)), Some(undo)) = (&result, undo) {
+            self.abort_inner()?;
+            self.undo_commit(undo)?;
+            self.mem.request_reclaiming_space();
+            unless_committed.armed = false;
+        }
+        result?;
         unless_committed.armed = false;
         // This still has the write lock, so commits are recorded in order
         if let Some((window, began)) = loss_window {
             window.committed(self.durability == InternalDurability::Immediate, began);
+        }
+        Ok(())
+    }
+
+    /// Restores what a commit has changed that did not fit. To be called after its
+    /// own pages were rolled back.
+    fn undo_commit(&self, undo: CommitUndo) -> Result {
+        // Their content may have been overwritten, but nothing reads them. They
+        // are still in the lists of freed pages of the last commit.
+        for (page, unpersisted) in undo.released {
+            self.mem.take_back(page, unpersisted)?;
+        }
+        self.mem
+            .deferred_system_tree_frees
+            .lock()
+            .extend(undo.deferred_system_tree_frees);
+        self.mem
+            .deferred_nondurable_frees
+            .lock()
+            .extend(undo.deferred_nondurable_frees);
+        if undo.history_hold {
+            self.transaction_tracker
+                .deallocate_history_hold(self.transaction_id)?;
+        }
+        Ok(())
+    }
+
+    /// Gives a page back to the allocator that no reader uses anymore.
+    fn release(&self, page: PageNumber) -> Result {
+        if let Some(undo) = self.undo.lock().as_mut() {
+            undo.released.push((page, self.mem.unpersisted(page)));
+        }
+        self.mem.free(page, &mut PageTrackerPolicy::Ignore)
+    }
+
+    fn release_if_unpersisted(&self, page: PageNumber) -> Result<bool> {
+        let released = self
+            .mem
+            .free_if_unpersisted(page, &mut PageTrackerPolicy::Ignore)?;
+        if released && let Some(undo) = self.undo.lock().as_mut() {
+            undo.released.push((page, true));
+        }
+        Ok(released)
+    }
+
+    /// Makes earlier commits durable that are not, without changing anything.
+    /// Unlike [`commit`](Self::commit), this does not need any free page, and the
+    /// next commit can then release what these have replaced.
+    pub(crate) fn make_earlier_commits_durable(mut self) -> Result {
+        self.completed = true;
+        self.mem.clear_out_of_space();
+        self.tables.lock().table_tree.clear_root_updates_and_close();
+        self.mem.rollback_uncommitted_writes()?;
+        let mut unless_committed = MarkRecoveryOnDrop {
+            mem: self.mem.clone(),
+            armed: true,
+        };
+        // Once they are durable, the next commit handles them like other pages of
+        // the system tree that were kept for readers.
+        let mut kept = mem::take(&mut *self.mem.deferred_nondurable_frees.lock());
+        kept.retain(|page| self.mem.unpersisted(*page));
+        self.mem.commit(
+            self.mem.get_data_root(),
+            self.mem.get_system_root(),
+            self.transaction_id,
+            false,
+            ShrinkPolicy::Never,
+        )?;
+        self.mem.deferred_system_tree_frees.lock().extend(kept);
+        self.transaction_tracker
+            .clear_pending_non_durable_commits()?;
+        unless_committed.armed = false;
+        // This still has the write lock, so commits are recorded in order
+        if let Some(window) = self.loss_window.take() {
+            let now = window.now();
+            window.committed(true, now);
         }
         Ok(())
     }
@@ -3066,7 +3308,10 @@ impl WriteTransaction {
             transaction_id: oldest,
             pagination_id: 0,
         };
-        for entry in allocated_table.extract_from_if(..key, |_, _| true)? {
+        for entry in allocated_table
+            .extract_from_if(..key, |_, _| true)?
+            .take(self.max_freed_lists)
+        {
             entry?;
         }
 
@@ -3135,8 +3380,15 @@ impl WriteTransaction {
             if effective_cutoff > 0 {
                 let mut cdc_table = system_tables.open_system_table(self, CDC_LOG_TABLE)?;
                 let end_key = CdcKey::new(effective_cutoff, u32::MAX);
-                for entry in cdc_table.extract_from_if(..=end_key, |_, _| true)? {
-                    entry?;
+                let mut expired = vec![];
+                for entry in cdc_table.range(..=end_key)? {
+                    expired.push(entry?.0.value());
+                }
+                // Unlike `extract_from_if`, this reuses its pages at once.
+                // Otherwise, a full storage would have no room for pruning, and
+                // so for no commit at all.
+                for key in expired {
+                    cdc_table.remove(&key)?;
                 }
             }
         }
@@ -3192,6 +3444,10 @@ impl WriteTransaction {
     fn abort_inner(&mut self) -> Result {
         #[cfg(feature = "logging")]
         debug!("Aborting transaction id={:?}", self.transaction_id);
+        if self.mem.is_out_of_space() {
+            // Try to release pages before the next transaction
+            self.mem.request_reclaiming_space();
+        }
         self.mem.clear_out_of_space();
         self.tables.lock().table_tree.clear_root_updates_and_close();
         // The rollback below removes them from the savepoint table
@@ -3217,7 +3473,6 @@ impl WriteTransaction {
         // so previously freed pages are already returned to the buddy allocator.
 
         let mut system_tables = self.system_tables.lock();
-        let mut pruned_history = vec![];
 
         // Save history snapshot for time-travel reads.
         // Must happen before flush_table_root_updates() so the history table
@@ -3256,6 +3511,9 @@ impl WriteTransaction {
             history_table.insert(&self.transaction_id.raw_id(), &snapshot)?;
             self.transaction_tracker
                 .register_history_hold(self.transaction_id)?;
+            if let Some(undo) = self.undo.lock().as_mut() {
+                undo.history_hold = true;
+            }
 
             // Prune old snapshots beyond retention limit.
             let mut all_keys = Vec::new();
@@ -3268,7 +3526,7 @@ impl WriteTransaction {
                 let to_remove = all_keys.len() - retention;
                 for key in &all_keys[..to_remove] {
                     history_table.remove(key)?;
-                    pruned_history.push(TransactionId::new(*key));
+                    self.expired_snapshots.lock().push(TransactionId::new(*key));
                 }
             }
         }
@@ -3287,16 +3545,24 @@ impl WriteTransaction {
                 .drain(..)
                 .collect();
             if !deferred.is_empty() {
+                if let Some(undo) = self.undo.lock().as_mut() {
+                    undo.deferred_system_tree_frees.clone_from(&deferred);
+                }
                 system_freed_pages.lock().extend(deferred);
             }
 
-            // The same for those of non-durable commits. After the commit, it is
-            // no longer known which pages were unpersisted.
-            let mut system_freed_pages = system_freed_pages.lock();
-            for page in self.mem.deferred_nondurable_frees.lock().drain(..) {
-                if self.mem.unpersisted(page) {
-                    system_freed_pages.push(page);
+            // The same for those of commits that were not durable. After this
+            // commit they can no longer be told apart.
+            let deferred = mem::take(&mut *self.mem.deferred_nondurable_frees.lock());
+            if !deferred.is_empty() {
+                if let Some(undo) = self.undo.lock().as_mut() {
+                    undo.deferred_nondurable_frees.clone_from(&deferred);
                 }
+                system_freed_pages.lock().extend(
+                    deferred
+                        .into_iter()
+                        .filter(|page| self.mem.unpersisted(*page)),
+                );
             }
         }
 
@@ -3419,6 +3685,9 @@ impl WriteTransaction {
 
         let system_root = system_tree.finalize_dirty_checksums()?;
 
+        self.keep_last_pages()?;
+        // Everything has been allocated. From here on it cannot be undone.
+        *self.undo.lock() = None;
         self.mem.commit(
             user_root,
             system_root,
@@ -3426,11 +3695,10 @@ impl WriteTransaction {
             self.two_phase_commit,
             self.shrink_policy,
         )?;
-
-        // Until the commit, the last durable state still has these, and a backup
-        // of it needs their pages.
-        for id in pruned_history {
-            self.transaction_tracker.deallocate_history_hold(id)?;
+        // Until now, the last durable state still had them, and a backup of it needs
+        // their pages.
+        for snapshot in self.expired_snapshots.lock().drain(..) {
+            self.transaction_tracker.deallocate_history_hold(snapshot)?;
         }
 
         // Mark any pending non-durable commits as fully committed.
@@ -3475,7 +3743,7 @@ impl WriteTransaction {
         if let Some((_, oldest_savepoint)) = self.transaction_tracker.oldest_savepoint()? {
             free_until_transaction = TransactionId::min(free_until_transaction, oldest_savepoint);
         }
-        self.process_freed_pages_nondurable(free_until_transaction)?;
+        let processed = self.process_freed_pages_nondurable(free_until_transaction)?;
 
         // Also drain any deferred system-tree frees from a previous commit that
         // was blocked by concurrent readers. Re-check: if those readers have
@@ -3486,6 +3754,9 @@ impl WriteTransaction {
             if !deferred.is_empty() {
                 let pages = mem::take(&mut *deferred);
                 drop(deferred);
+                if let Some(undo) = self.undo.lock().as_mut() {
+                    undo.deferred_nondurable_frees.clone_from(&pages);
+                }
                 let has_old_readers = self
                     .transaction_tracker
                     .oldest_live_read_transaction_excluding_nondurable()?
@@ -3495,7 +3766,7 @@ impl WriteTransaction {
                 } else {
                     for page in pages {
                         if self.mem.unpersisted(page) {
-                            self.mem.free(page, &mut PageTrackerPolicy::Ignore)?;
+                            self.release(page)?;
                         }
                     }
                 }
@@ -3520,8 +3791,11 @@ impl WriteTransaction {
                 if has_old_readers {
                     self.mem.deferred_system_tree_frees.lock().extend(pages);
                 } else {
+                    if let Some(undo) = self.undo.lock().as_mut() {
+                        undo.deferred_system_tree_frees.clone_from(&pages);
+                    }
                     for page in pages {
-                        self.mem.free(page, &mut PageTrackerPolicy::Ignore)?;
+                        self.release(page)?;
                     }
                 }
             }
@@ -3554,8 +3828,15 @@ impl WriteTransaction {
                 .finalize_dirty_checksums()?
         };
 
+        self.keep_last_pages()?;
+        // Everything has been allocated. From here on it cannot be undone.
+        *self.undo.lock() = None;
         self.mem
             .non_durable_commit(user_root, system_root, self.transaction_id)?;
+        for transaction_id in processed {
+            self.transaction_tracker
+                .mark_non_durable_commit_processed(transaction_id)?;
+        }
         // Register this as a non-durable transaction to ensure that the freed pages we just pushed
         // are only processed after this has been persisted
         self.transaction_tracker.register_non_durable_commit(
@@ -3657,49 +3938,75 @@ impl WriteTransaction {
         // We assume below that PageNumber is length 8
         assert_eq!(PageNumber::serialized_size(), 8);
 
-        // Compaction needs all free pages, and uses 2-phase commits. Storage of
-        // fixed capacity could otherwise be full although pages are free.
-        let limit =
-            if (self.two_phase_commit && !self.quick_repair) || self.mem.has_fixed_capacity() {
-                None
-            } else {
-                // Twice as many transactions as were added since the last durable
-                // commit, so that the number of those that are left decreases,
-                // however many pages each of them has freed.
-                let durable = self.mem.get_last_durable_transaction_id()?.raw_id();
-                let added = self.transaction_id.raw_id().saturating_sub(durable);
-                Some(added.saturating_mul(2))
-            };
-        self.process_freed_pages_of(free_until, limit, DATA_FREED_TABLE)?;
-        self.process_freed_pages_of(free_until, limit, SYSTEM_FREED_TABLE)
+        // Compaction needs all free pages, and uses 2-phase commits. Its steps have
+        // a limit of their own. Storage of fixed capacity could otherwise be full
+        // although pages are free.
+        let limit = if (self.two_phase_commit && !self.quick_repair)
+            || self.max_freed_lists != usize::MAX
+            || self.mem.has_fixed_capacity()
+        {
+            None
+        } else {
+            // Twice as many transactions as were added since the last durable
+            // commit, so that the number of those that are left decreases,
+            // however many pages each of them has freed.
+            let durable = self.mem.get_last_durable_transaction_id()?.raw_id();
+            let added = self.transaction_id.raw_id().saturating_sub(durable);
+            Some(added.saturating_mul(2))
+        };
+        // Release all pages before changing the lists, which needs some pages
+        // itself. So this works even if there is no free page at all.
+        let data_lists = self.release_freed_pages(free_until, limit, DATA_FREED_TABLE)?;
+        let system_lists = self.release_freed_pages(free_until, limit, SYSTEM_FREED_TABLE)?;
+
+        let end = || TransactionIdWithPagination {
+            transaction_id: free_until.raw_id(),
+            pagination_id: 0,
+        };
+        let mut system_tables = self.system_tables.lock();
+        for (definition, lists) in [
+            (DATA_FREED_TABLE, data_lists),
+            (SYSTEM_FREED_TABLE, system_lists),
+        ] {
+            let mut freed = system_tables.open_system_table(self, definition)?;
+            // An entry is only removed when the iterator returns it
+            for entry in freed.extract_from_if(..end(), |_, _| true)?.take(lists) {
+                entry?;
+            }
+        }
+
+        Ok(())
     }
 
+    /// Releases the pages in the lists of `definition` from before `free_until`,
+    /// and returns the number of these lists, which then have to be removed.
+    ///
     /// After a long read transaction or backup, very many pages may be waiting.
     /// Freeing all of them at once would make a single commit take long. So this
     /// stops after `MAX_PAGES_FREED_PER_COMMIT` pages, unless they are from
     /// `min_transactions` or fewer. The next commit continues with the rest.
-    fn process_freed_pages_of(
+    fn release_freed_pages(
         &self,
         free_until: TransactionId,
         min_transactions: Option<u64>,
         definition: SystemTableDefinition<TransactionIdWithPagination, PageList>,
-    ) -> Result {
-        let mut system_tables = self.system_tables.lock();
-        let mut freed = system_tables.open_system_table(self, definition)?;
+    ) -> Result<usize> {
         let end = TransactionIdWithPagination {
             transaction_id: free_until.raw_id(),
             pagination_id: 0,
         };
+        let mut system_tables = self.system_tables.lock();
+        let freed = system_tables.open_system_table(self, definition)?;
+        let mut lists = 0;
         let mut pages = 0;
         let mut transactions = 0;
         let mut last_transaction = None;
-        // An entry is only removed when the iterator returns it
-        for entry in freed.extract_from_if(..end, |_, _| true)? {
+        for entry in freed.range(..end)?.take(self.max_freed_lists) {
             let (key, page_list) = entry?;
             for i in 0..page_list.value().len() {
-                self.mem
-                    .free(page_list.value().get(i), &mut PageTrackerPolicy::Ignore)?;
+                self.release(page_list.value().get(i))?;
             }
+            lists += 1;
             pages += page_list.value().len();
             let transaction = key.value().transaction_id;
             if last_transaction.replace(transaction) != Some(transaction) {
@@ -3711,8 +4018,7 @@ impl WriteTransaction {
                 break;
             }
         }
-
-        Ok(())
+        Ok(lists)
     }
 
     fn process_freed_pages_nondurable_helper(
@@ -3761,10 +4067,7 @@ impl WriteTransaction {
                 let mut new_pages = vec![];
                 for i in 0..pages.len() {
                     let page = pages.get(i);
-                    if !self
-                        .mem
-                        .free_if_unpersisted(page, &mut PageTrackerPolicy::Ignore)?
-                    {
+                    if !self.release_if_unpersisted(page)? {
                         new_pages.push(page);
                     }
                 }
@@ -3794,7 +4097,12 @@ impl WriteTransaction {
     // This method only frees pages that are unpersisted, in non-durable transactions, since
     // it is called from a non-durable commit() and therefore can't modify anything that the
     // on-disk state in the last durable transaction might reference.
-    fn process_freed_pages_nondurable(&mut self, free_until: TransactionId) -> Result {
+    //
+    // Returns the transactions that have been processed.
+    fn process_freed_pages_nondurable(
+        &mut self,
+        free_until: TransactionId,
+    ) -> Result<Vec<TransactionId>> {
         // We assume below that PageNumber is length 8
         assert_eq!(PageNumber::serialized_size(), 8);
 
@@ -3806,12 +4114,7 @@ impl WriteTransaction {
         processed
             .extend(self.process_freed_pages_nondurable_helper(free_until, SYSTEM_FREED_TABLE)?);
 
-        for transaction_id in processed {
-            self.transaction_tracker
-                .mark_non_durable_commit_processed(transaction_id)?;
-        }
-
-        Ok(())
+        Ok(processed)
     }
 
     fn store_system_freed_pages(
@@ -3928,6 +4231,24 @@ impl WriteTransaction {
 
         Ok(())
     }
+}
+
+/// What a commit has done before its last allocation, apart from what rolling back
+/// the transaction undoes anyway.
+///
+/// How many pages a commit needs is only known when it has allocated them. So it
+/// allocates all of them before it writes the header, and if there are not
+/// enough, everything is put back.
+#[derive(Default)]
+struct CommitUndo {
+    /// Pages that were given back to the allocator, and whether each belonged to
+    /// a commit that is not durable
+    released: Vec<(PageNumber, bool)>,
+    /// What was taken from the lists of the same names in `TransactionalMemory`
+    deferred_system_tree_frees: Vec<PageNumber>,
+    deferred_nondurable_frees: Vec<PageNumber>,
+    /// Whether the snapshot of this transaction was registered
+    history_hold: bool,
 }
 
 /// Marks the database as needing recovery, unless disarmed. Covers a panic in a

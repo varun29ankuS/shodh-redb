@@ -112,12 +112,22 @@ struct State {
     num_pending_non_durable_commits: usize,
     // Non-durable commits which have NOT been processed in the freed table
     unprocessed_freed_non_durable_commits: BTreeSet<TransactionId>,
+    /// Threads that wait to begin a write transaction, without compaction steps
+    #[cfg(feature = "std")]
+    waiting_writers: u64,
+    /// Write transactions begun by those
+    #[cfg(feature = "std")]
+    writers_begun: u64,
 }
 
 pub(crate) struct TransactionTracker {
     state: Mutex<State>,
     #[cfg(feature = "std")]
     live_write_transaction_available: Condvar,
+    /// The same for compaction steps, which wait separately so that they cannot
+    /// receive a notification that a writer needs
+    #[cfg(feature = "std")]
+    compaction_step_available: Condvar,
 }
 
 impl TransactionTracker {
@@ -133,9 +143,15 @@ impl TransactionTracker {
                 pending_non_durable_commits: Default::default(),
                 num_pending_non_durable_commits: 0,
                 unprocessed_freed_non_durable_commits: Default::default(),
+                #[cfg(feature = "std")]
+                waiting_writers: 0,
+                #[cfg(feature = "std")]
+                writers_begun: 0,
             }),
             #[cfg(feature = "std")]
             live_write_transaction_available: Condvar::new(),
+            #[cfg(feature = "std")]
+            compaction_step_available: Condvar::new(),
         }
     }
 
@@ -158,12 +174,16 @@ impl TransactionTracker {
         let mut state = self.state.lock()?;
         // If this was woken because a transaction has ended, but gives up, the
         // wakeup is not lost: another one is live then, and wakes the next.
+        state.waiting_writers += 1;
         while state.live_write_transaction.is_some() {
             if interrupt.load(atomic::Ordering::Acquire) {
+                state.waiting_writers -= 1;
                 return Ok(None);
             }
             state = self.live_write_transaction_available.wait(state)?;
         }
+        state.waiting_writers -= 1;
+        state.writers_begun += 1;
         let transaction_id = state.next_transaction_id.increment()?;
         #[cfg(feature = "logging")]
         debug!("Beginning write transaction id={transaction_id:?}");
@@ -177,6 +197,32 @@ impl TransactionTracker {
         // With the lock, a writer cannot be between checking and waiting
         let _state = self.state.lock();
         self.live_write_transaction_available.notify_all();
+    }
+
+    /// Like [`start_write_transaction`](Self::start_write_transaction), but lets
+    /// the writers go first that are already waiting. Otherwise compaction steps
+    /// that follow each other closely could keep them waiting for much longer than
+    /// one step. Writers that come later do not delay it further.
+    #[cfg(feature = "std")]
+    pub(crate) fn start_compaction_step(&self) -> Result<TransactionId> {
+        let mut state = self.state.lock()?;
+        let turn = state.writers_begun + state.waiting_writers;
+        while state.live_write_transaction.is_some()
+            || (state.waiting_writers > 0 && state.writers_begun < turn)
+        {
+            state = self.compaction_step_available.wait(state)?;
+        }
+        let transaction_id = state.next_transaction_id.increment()?;
+        #[cfg(feature = "logging")]
+        debug!("Beginning compaction step id={transaction_id:?}");
+        state.live_write_transaction = Some(transaction_id);
+
+        Ok(transaction_id)
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn start_compaction_step(&self) -> Result<TransactionId> {
+        self.start_write_transaction()
     }
 
     /// NOTE (`no_std`): `spin::Mutex::lock()` does not detect poisoning, so if a
@@ -223,6 +269,7 @@ impl TransactionTracker {
             Some(active_id) if active_id == id => {
                 state.live_write_transaction = None;
                 self.live_write_transaction_available.notify_one();
+                self.compaction_step_available.notify_all();
                 Ok(())
             }
             Some(active_id) => Err(StorageError::Internal(format!(
@@ -676,5 +723,34 @@ impl TransactionTracker {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_os = "wasi")))]
+mod test {
+    use super::{TransactionId, TransactionTracker};
+
+    /// Steps follow each other without a pause here, so without a rule for whose
+    /// turn it is, the second one would begin before the writer has woken up.
+    #[test]
+    fn a_waiting_writer_goes_before_the_next_compaction_step() {
+        let tracker = TransactionTracker::new(TransactionId::new(0));
+        for _ in 0..100 {
+            let step = tracker.start_compaction_step().unwrap();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let id = tracker.start_write_transaction().unwrap();
+                    tracker.end_write_transaction(id).unwrap();
+                    id
+                });
+                while tracker.state.lock().unwrap().waiting_writers == 0 {
+                    std::thread::yield_now();
+                }
+                tracker.end_write_transaction(step).unwrap();
+                let next = tracker.start_compaction_step().unwrap();
+                tracker.end_write_transaction(next).unwrap();
+                assert!(writer.join().unwrap() < next);
+            });
+        }
     }
 }

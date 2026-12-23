@@ -4,6 +4,7 @@ mod btree_iters;
 mod btree_mutator;
 mod page_store;
 pub(crate) mod read_verify;
+mod relocation;
 #[cfg(feature = "std")]
 mod snapshot_pages;
 mod table_tree;
@@ -18,7 +19,7 @@ pub(crate) use btree::{
 pub use btree_base::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace};
 pub(crate) use btree_base::{
     BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF, LeafAccessor,
-    LeafMutator, RawLeafBuilder, check_entry_lengths,
+    LeafMutator, RawLeafBuilder, check_entry_lengths, check_intact,
 };
 pub(crate) use btree_iters::{AllPageNumbersBtreeIter, BtreeExtractIf, BtreeRangeIter};
 pub use btree_iters::{RawEntryGuard, RawEntryIter};
@@ -30,11 +31,12 @@ pub use page_store::flash_backend::{FlashBackend, FlashGeometry, FlashHardware, 
 pub use page_store::{CompressionConfig, InMemoryBackend, Savepoint};
 pub(crate) use page_store::{
     FILE_FORMAT_VERSION3, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PAGE_SIZE, Page, PageHint, PageNumber,
-    PageTrackerPolicy, SerializedSavepoint, ShrinkPolicy, TransactionalMemory, Xxh3StreamHasher,
-    decompress_value, hash64_with_seed, hash128_with_seed, store_uncompressed,
+    PageTrackerPolicy, ReclaimSpace, SerializedSavepoint, ShrinkPolicy, TransactionalMemory,
+    Xxh3StreamHasher, decompress_value, hash64_with_seed, hash128_with_seed, store_uncompressed,
 };
 #[cfg(feature = "std")]
 pub(crate) use page_store::{ReadOnlyBackend, SnapshotHeader};
+pub(crate) use relocation::{RelocationPosition, RelocationWork};
 #[cfg(feature = "std")]
 pub(crate) use snapshot_pages::visit_snapshot_pages;
 pub(crate) use table_tree::{PageListMut, TableTree, TableTreeContents, TableTreeMut};

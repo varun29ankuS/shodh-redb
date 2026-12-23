@@ -22,9 +22,11 @@
 
 - **Max value size**: Individual values are limited to 3 GiB.
 
-- **Manual compaction**: There is no background auto-compaction. Call `compact()` or `start_compaction()` explicitly. Compaction requires exclusive access (no active readers, no persistent savepoints).
+- **Manual compaction**: There is no automatic compaction. `compact()` needs exclusive access: no other transactions and no savepoints. `start_compaction()` works in small steps while the database is in use, each limited by time or pages. Read transactions and history snapshots delay when the file becomes smaller, and savepoints block it. A step can exceed its limit if the storage takes long for one sync.
 
-- **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller when `compact()` is called.
+- **Full storage of fixed capacity**: A transaction that does not fit fails with `OutOfSpace` and changes nothing. Deleting may also fail while a read transaction or a savepoint still needs the deleted pages, and works again once they are released. A few pages are always left for deleting a persistent savepoint. If history snapshots need the pages, only one transaction fails, since the next one removes older snapshots. With change records (CDC) without a retention limit, deleting may free nothing, because the old content is kept.
+
+- **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller through compaction.
 
 - **Deleting many entries in one transaction**: Change data capture keeps every deleted entry, with its old value, in memory until the commit. This includes `drain_prefix()`.
 

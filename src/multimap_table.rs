@@ -13,7 +13,7 @@ use crate::tree_store::{
     BtreeRangeIter, BtreeStats, Checksum, DEFERRED, LEAF, LeafAccessor, LeafMutator,
     MAX_TREE_DEPTH, Page, PageHint, PageNumber, PagePath, PageTrackerPolicy, RawBtree,
     RawLeafBuilder, TransactionalMemory, UntypedBtree, UntypedBtreeMut, btree_stats,
-    check_entry_lengths, decompress_value, store_uncompressed,
+    check_entry_lengths, check_intact, decompress_value, store_uncompressed,
 };
 use crate::types::{Key, TypeName, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
@@ -340,6 +340,37 @@ pub(crate) fn verify_tree_and_subtree_structure(
     Ok(all_corruptions)
 }
 
+/// The subtree that an entry of an outer leaf refers to, given its stored value.
+pub(crate) fn subtree_of_entry(
+    mem: &TransactionalMemory,
+    stored: &[u8],
+) -> Result<Option<BtreeHeader>> {
+    let collection = decode_collection(mem, stored)?;
+    let collection = UntypedDynamicCollection::from_bytes(&collection);
+    Ok(match collection.collection_type()? {
+        SubtreeV2 => Some(collection.as_subtree()),
+        Inline => None,
+    })
+}
+
+/// Makes entry `i` of an outer leaf, which refers to a subtree, refer to another.
+pub(crate) fn replace_subtree(
+    mem: &TransactionalMemory,
+    leaf: &mut [u8],
+    key_size: Option<usize>,
+    i: usize,
+    header: BtreeHeader,
+) -> Result {
+    let value_size = UntypedDynamicCollection::fixed_width_with(None);
+    let key = LeafAccessor::new(leaf, key_size, value_size)?
+        .entry(i)
+        .map(|entry| entry.key().to_vec())
+        .ok_or_else(|| {
+            StorageError::Internal("missing entry in the copy of a multimap leaf".to_string())
+        })?;
+    LeafMutator::new(leaf, key_size, value_size).insert(i, true, &key, &stored_subtree(mem, header))
+}
+
 // Relocate all subtrees to lower index pages, if possible
 pub(crate) fn relocate_subtrees(
     root: (PageNumber, Checksum),
@@ -349,12 +380,12 @@ pub(crate) fn relocate_subtrees(
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     relocation_map: &HashMap<PageNumber, PageNumber>,
 ) -> Result<(PageNumber, Checksum)> {
-    let old_page = mem.get_page(root.0)?;
-    let mut new_page = if let Some(new_page_number) = relocation_map.get(&root.0) {
-        mem.get_page_mut(*new_page_number)?
-    } else {
+    let Some(new_page_number) = relocation_map.get(&root.0) else {
         return Ok(root);
     };
+    let old_page = mem.get_page(root.0)?;
+    check_intact(&old_page, key_size, None, root.1, &mem)?;
+    let mut new_page = mem.get_page_mut(*new_page_number)?;
     let new_page_number = new_page.get_page_number();
     // Both lengths derive from page numbers that came off disk, so
     // they can disagree on a corrupt file and `copy_from_slice`

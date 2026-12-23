@@ -39,7 +39,7 @@ use crate::db::TransactionGuard;
 use crate::key_prefix::KeyPrefix;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, branch_checksum, is_leaf_intact, leaf_checksum, validate_tree_page,
+    LeafAccessor, branch_checksum, check_intact, is_leaf_intact, leaf_checksum, validate_tree_page,
 };
 use crate::tree_store::btree_iters::BtreeExtractIf;
 use crate::tree_store::btree_mutator::MutateHelper;
@@ -498,7 +498,7 @@ impl UntypedBtreeMut {
     ) -> Result<bool> {
         if let Some(root) = self.get_root()
             && let Some((new_root, new_checksum)) =
-                self.relocate_helper(root.root, relocation_map, 0)?
+                self.relocate_helper(root.root, root.checksum, relocation_map, 0)?
         {
             self.root = Some(BtreeHeader::new(new_root, new_checksum, root.length));
             return Ok(true);
@@ -510,6 +510,7 @@ impl UntypedBtreeMut {
     fn relocate_helper(
         &mut self,
         page_number: PageNumber,
+        checksum: Checksum,
         relocation_map: &HashMap<PageNumber, PageNumber>,
         depth: u32,
     ) -> Result<Option<(PageNumber, Checksum)>> {
@@ -518,12 +519,18 @@ impl UntypedBtreeMut {
                 "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH} during relocation"
             )));
         }
-        let old_page = self.mem.get_page(page_number)?;
-        let mut new_page = if let Some(new_page_number) = relocation_map.get(&page_number) {
-            self.mem.get_page_mut(*new_page_number)?
-        } else {
+        let Some(new_page_number) = relocation_map.get(&page_number) else {
             return Ok(None);
         };
+        let old_page = self.mem.get_page(page_number)?;
+        check_intact(
+            &old_page,
+            self.key_width,
+            self.value_width,
+            checksum,
+            &self.mem,
+        )?;
+        let mut new_page = self.mem.get_page_mut(*new_page_number)?;
         // Both lengths derive from page numbers that came off disk, so
         // they can disagree on a corrupt file and `copy_from_slice`
         // panics on a length mismatch rather than reporting one.
@@ -550,8 +557,11 @@ impl UntypedBtreeMut {
                     let child = accessor
                         .child_page(i)
                         .ok_or_else(|| StorageError::invalid_child_pointer(page_number, i))?;
+                    let child_checksum = accessor
+                        .child_checksum(i)
+                        .ok_or_else(|| StorageError::invalid_child_checksum(page_number, i))?;
                     if let Some((new_child, new_checksum)) =
-                        self.relocate_helper(child, relocation_map, depth + 1)?
+                        self.relocate_helper(child, child_checksum, relocation_map, depth + 1)?
                     {
                         mutator.write_child_page(i, new_child, new_checksum);
                     }

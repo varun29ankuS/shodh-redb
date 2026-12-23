@@ -44,6 +44,22 @@
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.
+* **Compaction in steps of limited time.** `CompactionHandle::step_for` takes a
+  time limit, and `step_pages` a number of pages, also without std. Before, one
+  step could copy the entire database. The time no longer depends on the size of
+  the database, waiting writers go before the next step, and a step tells what
+  blocks it (`CompactionProgress::blocked`). Also:
+  * `CompactionProgress` is `#[non_exhaustive]`. It and the metrics now contain
+    the real number of pages, and `on_compaction_complete` gets their total.
+  * A loop that calls `step` until `complete` must now also look at `blocked`.
+    Otherwise it goes on for as long as a reader, a savepoint or a history
+    snapshot is in the way.
+  * `run` returns when readers are in the way, and has no limit of 10,000 steps.
+  * Compaction in steps reports damaged pages instead of copying them.
+* Pages that commits with `Durability::None` replaced while there was a reader are
+  now released after the next durable commit. Before, they were lost until a repair.
+* `compact()` also reports damaged pages. Before, it copied them and gave them a
+  valid checksum, so that the damage could no longer be found.
 * On storage of fixed capacity, space that was freed can be used at once.
 * **Deleting many entries no longer makes the file grow.** `retain`, `drain`,
   `extract_if`, `purge_expired` and similar kept every page they replaced until
@@ -51,6 +67,13 @@
 * **Vector distances use NEON on 64-bit ARM** (Raspberry Pi 3 to 5, phones, Apple
   silicon), also without `std`. Before, only x86_64 had SIMD code. The last
   digits of results can differ from those of earlier versions.
+* A commit that does not fit on storage of fixed capacity is now aborted with
+  `OutOfSpace`. Before, it could end with `RecoveryRequired`, and the database
+  had to be reopened. Deleting also works when there is no free page left, and
+  removing old change records (CDC) no longer needs many free pages. A full
+  storage cannot get stuck because of history snapshots or a persistent
+  savepoint: there are always enough pages left to remove these, and if history
+  snapshots prevent writing, the oldest of them are removed.
 * `Builder::set_region_size` sets the region size. On `no_std` the default is
   now 16 MiB, for new databases only.
 * **Fixed for commits with `Durability::None`:**

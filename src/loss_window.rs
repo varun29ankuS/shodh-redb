@@ -289,8 +289,16 @@ impl Writer {
 
     /// Waits until there is no other write transaction.
     pub(crate) fn begin(self) -> Result<WriteTransaction> {
+        self.begin_with(TransactionTracker::start_write_transaction)
+    }
+
+    /// `start` waits for other write transactions.
+    pub(crate) fn begin_with(
+        self,
+        start: impl FnOnce(&TransactionTracker) -> Result<TransactionId>,
+    ) -> Result<WriteTransaction> {
         self.check_failure()?;
-        let id = self.transaction_tracker.start_write_transaction()?;
+        let id = start(&self.transaction_tracker)?;
         self.begin_with_id(id)
     }
 
@@ -315,28 +323,46 @@ impl Writer {
 
     /// Makes all commits durable. Returns whether any were not.
     pub(crate) fn make_durable(self) -> Result<bool> {
-        if !self.mem.has_pending_non_durable_commit() {
-            return Ok(false);
-        }
-        self.sync_ahead()?;
-        let id = self.transaction_tracker.start_write_transaction()?;
-        self.make_durable_with_id(id)
+        self.make_durable_with(|tracker| tracker.start_write_transaction().map(Some))
     }
 
     /// Like `make_durable`, but gives up waiting for another write transaction
     /// once `interrupt` is set.
     #[cfg(feature = "std")]
     fn make_durable_unless(self, interrupt: &AtomicBool) -> Result<bool> {
+        self.make_durable_with(|tracker| tracker.start_write_transaction_unless(interrupt))
+    }
+
+    /// `start` waits for other write transactions, and may give up.
+    fn make_durable_with(
+        self,
+        start: impl Fn(&TransactionTracker) -> Result<Option<TransactionId>>,
+    ) -> Result<bool> {
         if !self.mem.has_pending_non_durable_commit() {
             return Ok(false);
         }
         self.sync_ahead()?;
-        match self
-            .transaction_tracker
-            .start_write_transaction_unless(interrupt)?
-        {
-            Some(id) => self.make_durable_with_id(id),
-            None => Ok(false),
+        let Some(id) = start(&self.transaction_tracker)? else {
+            return Ok(false);
+        };
+        match self.clone().make_durable_with_id(id) {
+            // On storage of fixed capacity, this aborts the transaction. The commit
+            // would also have released pages and kept a history snapshot. Without
+            // that, it does not need any space.
+            Err(StorageError::OutOfSpace) if !self.mem.storage_failure() => {
+                let Some(id) = start(&self.transaction_tracker)? else {
+                    return Ok(false);
+                };
+                let mem = self.mem.clone();
+                let txn = self.begin_with_id(id)?;
+                if !mem.has_pending_non_durable_commit() {
+                    txn.abort()?;
+                    return Ok(false);
+                }
+                txn.make_earlier_commits_durable()?;
+                Ok(true)
+            }
+            result => result,
         }
     }
 

@@ -420,14 +420,14 @@ impl TableTree {
 }
 
 pub(crate) struct TableTreeMut<'txn> {
-    tree: BtreeMut<'txn, &'static str, InternalTableDefinition>,
+    pub(super) tree: BtreeMut<'txn, &'static str, InternalTableDefinition>,
     guard: Arc<TransactionGuard>,
-    mem: Arc<TransactionalMemory>,
+    pub(super) mem: Arc<TransactionalMemory>,
     // Cached updates from tables that have been closed. These must be flushed to the btree
-    pending_table_updates: HashMap<String, (Option<BtreeHeader>, u64)>,
-    freed_pages: Arc<Mutex<Vec<PageNumber>>>,
+    pub(super) pending_table_updates: HashMap<String, (Option<BtreeHeader>, u64)>,
+    pub(super) freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     allocated_pages: Arc<Mutex<PageTrackerPolicy>>,
-    contents: TableTreeContents,
+    pub(super) contents: TableTreeContents,
 }
 
 impl TableTreeMut<'_> {

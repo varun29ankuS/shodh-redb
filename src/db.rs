@@ -2,7 +2,8 @@
 use crate::Durability;
 use crate::blob_store::{BlobCompactionPolicy, BlobCompactionReport, BlobDedupConfig, BlobStats};
 use crate::cdc::CdcConfig;
-use crate::compat::Arc;
+use crate::compaction::{CompactionHandle, CompactionState};
+use crate::compat::{Arc, Mutex};
 use crate::error::{BackendError, TransactionError};
 #[cfg(feature = "std")]
 use crate::group_commit::{GroupCommitError, GroupCommitter, WriteBatch};
@@ -25,7 +26,8 @@ use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::salvage_tree_leaves;
 use crate::tree_store::{
     Btree, BtreeHeader, CompressionConfig, InternalTableDefinition, PAGE_SIZE, PageHint,
-    PageNumber, ShrinkPolicy, TableTree, TableTreeContents, TableType, TransactionalMemory,
+    PageNumber, ReclaimSpace, ShrinkPolicy, TableTree, TableTreeContents, TableType,
+    TransactionalMemory,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -406,15 +408,6 @@ pub struct SalvageReport {
     pub duration: Duration,
 }
 
-/// Progress report from a single compaction step.
-#[derive(Debug, Clone, Copy)]
-pub struct CompactionProgress {
-    /// Number of pages relocated in this step
-    pub pages_relocated: u64,
-    /// Whether compaction is complete (no more pages to relocate)
-    pub complete: bool,
-}
-
 /// Information regarding the usage of the in-memory cache
 ///
 /// Note: hit/miss/eviction metrics are only collected when the "`cache_metrics`" feature is enabled.
@@ -746,15 +739,16 @@ pub struct TransactionInfo {
 }
 
 pub struct Database {
-    mem: Arc<TransactionalMemory>,
-    transaction_tracker: Arc<TransactionTracker>,
+    pub(crate) mem: Arc<TransactionalMemory>,
+    pub(crate) transaction_tracker: Arc<TransactionTracker>,
+    pub(crate) compaction: Mutex<CompactionState>,
     blob_dedup_config: BlobDedupConfig,
     cdc_config: CdcConfig,
     history_retention: u64,
     blob_compaction_policy: BlobCompactionPolicy,
-    observer: ObserverRef,
+    pub(crate) observer: ObserverRef,
     #[cfg(feature = "metrics")]
-    db_metrics: Arc<DbMetrics>,
+    pub(crate) db_metrics: Arc<DbMetrics>,
     #[cfg(feature = "std")]
     group_committer: GroupCommitter,
     loss_window: Option<Arc<LossWindow>>,
@@ -1841,43 +1835,32 @@ impl Database {
         })
     }
 
-    /// Starts an incremental online compaction that allows concurrent readers.
+    /// Starts compacting the database in small steps, while it is in use.
     ///
-    /// Unlike [`compact()`](Self::compact) which requires `&mut self` and blocks
-    /// all readers, this method takes `&self` and performs compaction in small steps.
-    /// Each step briefly acquires a write lock, relocates a batch of pages, and releases
-    /// it -- allowing read transactions to proceed between steps.
+    /// Unlike [`compact()`](Self::compact), this takes `&self`. Reading goes on during
+    /// a step, and writing between the steps. The caller limits how long each step
+    /// takes. See [`CompactionHandle`] for what a step can take beyond that.
     ///
-    /// Persistent and ephemeral savepoints are not allowed during compaction because
-    /// they pin old page versions indefinitely.
+    /// If an earlier compaction was not completed, this continues it. Fails if there
+    /// is a savepoint, because savepoints need the old pages.
     ///
     /// # Example
     ///
     /// ```no_run
     /// # use shodh_redb::Database;
     /// let db = Database::create("my.db").unwrap();
-    /// let handle = db.start_compaction().unwrap();
-    /// let total = handle.run().unwrap();
-    /// println!("Relocated {} pages", total);
+    /// let compaction = db.start_compaction().unwrap();
+    /// let steps = compaction.run().unwrap();
+    /// println!("Finished after {steps} steps");
     /// ```
     pub fn start_compaction(&self) -> core::result::Result<CompactionHandle<'_>, CompactionError> {
-        // Check for persistent savepoints (they pin old page versions forever)
-        let txn = self.begin_write().map_err(|e| e.into_storage_error())?;
-        if txn.list_persistent_savepoints()?.next().is_some() {
-            txn.abort().map_err(CompactionError::Storage)?;
+        if self.transaction_tracker.any_persistent_savepoint_exists()? {
             return Err(CompactionError::PersistentSavepointExists);
         }
-        if self
-            .transaction_tracker
-            .any_savepoint_exists()
-            .map_err(CompactionError::Storage)?
-        {
-            txn.abort().map_err(CompactionError::Storage)?;
+        if self.transaction_tracker.any_savepoint_exists()? {
             return Err(CompactionError::EphemeralSavepointExists);
         }
-        txn.abort().map_err(CompactionError::Storage)?;
-
-        Ok(CompactionHandle { db: self })
+        Ok(CompactionHandle::new(self))
     }
 
     /// Starts online blob compaction that allows concurrent readers between
@@ -2330,6 +2313,7 @@ impl Database {
         let mut db = Database {
             mem,
             transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
+            compaction: Mutex::default(),
             blob_dedup_config: blob_dedup_config.clone(),
             cdc_config,
             history_retention,
@@ -2560,16 +2544,77 @@ impl Database {
         if let Some(loss_window) = &self.loss_window {
             loss_window.report_error()?;
         }
-        if self.mem.should_reclaim_space()? {
-            self.start_write()?
-                .commit_to_reclaim_space()
-                .map_err(CommitError::into_storage_error)?;
+        match self.mem.should_reclaim_space()? {
+            ReclaimSpace::No => {}
+            ReclaimSpace::IfPossible => self.reclaim_space(false)?,
+            ReclaimSpace::Urgent => self.reclaim_space(true)?,
         }
         self.start_write()
     }
 
+    /// Releases what earlier transactions have freed, if that is possible now. If it
+    /// is `urgent`, this removes history snapshots that prevent it.
+    fn reclaim_space(&self, urgent: bool) -> Result<(), TransactionError> {
+        self.release_freed_pages(urgent)?;
+        if !urgent || !self.mem.is_short_of_space()? {
+            return Ok(());
+        }
+        // Every round removes at least one snapshot
+        loop {
+            let txn = self.start_write()?;
+            if !txn.is_held_by_history()? {
+                txn.abort()?;
+                return Ok(());
+            }
+            match txn
+                .commit_to_drop_history()
+                .map_err(CommitError::into_storage_error)
+            {
+                Ok(()) => {}
+                Err(StorageError::OutOfSpace) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            self.release_freed_pages(true)?;
+            if self.mem.can_insert()? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn release_freed_pages(&self, urgent: bool) -> Result<(), TransactionError> {
+        let mut txn = self.start_write()?;
+        let mut releasable = txn.pending_frees(1)?.releasable_lists > 0;
+        if (urgent || !releasable) && self.mem.has_pending_non_durable_commit() {
+            // The last durable commit still needs the pages
+            txn.make_earlier_commits_durable()?;
+            txn = self.start_write()?;
+            releasable = txn.pending_frees(1)?.releasable_lists > 0;
+        }
+        if !releasable {
+            // A reader needs them. An empty commit would only use more pages.
+            txn.abort()?;
+            self.mem.allow_reclaiming_space();
+            return Ok(());
+        }
+        match txn
+            .commit_to_reclaim_space()
+            .map_err(CommitError::into_storage_error)
+        {
+            // The transaction that follows may still fit
+            Ok(()) | Err(StorageError::OutOfSpace) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn start_write(&self) -> Result<WriteTransaction, TransactionError> {
         Ok(self.writer().begin()?)
+    }
+
+    /// Begins the transaction of a compaction step, after other waiting writers.
+    pub(crate) fn start_compaction_step(&self) -> Result<WriteTransaction, TransactionError> {
+        Ok(self
+            .writer()
+            .begin_with(TransactionTracker::start_compaction_step)?)
     }
 
     pub(crate) fn writer(&self) -> Writer {
@@ -2989,92 +3034,6 @@ impl Drop for Database {
             #[cfg(feature = "logging")]
             warn!("Failed to flush database file. Repair may be required at restart.");
         }
-    }
-}
-
-/// Handle for an incremental online compaction.
-///
-/// Created by [`Database::start_compaction()`]. Each call to [`step()`](Self::step)
-/// briefly acquires a write transaction, relocates a batch of pages from the highest
-/// file offsets to lower ones, and commits -- allowing concurrent readers to proceed
-/// between steps.
-///
-/// Use [`run()`](Self::run) to loop until compaction is complete.
-pub struct CompactionHandle<'db> {
-    db: &'db Database,
-}
-
-impl CompactionHandle<'_> {
-    /// Performs one compaction step: flushes pending frees, relocates a batch of pages,
-    /// then reclaims the freed space.
-    ///
-    /// Returns [`CompactionProgress`] indicating how many pages were moved and whether
-    /// compaction is complete.
-    pub fn step(&self) -> core::result::Result<CompactionProgress, CompactionError> {
-        // Phase 1: Flush pending frees via a 2-phase commit
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        txn.set_two_phase_commit(true);
-        txn.commit().map_err(|e| e.into_storage_error())?;
-
-        // Phase 2: Relocate pages
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        let relocated = txn.compact_pages()?;
-        if relocated {
-            txn.commit().map_err(|e| e.into_storage_error())?;
-        } else {
-            txn.abort()?;
-            return Ok(CompactionProgress {
-                pages_relocated: 0,
-                complete: true,
-            });
-        }
-
-        // Phase 3: Two more 2-phase commits to process freed pages and shrink the file.
-        // The first commit reclaims relocated pages; the second handles pages freed by
-        // the data-freed tree itself (which is a system table whose own pages may move).
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        txn.set_two_phase_commit(true);
-        txn.set_shrink_policy(ShrinkPolicy::Maximum);
-        txn.commit().map_err(|e| e.into_storage_error())?;
-
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        txn.set_two_phase_commit(true);
-        txn.set_shrink_policy(ShrinkPolicy::Maximum);
-        txn.commit().map_err(|e| e.into_storage_error())?;
-
-        let progress = CompactionProgress {
-            pages_relocated: 1, // at least one batch was relocated
-            complete: false,
-        };
-        self.db.observer.on_compaction_step(&progress);
-        #[cfg(feature = "metrics")]
-        self.db
-            .db_metrics
-            .compaction_pages_relocated
-            .fetch_add(1, portable_atomic::Ordering::Relaxed);
-        Ok(progress)
-    }
-
-    /// Runs compaction to completion, returning the total number of steps performed.
-    ///
-    /// Compaction is bounded to at most 10,000 steps to prevent non-convergence
-    /// from causing an infinite loop. If the limit is reached, the compaction
-    /// stops and returns the number of steps completed so far.
-    pub fn run(&self) -> core::result::Result<u64, CompactionError> {
-        const MAX_STEPS: u64 = 10_000;
-        let mut steps = 0u64;
-        loop {
-            let progress = self.step()?;
-            if progress.complete {
-                break;
-            }
-            steps += 1;
-            if steps >= MAX_STEPS {
-                break;
-            }
-        }
-        self.db.observer.on_compaction_complete(steps);
-        Ok(steps)
     }
 }
 
@@ -3733,6 +3692,12 @@ impl Builder {
     /// root so that past states can be read via
     /// [`Database::begin_read_at()`] or [`Database::begin_read_at_time()`].
     /// Old snapshots beyond this limit are pruned automatically.
+    ///
+    /// On storage of [fixed capacity](crate::StorageBackend::capacity), there can be
+    /// fewer. If a transaction has failed with [`StorageError::OutOfSpace`] because the
+    /// snapshots keep old pages in use, and less than about a quarter of the storage is
+    /// free, the next one first removes the older half of them, or more if that is not
+    /// enough for a small insert.
     ///
     /// The default is `0` (disabled, zero overhead).
     pub fn set_history_retention(&mut self, max_snapshots: u64) -> &mut Self {

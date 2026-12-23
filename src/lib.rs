@@ -78,12 +78,12 @@
 
 extern crate alloc;
 
+pub use compaction::{CompactionBlocker, CompactionHandle, CompactionProgress};
 pub use db::{
-    BlobCompactionHandle, BlobCompactionProgress, Builder, CacheStats, CompactionHandle,
-    CompactionProgress, CorruptPageInfo, Database, MultimapTableDefinition, MultimapTableHandle,
-    ReadOnlyDatabase, ReadVerification, ReadVerificationAction, ReadableDatabase, RepairSession,
-    StorageBackend, TableDefinition, TableHandle, TransactionInfo, UntypedMultimapTableHandle,
-    UntypedTableHandle, VerifyLevel,
+    BlobCompactionHandle, BlobCompactionProgress, Builder, CacheStats, CorruptPageInfo, Database,
+    MultimapTableDefinition, MultimapTableHandle, ReadOnlyDatabase, ReadVerification,
+    ReadVerificationAction, ReadableDatabase, RepairSession, StorageBackend, TableDefinition,
+    TableHandle, TransactionInfo, UntypedMultimapTableHandle, UntypedTableHandle, VerifyLevel,
 };
 #[cfg(feature = "std")]
 pub use db::{SalvageReport, VerifyReport};
@@ -178,6 +178,7 @@ pub mod backends;
 mod backup;
 pub mod blob_store;
 pub mod cdc;
+mod compaction;
 mod compat;
 mod complex_types;
 pub mod composite;

@@ -95,6 +95,36 @@ pub(super) fn is_leaf_intact_with<T: Page>(
     checksum.map(|_| false)
 }
 
+/// To be called before a page is copied. Its copy gets a new, valid checksum, which
+/// would hide that it was damaged. The leaves of a multimap table, which contain
+/// subtrees, have no `fixed_value_size`.
+pub(crate) fn check_intact<T: Page>(
+    page: &T,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+    expected: Checksum,
+    mem: &TransactionalMemory,
+) -> Result {
+    let number = page.get_page_number();
+    if mem.uncommitted(number) {
+        // It gets its checksum when the transaction is committed
+        return Ok(());
+    }
+    let intact = match page.memory()[0] {
+        LEAF => is_leaf_intact(page, fixed_key_size, fixed_value_size, expected, mem)?,
+        BRANCH => branch_checksum(page, fixed_key_size)? == expected,
+        x => return Err(StorageError::invalid_page_type(number, x)),
+    };
+    if intact {
+        Ok(())
+    } else {
+        Err(StorageError::page_corrupted(
+            number,
+            "checksum mismatch while compacting",
+        ))
+    }
+}
+
 pub(super) fn branch_checksum<T: Page>(
     page: &T,
     fixed_key_size: Option<usize>,

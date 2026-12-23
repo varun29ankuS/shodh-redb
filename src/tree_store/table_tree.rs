@@ -94,9 +94,35 @@ impl Iterator for TableNameIter {
     }
 }
 
+/// Which tables a table tree contains.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableTreeContents {
+    /// Tables of the user. Their values are compressed if the database is.
+    User,
+    /// Tables that the database itself uses. They are never compressed.
+    System,
+}
+
+impl TableTreeContents {
+    /// The size that all stored values of a table have, if there is one.
+    pub(super) fn stored_value_size(
+        self,
+        mem: &TransactionalMemory,
+        fixed_value_size: Option<usize>,
+    ) -> Option<usize> {
+        if self == Self::User && mem.compression().is_enabled() {
+            // The size of a compressed value depends on its content
+            None
+        } else {
+            fixed_value_size
+        }
+    }
+}
+
 pub(crate) struct TableTree {
     tree: Btree<&'static str, InternalTableDefinition>,
     mem: Arc<TransactionalMemory>,
+    contents: TableTreeContents,
 }
 
 impl TableTree {
@@ -105,10 +131,12 @@ impl TableTree {
         page_hint: PageHint,
         guard: Arc<TransactionGuard>,
         mem: Arc<TransactionalMemory>,
+        contents: TableTreeContents,
     ) -> Result<Self> {
         Ok(Self {
             tree: Btree::new_uncompressed(master_root, page_hint, guard, mem.clone())?,
             mem,
+            contents,
         })
     }
 
@@ -139,11 +167,8 @@ impl TableTree {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
+                    let effective_value_size =
+                        self.contents.stored_value_size(&self.mem, fixed_value_size);
                     let tree = RawBtree::new(
                         table_root,
                         fixed_key_size,
@@ -204,11 +229,8 @@ impl TableTree {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
+                    let effective_value_size =
+                        self.contents.stored_value_size(&self.mem, fixed_value_size);
                     if let Some(header) = table_root {
                         let tree = RawBtree::new(
                             Some(header),
@@ -267,11 +289,8 @@ impl TableTree {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
+                    let effective_value_size =
+                        self.contents.stored_value_size(&self.mem, fixed_value_size);
                     if let Some(header) = table_root {
                         let tree = RawBtree::new(
                             Some(header),
@@ -371,7 +390,7 @@ impl TableTree {
                         "listed table not found during page visit",
                     ))
                 })?;
-            definition.visit_all_pages(self.mem.clone(), |path| visitor(path))?;
+            definition.visit_all_pages(self.mem.clone(), self.contents, |path| visitor(path))?;
         }
 
         for entry in self.list_tables(TableType::Multimap)? {
@@ -383,7 +402,7 @@ impl TableTree {
                         "listed multimap not found during page visit",
                     ))
                 })?;
-            definition.visit_all_pages(self.mem.clone(), |path| visitor(path))?;
+            definition.visit_all_pages(self.mem.clone(), self.contents, |path| visitor(path))?;
         }
 
         Ok(())
@@ -398,6 +417,7 @@ pub(crate) struct TableTreeMut<'txn> {
     pending_table_updates: HashMap<String, (Option<BtreeHeader>, u64)>,
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     allocated_pages: Arc<Mutex<PageTrackerPolicy>>,
+    contents: TableTreeContents,
 }
 
 impl TableTreeMut<'_> {
@@ -407,6 +427,7 @@ impl TableTreeMut<'_> {
         mem: Arc<TransactionalMemory>,
         freed_pages: Arc<Mutex<Vec<PageNumber>>>,
         allocated_pages: Arc<Mutex<PageTrackerPolicy>>,
+        contents: TableTreeContents,
     ) -> Self {
         Self {
             tree: BtreeMut::new_uncompressed(
@@ -421,6 +442,7 @@ impl TableTreeMut<'_> {
             pending_table_updates: Default::default(),
             freed_pages,
             allocated_pages,
+            contents,
         }
     }
 
@@ -447,7 +469,7 @@ impl TableTreeMut<'_> {
                         "listed table not found during page visit",
                     ))
                 })?;
-            definition.visit_all_pages(self.mem.clone(), |path| visitor(path))?;
+            definition.visit_all_pages(self.mem.clone(), self.contents, |path| visitor(path))?;
         }
 
         for entry in self.list_tables(TableType::Multimap)? {
@@ -459,7 +481,7 @@ impl TableTreeMut<'_> {
                         "listed multimap not found during page visit",
                     ))
                 })?;
-            definition.visit_all_pages(self.mem.clone(), |path| visitor(path))?;
+            definition.visit_all_pages(self.mem.clone(), self.contents, |path| visitor(path))?;
         }
 
         Ok(())
@@ -521,11 +543,15 @@ impl TableTreeMut<'_> {
                     ))
                 })?
                 .value_checked()?;
-            // No-op if the root has not changed
+            // No-op if the root has not changed. `rename_table` stores a root
+            // of this transaction whose checksums are still missing, so an equal
+            // root is only final if an earlier transaction has written it.
             match definition {
                 InternalTableDefinition::Normal { table_root, .. }
                 | InternalTableDefinition::Multimap { table_root, .. } => {
-                    if table_root == new_root {
+                    if table_root == new_root
+                        && !new_root.is_some_and(|header| self.mem.uncommitted(header.root))
+                    {
                         continue;
                     }
                 }
@@ -539,13 +565,8 @@ impl TableTreeMut<'_> {
                     fixed_value_size,
                     ..
                 } => {
-                    // When compression is enabled, values are stored variable-width
-                    // regardless of the original fixed_value_size
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
+                    let effective_value_size =
+                        self.contents.stored_value_size(&self.mem, fixed_value_size);
                     let mut tree = UntypedBtreeMut::new(
                         new_root,
                         self.mem.clone(),
@@ -708,6 +729,7 @@ impl TableTreeMut<'_> {
             PageHint::None,
             self.guard.clone(),
             self.mem.clone(),
+            self.contents,
         )?;
         tree.list_tables(table_type)
     }
@@ -722,6 +744,7 @@ impl TableTreeMut<'_> {
             PageHint::None,
             self.guard.clone(),
             self.mem.clone(),
+            self.contents,
         )?;
         let mut result = tree.get_table_untyped(name, table_type);
 
@@ -745,6 +768,7 @@ impl TableTreeMut<'_> {
             PageHint::None,
             self.guard.clone(),
             self.mem.clone(),
+            self.contents,
         )?;
         let mut result = tree.get_table::<K, V>(name, table_type);
 
@@ -796,11 +820,22 @@ impl TableTreeMut<'_> {
         table_type: TableType,
     ) -> Result<bool, TableError> {
         if let Some(definition) = self.get_table_untyped(name, table_type)? {
-            let mut freed_pages = self.freed_pages.lock();
-            definition.visit_all_pages(self.mem.clone(), |path| {
-                freed_pages.push(path.page_number());
+            // Finding the children of a page reads it, so free them afterwards
+            let mut pages = vec![];
+            definition.visit_all_pages(self.mem.clone(), self.contents, |path| {
+                pages.push(path.page_number());
                 Ok(())
             })?;
+            // Only pages of earlier transactions may be queued. Those of this
+            // one are not part of any commit, and are free right away.
+            let mut freed_pages = self.freed_pages.lock();
+            let mut allocated_pages = self.allocated_pages.lock();
+            for page in pages {
+                if !self.mem.free_if_uncommitted(page, &mut allocated_pages)? {
+                    freed_pages.push(page);
+                }
+            }
+            drop(allocated_pages);
             drop(freed_pages);
 
             self.pending_table_updates.remove(name);
@@ -855,7 +890,7 @@ impl TableTreeMut<'_> {
                 definition.set_header(*updated_root, *updated_length);
             }
 
-            definition.visit_all_pages(self.mem.clone(), |path| {
+            definition.visit_all_pages(self.mem.clone(), self.contents, |path| {
                 output.insert(path.page_number(), path.clone());
                 while output.len() > n {
                     output.pop_first();
@@ -890,6 +925,7 @@ impl TableTreeMut<'_> {
 
             if let Some(new_root) = definition.relocate_tree(
                 self.mem.clone(),
+                self.contents,
                 self.freed_pages.clone(),
                 relocation_map,
             )? {
@@ -905,7 +941,9 @@ impl TableTreeMut<'_> {
         Ok(())
     }
 
-    pub fn stats(&self) -> Result<DatabaseStats> {
+    /// `is_open` tells whether a table is open. The pages of its last known root
+    /// may have been reused since, so its committed root is used instead.
+    pub fn stats(&self, is_open: impl Fn(&str) -> bool) -> Result<DatabaseStats> {
         let master_tree_stats = self.tree.stats()?;
         let mut max_subtree_height = 0;
         let mut total_stored_bytes = 0;
@@ -920,7 +958,9 @@ impl TableTreeMut<'_> {
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
             let mut definition = entry.value_checked()?;
-            if let Some((updated_root, length)) = self.pending_table_updates.get(entry.key()) {
+            if let Some((updated_root, length)) = self.pending_table_updates.get(entry.key())
+                && !is_open(entry.key())
+            {
                 definition.set_header(*updated_root, *length);
             }
             match definition {
@@ -930,11 +970,8 @@ impl TableTreeMut<'_> {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
+                    let effective_value_size =
+                        self.contents.stored_value_size(&self.mem, fixed_value_size);
                     let subtree_stats = btree_stats(
                         table_root.map(|x| x.root),
                         &self.mem,

@@ -25,12 +25,36 @@
     its journal.
   * A crash while creating or growing a database could leave a file that cannot
     be opened.
+  * A power cut while the file was growing could leave a file that cannot be
+    opened.
+  * `check_integrity` discarded commits with `Durability::None`, and could then
+    damage later ones. It now makes them durable.
+  * Renaming a table after changing it in the same transaction, or restoring a
+    savepoint in a transaction that then failed, could damage the database.
+  * Restoring a savepoint that 0.4 made before the first blob was stored
+    panicked.
   * A damaged list of free pages was used without verifying it, so pages in use
     could be overwritten. It is now verified and, if necessary, rebuilt when
     opening a database.
 * **Damaged files** no longer cause panics, stack overflows or endless loops in
   the known cases, and stored vector index settings are verified before use.
-* **Compression** works with multimap tables, `insert_reserve`, persistent
+* **Compatibility promise:** every release opens the files of all earlier ones,
+  starting with 0.4.0. See `docs/design.md`.
+* A file in a newer format is refused. Before, a commit in a newer format could
+  be mistaken for a damaged one and be discarded.
+* **Fixes ported from redb**, together with its tests:
+  * A transaction in which an operation panicked can no longer be committed. It
+    fails with the new `CommitError::TransactionPoisoned`.
+  * Very many small entries in one page no longer overflow its entry count.
+  * `compact` reports open transactions and savepoints instead of blocking, and
+    no longer makes the file larger.
+  * Aborted transactions with savepoints no longer leak pages.
+  * The storage backend is closed exactly once, also after an I/O error.
+* **Types:** a tuple, `Option`, `Vec` or array of a user-defined type no longer
+  matches the one of a built-in type with the same name. Existing tables still
+  open. **Versions before 0.7 cannot open tables with such types that 0.7
+  created.**
+* **Compression** works with blobs, change data capture, multimap tables, `insert_reserve`, persistent
   savepoints and raw iteration.
 * `compression_zstd` requires `zstd` 0.13.4 because of security advisories for
   earlier versions. Its license changed from MIT to BSD-3-Clause.

@@ -219,6 +219,14 @@ struct CheckedBackend {
     closed: AtomicBool,
 }
 
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl CheckedBackend {
     fn new(file: Box<dyn StorageBackend>) -> Self {
         Self {
@@ -240,6 +248,18 @@ impl CheckedBackend {
         }
     }
 
+    /// Nothing can be written any more after a call has failed. A panic counts as
+    /// a failure too, because a page that was being written may be lost.
+    fn call<T>(
+        &self,
+        f: impl FnOnce(&dyn StorageBackend) -> core::result::Result<T, crate::BackendError>,
+    ) -> Result<T> {
+        let failure = SetOnDrop(&self.io_failed);
+        let result = f(self.file.as_ref())?;
+        core::mem::forget(failure);
+        Ok(result)
+    }
+
     fn close(&self) -> Result {
         self.closed.store(true, Ordering::Release);
         self.io_failed.store(true, Ordering::Release);
@@ -250,47 +270,27 @@ impl CheckedBackend {
 
     fn len(&self) -> Result<u64> {
         self.check_failure()?;
-        let result = self.file.len();
-        if result.is_err() {
-            self.io_failed.store(true, Ordering::Release);
-        }
-        result.map_err(StorageError::from)
+        self.call(|file| file.len())
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         self.check_failure()?;
-        let result = self.file.read(offset, out);
-        if result.is_err() {
-            self.io_failed.store(true, Ordering::Release);
-        }
-        result.map_err(StorageError::from)
+        self.call(|file| file.read(offset, out))
     }
 
     fn set_len(&self, len: u64) -> Result<()> {
         self.check_failure()?;
-        let result = self.file.set_len(len);
-        if result.is_err() {
-            self.io_failed.store(true, Ordering::Release);
-        }
-        result.map_err(StorageError::from)
+        self.call(|file| file.set_len(len))
     }
 
     fn sync_data(&self) -> Result<()> {
         self.check_failure()?;
-        let result = self.file.sync_data();
-        if result.is_err() {
-            self.io_failed.store(true, Ordering::Release);
-        }
-        result.map_err(StorageError::from)
+        self.call(|file| file.sync_data())
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
         self.check_failure()?;
-        let result = self.file.write(offset, data);
-        if result.is_err() {
-            self.io_failed.store(true, Ordering::Release);
-        }
-        result.map_err(StorageError::from)
+        self.call(|file| file.write(offset, data))
     }
 }
 
@@ -526,6 +526,12 @@ impl PagedCachedFile {
     pub(super) fn flush(&self) -> Result {
         self.flush_write_buffer()?;
 
+        self.file.sync_data()
+    }
+
+    /// Makes the length of the file durable. Unlike `flush`, this does not write
+    /// buffered pages, so it can be used while some are being modified.
+    pub(super) fn sync_file(&self) -> Result {
         self.file.sync_data()
     }
 

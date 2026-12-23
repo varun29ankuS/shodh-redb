@@ -312,6 +312,16 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
 
+      # As on a small board: the process is killed if it needs more memory
+      - name: Test with little memory
+        if: runner.os == 'Linux'
+        run: |
+          test=$(cargo test --release --all-features --test low_memory_tests --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "low_memory_tests").executable')
+          test -x "$test"
+          sudo systemd-run --quiet --wait --pipe --uid="$(id -u)" --setenv=LOW_MEMORY_ROWS=256000 \
+            -p MemoryMax=32M -p MemorySwapMax=0 "$test" --nocapture
+
       - name: Clear stale fuzz corpus
         if: matrix.fuzz
         run: rm -rf fuzz/corpus/ fuzz/artifacts/

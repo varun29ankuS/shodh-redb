@@ -20,7 +20,7 @@ use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::salvage_tree_leaves;
 use crate::tree_store::{
     Btree, BtreeHeader, CompressionConfig, InternalTableDefinition, PAGE_SIZE, PageHint,
-    PageNumber, ShrinkPolicy, TableTree, TableType, TransactionalMemory,
+    PageNumber, ShrinkPolicy, TableTree, TableTreeContents, TableType, TransactionalMemory,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -814,20 +814,33 @@ impl Database {
         mem: Arc<TransactionalMemory>,
         rebuildable: Option<&str>,
     ) -> Result<bool> {
+        let data_root = mem.get_data_root();
+        let system_root = mem.get_system_root();
+        Self::verify_checksums(mem, data_root, system_root, rebuildable)
+    }
+
+    fn verify_checksums(
+        mem: Arc<TransactionalMemory>,
+        data_root: Option<BtreeHeader>,
+        system_root: Option<BtreeHeader>,
+        rebuildable: Option<&str>,
+    ) -> Result<bool> {
         let table_tree = TableTree::new(
-            mem.get_data_root(),
+            data_root,
             PageHint::None,
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
+            TableTreeContents::User,
         )?;
         if !table_tree.verify_checksums(None)? {
             return Ok(false);
         }
         let system_table_tree = TableTree::new(
-            mem.get_system_root(),
+            system_root,
             PageHint::None,
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
+            TableTreeContents::System,
         )?;
         if !system_table_tree.verify_checksums(rebuildable)? {
             return Ok(false);
@@ -850,12 +863,24 @@ impl Database {
         let mut total_pages = 0u64;
         let mut all_corruptions = Vec::new();
 
-        let table_tree = TableTree::new(data_root, PageHint::None, guard.clone(), mem.clone())?;
+        let table_tree = TableTree::new(
+            data_root,
+            PageHint::None,
+            guard.clone(),
+            mem.clone(),
+            TableTreeContents::User,
+        )?;
         let (pages, corruptions) = table_tree.verify_checksums_detailed()?;
         total_pages += pages;
         all_corruptions.extend(corruptions);
 
-        let system_table_tree = TableTree::new(system_root, PageHint::None, guard, mem.clone())?;
+        let system_table_tree = TableTree::new(
+            system_root,
+            PageHint::None,
+            guard,
+            mem.clone(),
+            TableTreeContents::System,
+        )?;
         let (pages, corruptions) = system_table_tree.verify_checksums_detailed()?;
         total_pages += pages;
         all_corruptions.extend(corruptions);
@@ -895,10 +920,22 @@ impl Database {
     ) -> Result<Vec<CorruptPageInfo>> {
         let mut all_corruptions = Vec::new();
 
-        let table_tree = TableTree::new(data_root, PageHint::None, guard.clone(), mem.clone())?;
+        let table_tree = TableTree::new(
+            data_root,
+            PageHint::None,
+            guard.clone(),
+            mem.clone(),
+            TableTreeContents::User,
+        )?;
         all_corruptions.extend(table_tree.verify_structure_detailed()?);
 
-        let system_table_tree = TableTree::new(system_root, PageHint::None, guard, mem.clone())?;
+        let system_table_tree = TableTree::new(
+            system_root,
+            PageHint::None,
+            guard,
+            mem.clone(),
+            TableTreeContents::System,
+        )?;
         all_corruptions.extend(system_table_tree.verify_structure_detailed()?);
 
         Ok(all_corruptions)
@@ -1340,13 +1377,42 @@ impl Database {
     ///
     /// Returns `Ok(true)` if the database passed integrity checks; `Ok(false)` if it failed but was repaired,
     /// and `Err(Corrupted)` if the check failed and the file could not be repaired
+    ///
+    /// Transactions that were committed with [`Durability::None`] and are not durable yet become
+    /// durable if they pass the check. If they do not, they are rolled back, and this returns
+    /// `Ok(false)`.
     pub fn check_integrity(&mut self) -> Result<bool, DatabaseError> {
+        if Arc::get_mut(&mut self.mem).is_none() {
+            return Err(DatabaseError::Storage(StorageError::invalid_config(
+                "check_integrity() requires exclusive database access, but other references to the memory exist",
+            )));
+        }
+
+        let mut rolling_back = false;
+        if self.mem.has_pending_non_durable_commit() {
+            // Verify what is on the disk, so that external changes are detected
+            self.mem.clear_read_cache();
+            // Nothing refers to the memory, so there are no readers to wait for
+            self.mem.free_deferred_pages()?;
+            if self.mem.file_len_matches_layout()?
+                && let Some(allocator_clean) = self.repair_live_state()?
+            {
+                let durable_clean = self.is_durable_state_clean()?;
+                let mut txn = self.begin_write().map_err(|e| e.into_storage_error())?;
+                txn.set_two_phase_commit(true);
+                txn.commit().map_err(CommitError::into_storage_error)?;
+                return Ok(allocator_clean && durable_clean);
+            }
+            rolling_back = true;
+            self.transaction_tracker
+                .clear_pending_non_durable_commits()?;
+        }
+
+        // Without a pending commit, this belongs to the state that is on the disk
         let allocator_hash = self.mem.allocator_hash();
         let mut was_clean = Arc::get_mut(&mut self.mem)
             .ok_or_else(|| {
-                DatabaseError::Storage(StorageError::invalid_config(
-                    "check_integrity() requires exclusive database access, but other references to the memory exist",
-                ))
+                StorageError::Internal("the memory is in use during an integrity check".to_string())
             })?
             .clear_cache_and_reload()?;
 
@@ -1359,7 +1425,9 @@ impl Database {
             ),
         })?;
 
-        if old_roots != new_roots || allocator_hash != self.mem.allocator_hash() {
+        self.mem.clear_leaked_pages();
+
+        if old_roots != new_roots || allocator_hash != self.mem.allocator_hash() || rolling_back {
             was_clean = false;
         }
 
@@ -1378,6 +1446,39 @@ impl Database {
         self.mem.begin_writable()?;
 
         Ok(was_clean)
+    }
+
+    /// Verify the last commit, which is not durable, and calculate the allocator state from it.
+    ///
+    /// Returns whether the previous allocator state was right, or `None` if the commit is damaged.
+    fn repair_live_state(&mut self) -> Result<Option<bool>, DatabaseError> {
+        match Self::verify_primary_checksums_except(self.mem.clone(), None) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) if error.is_corruption() => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let allocator_hash = self.mem.allocator_hash();
+        match Self::rebuild_allocator_state(&mut self.mem, &|_| {}) {
+            Ok(_) => {
+                self.mem.clear_leaked_pages();
+                Ok(Some(allocator_hash == self.mem.allocator_hash()))
+            }
+            Err(DatabaseError::Storage(error)) if error.is_corruption() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the last durable commit is intact, although a later one exists.
+    fn is_durable_state_clean(&self) -> Result<bool, DatabaseError> {
+        let result = self.mem.is_durable_slot_intact().and_then(|intact| {
+            let [data_root, system_root] = self.mem.get_durable_roots();
+            Ok(intact && Self::verify_checksums(self.mem.clone(), data_root, system_root, None)?)
+        });
+        match result {
+            Err(error) if error.is_corruption() => Ok(false),
+            result => Ok(result?),
+        }
     }
 
     /// Compacts the database file
@@ -1429,6 +1530,23 @@ impl Database {
     }
 
     pub fn compact(&mut self) -> Result<bool, CompactionError> {
+        // Savepoints also hold a read reference, so check for them first. This
+        // has to be done before beginning a transaction, which would block
+        // forever if the caller still has the one that created the savepoint.
+        if self
+            .transaction_tracker
+            .any_persistent_savepoint_exists()
+            .map_err(CompactionError::Storage)?
+        {
+            return Err(CompactionError::PersistentSavepointExists);
+        }
+        if self
+            .transaction_tracker
+            .any_savepoint_exists()
+            .map_err(CompactionError::Storage)?
+        {
+            return Err(CompactionError::EphemeralSavepointExists);
+        }
         if self
             .transaction_tracker
             .oldest_live_read_transaction()
@@ -1961,6 +2079,7 @@ impl Database {
             PageHint::None,
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
+            TableTreeContents::System,
         )?;
         if let Some(table_def) = table_tree
             .get_table::<TransactionIdWithPagination, PageList>(
@@ -2003,7 +2122,13 @@ impl Database {
         F: FnMut(PageNumber) -> Result,
     {
         let fake_guard = Arc::new(TransactionGuard::Verification);
-        let system_tree = TableTree::new(system_root, PageHint::None, fake_guard, mem.clone())?;
+        let system_tree = TableTree::new(
+            system_root,
+            PageHint::None,
+            fake_guard,
+            mem.clone(),
+            TableTreeContents::System,
+        )?;
         let table_name = table_def.name();
         let result = match system_tree.get_table::<K, V>(table_name, TableType::Normal) {
             Ok(result) => result,
@@ -2055,7 +2180,13 @@ impl Database {
         let data_root = mem.get_data_root();
         {
             let fake = Arc::new(TransactionGuard::Verification);
-            let tables = TableTree::new(data_root, PageHint::None, fake, mem.clone())?;
+            let tables = TableTree::new(
+                data_root,
+                PageHint::None,
+                fake,
+                mem.clone(),
+                TableTreeContents::User,
+            )?;
             tables.visit_all_pages(|path| {
                 mem.mark_debug_allocated_page(path.page_number());
                 Ok(())
@@ -2065,7 +2196,13 @@ impl Database {
         let system_root = mem.get_system_root();
         {
             let fake = Arc::new(TransactionGuard::Verification);
-            let system_tables = TableTree::new(system_root, PageHint::None, fake, mem.clone())?;
+            let system_tables = TableTree::new(
+                system_root,
+                PageHint::None,
+                fake,
+                mem.clone(),
+                TableTreeContents::System,
+            )?;
             system_tables.visit_all_pages(|path| {
                 mem.mark_debug_allocated_page(path.page_number());
                 Ok(())
@@ -2127,12 +2264,26 @@ impl Database {
             return Err(DatabaseError::RepairAborted);
         }
 
+        Self::rebuild_allocator_state(mem, repair_callback)
+    }
+
+    /// Calculate the allocator state from the last commit, which has to be intact.
+    fn rebuild_allocator_state(
+        mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
+        repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
+    ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
         mem.begin_repair()?;
 
         let data_root = mem.get_data_root();
         {
             let fake = Arc::new(TransactionGuard::Verification);
-            let tables = TableTree::new(data_root, PageHint::None, fake, mem.clone())?;
+            let tables = TableTree::new(
+                data_root,
+                PageHint::None,
+                fake,
+                mem.clone(),
+                TableTreeContents::User,
+            )?;
             tables.visit_all_pages(|path| {
                 mem.mark_page_allocated(path.page_number())?;
                 Ok(())
@@ -2149,7 +2300,13 @@ impl Database {
         let system_root = mem.get_system_root();
         {
             let fake = Arc::new(TransactionGuard::Verification);
-            let system_tables = TableTree::new(system_root, PageHint::None, fake, mem.clone())?;
+            let system_tables = TableTree::new(
+                system_root,
+                PageHint::None,
+                fake,
+                mem.clone(),
+                TableTreeContents::System,
+            )?;
             system_tables.visit_all_pages(|path| {
                 mem.mark_page_allocated(path.page_number())?;
                 Ok(())
@@ -2350,9 +2507,7 @@ impl Database {
         if history_retention == 0 && !history_ids.is_empty() {
             let txn = db.begin_write().map_err(|e| e.into_storage_error())?;
             txn.purge_all_history_snapshots()?;
-            txn.commit().map_err(|e| match e {
-                CommitError::Storage(s) => DatabaseError::Storage(s),
-            })?;
+            txn.commit().map_err(CommitError::into_storage_error)?;
         }
 
         Ok(db)
@@ -2389,6 +2544,7 @@ impl Database {
             PageHint::None,
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
+            TableTreeContents::System,
         )?;
         // Everything that is allocated from now on depends on this state. With a
         // damaged one, pages in use would be overwritten, so verify it even
@@ -2809,7 +2965,12 @@ impl Database {
         let mut tx = self.begin_write()?;
         tx.set_quick_repair(true);
         tx.set_shrink_policy(ShrinkPolicy::Maximum);
-        tx.commit()?;
+        // After `compact` the file may have to grow for this. Without low pages,
+        // it could not be shrunk again.
+        self.mem.set_prefer_low_pages(true);
+        let result = tx.commit();
+        self.mem.set_prefer_low_pages(false);
+        result?;
 
         Ok(())
     }
@@ -3969,9 +4130,10 @@ mod test {
 
         let mut tx = db.begin_write().unwrap();
         tx.set_two_phase_commit(true);
-        let savepoint5 = tx.ephemeral_savepoint().unwrap();
+        let _savepoint5 = tx.ephemeral_savepoint().unwrap();
         drop(savepoint3);
-        assert!(tx.restore_savepoint(&savepoint4).is_err());
+        // Restoring savepoint3 invalidated this one, but was aborted
+        tx.restore_savepoint(&savepoint4).unwrap();
         {
             tx.open_table(table_def).unwrap();
         }
@@ -3979,7 +4141,7 @@ mod test {
 
         let mut tx = db.begin_write().unwrap();
         tx.set_two_phase_commit(true);
-        tx.restore_savepoint(&savepoint5).unwrap();
+        tx.restore_savepoint(&savepoint4).unwrap();
         tx.set_durability(Durability::None).unwrap();
         {
             tx.open_table(table_def).unwrap();

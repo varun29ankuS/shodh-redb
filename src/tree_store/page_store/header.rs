@@ -519,14 +519,18 @@ impl TransactionHeader {
     //
     // The caller decides what an unusable slot means once it can see both of
     // them, since a genuine old database has an old version in *both*.
+    //
+    // A slot with an unknown version and a valid checksum is not torn: another
+    // version of this library committed it. Falling back to the other slot
+    // would discard that commit, so this is an error. It relies on every
+    // format keeping the size of the slot and the places of the version and of
+    // the checksum.
     pub(super) fn from_bytes(data: &[u8]) -> Result<(Self, bool), DatabaseError> {
         let version = data[VERSION_OFFSET];
-        match version {
-            FILE_FORMAT_VERSION3 | FILE_FORMAT_VERSION4 | FILE_FORMAT_VERSION5 => {}
-            _ => {
-                return Ok((Self::new(TransactionId::new(0), version), true));
-            }
-        }
+        let known_version = matches!(
+            version,
+            FILE_FORMAT_VERSION3 | FILE_FORMAT_VERSION4 | FILE_FORMAT_VERSION5
+        );
         let checksum = Checksum::from_le_bytes(
             data[SLOT_CHECKSUM_OFFSET..(SLOT_CHECKSUM_OFFSET + size_of::<Checksum>())]
                 .try_into()
@@ -535,6 +539,18 @@ impl TransactionHeader {
                 })?,
         );
         let corrupted = checksum != xxh3_checksum(&data[..SLOT_CHECKSUM_OFFSET]);
+        if !known_version {
+            if corrupted {
+                return Ok((Self::new(TransactionId::new(0), version), true));
+            }
+            if matches!(version, FILE_FORMAT_VERSION1 | FILE_FORMAT_VERSION2) {
+                return Err(DatabaseError::UpgradeRequired(version));
+            }
+            return Err(StorageError::format_error(format!(
+                "Written by a newer version of this library: expected file format version <= {FILE_FORMAT_VERSION5}, found {version}",
+            ))
+            .into());
+        }
 
         let user_root = if data[USER_ROOT_NON_NULL_OFFSET] != 0 {
             Some(BtreeHeader::from_le_bytes(
@@ -643,6 +659,50 @@ mod test {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const X: TableDefinition<&str, &str> = TableDefinition::new("x");
+
+    // A version that knows more formats has made the last commit. The one
+    // before it must not be used in its place, as that would discard data.
+    #[test]
+    fn a_commit_in_a_newer_format_is_not_discarded() {
+        for (version, slots) in [(6, 1), (6, 2), (2, 1)] {
+            let tmpfile = crate::create_tempfile();
+            let db = Database::create(tmpfile.path()).unwrap();
+            for i in 0..3 {
+                let txn = db.begin_write().unwrap();
+                txn.open_table(X)
+                    .unwrap()
+                    .insert("key", i.to_string().as_str())
+                    .unwrap();
+                txn.commit().unwrap();
+            }
+            drop(db);
+
+            let mut bytes = std::fs::read(tmpfile.path()).unwrap();
+            let primary = usize::from(bytes[GOD_BYTE_OFFSET] & PRIMARY_BIT != 0);
+            let offsets = [TRANSACTION_0_OFFSET, TRANSACTION_1_OFFSET];
+            for offset in [offsets[primary], offsets[1 - primary]]
+                .into_iter()
+                .take(slots)
+            {
+                let slot = &mut bytes[offset..offset + super::TRANSACTION_SIZE];
+                slot[super::VERSION_OFFSET] = version;
+                let checksum = super::xxh3_checksum(&slot[..super::SLOT_CHECKSUM_OFFSET]);
+                slot[super::SLOT_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+            }
+            std::fs::write(tmpfile.path(), &bytes).unwrap();
+
+            let error = Database::open(tmpfile.path()).err().unwrap();
+            if version == 2 {
+                assert!(
+                    matches!(error, DatabaseError::UpgradeRequired(2)),
+                    "{error}"
+                );
+            } else {
+                assert!(error.to_string().contains("newer version"), "{error}");
+            }
+            assert!(std::fs::read(tmpfile.path()).unwrap() == bytes, "changed");
+        }
+    }
 
     #[derive(Debug)]
     struct FailingBackend {

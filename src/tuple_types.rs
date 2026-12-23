@@ -107,11 +107,15 @@ macro_rules! type_name_impl {
     ( $head:ty $(,$tail:ty)+ ) => {
         {
             let mut result = String::new();
+            let head = <$head>::type_name();
+            let mut any_user_defined = head.is_user_defined();
             result.push('(');
-            result.push_str(&<$head>::type_name().name());
+            result.push_str(head.name());
             $(
+                let tail = <$tail>::type_name();
+                any_user_defined |= tail.is_user_defined();
                 result.push(',');
-                result.push_str(&<$tail>::type_name().name());
+                result.push_str(tail.name());
             )+
             result.push(')');
 
@@ -120,6 +124,7 @@ macro_rules! type_name_impl {
             } else {
                 TypeName::internal2(&result)
             }
+            .into_composite(any_user_defined)
         }
     };
 }
@@ -308,7 +313,8 @@ impl<T: Value> Value for (T,) {
     }
 
     fn type_name() -> TypeName {
-        TypeName::internal(&format!("({},)", T::type_name().name()))
+        let inner = T::type_name();
+        TypeName::internal(&format!("({},)", inner.name())).into_composite(inner.is_user_defined())
     }
 }
 

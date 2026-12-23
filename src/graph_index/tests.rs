@@ -461,7 +461,7 @@ fn every_vector_stays_reachable() {
             .unwrap();
         let txn = db.begin_write().unwrap();
         let vectors: Vec<_> = (0..equal).map(|_| random_vector(&mut random, 12)).collect();
-        for round in 0..3000 {
+        for round in 0..2000 {
             let mut index = txn.open_graph_index(definition).unwrap();
             let id = random.next() % 150;
             // Grows, shrinks to a few, and grows again

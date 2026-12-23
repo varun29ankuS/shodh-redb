@@ -21,8 +21,8 @@ use crate::vector_ops::{
 /// A level is entered at this many nodes, the best ones of the level above.
 pub(super) const STARTS: usize = 4;
 
-/// The most nodes a search with a filter reads during the walk. Bounds its
-/// memory. Beyond it, all matching vectors are compared.
+/// The most nodes a search with a filter reads during the walk, unless `ef` is
+/// larger. Bounds its memory. Beyond it, all matching vectors are compared.
 pub(super) const MAX_FILTERED_READS: usize = 2048;
 
 /// A search with a filter reads all nodes that match, and of the others, which
@@ -434,9 +434,10 @@ impl Visitor for Results {
 /// vectors.
 struct Seen {
     estimate: f32,
+    /// Then `id` is not known.
+    is_start: bool,
     node: u64,
-    /// `None` for a node to start at
-    id: Option<u64>,
+    id: u64,
 }
 
 impl Ord for Seen {
@@ -532,8 +533,9 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
             if seen.insert(node) {
                 open.push(Reverse(Seen {
                     estimate: f32::MIN,
+                    is_start: true,
                     node,
-                    id: None,
+                    id: 0,
                 }));
             }
         }
@@ -550,8 +552,8 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
                 return Ok(true);
             }
             let mut is_match = false;
-            if let Some(id) = next.id {
-                is_match = self.filter.matches(self.source, id)?;
+            if !next.is_start {
+                is_match = self.filter.matches(self.source, next.id)?;
                 self.checked += 1;
                 self.matched += usize::from(is_match);
                 if !is_match {
@@ -580,10 +582,10 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
             };
             found_any = true;
             let record = self.shape.read(&bytes).map_err(corrupted)?;
-            match next.id {
-                None => is_match = self.filter.matches(self.source, record.id())?,
-                Some(id) if id == record.id() => {}
-                Some(_) => return Err(corrupted("a link has the id of another vector")),
+            if next.is_start {
+                is_match = self.filter.matches(self.source, record.id())?;
+            } else if next.id != record.id() {
+                return Err(corrupted("a link has the id of another vector"));
             }
             record.read_vector(&mut vector);
             let found = Found {
@@ -599,8 +601,9 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
                 if seen.insert(link.node) {
                     open.push(Reverse(Seen {
                         estimate: self.target.estimate(found.distance, &link),
+                        is_start: false,
                         node: link.node,
-                        id: Some(link.id),
+                        id: link.id,
                     }));
                 }
             }
@@ -751,8 +754,10 @@ pub(super) fn search(
     let ef = params.ef.unwrap_or(config.ef_search).clamp(1, MAX_EF) as usize;
     let ef = ef.max(k);
     // With a filter, the walk goes on until it has more than `k`, so that it also
-    // looks behind vectors that do not match.
-    let collect = if filter.is_none() { k } else { k + ef / 4 };
+    // looks behind vectors that do not match. The estimates are less exact for
+    // the dot product.
+    let margin = if by_dot_product { ef / 2 } else { ef / 4 };
+    let collect = if filter.is_none() { k } else { k + margin };
     // How far a walk has to go for vectors that are in the list, if they are
     // spread evenly. It costs less to compare all of a shorter list.
     let is_short = filter.allowed.as_ref().is_some_and(|allowed| {
@@ -766,8 +771,8 @@ pub(super) fn search(
         let first_level = u8::from(by_dot_product).min(config.top_level);
         let mut results = Results::new(collect, first_level > 0);
         let size = (k, ef);
-        let mut filtered =
-            FilteredWalk::new(source, config, &target, filter, size, MAX_FILTERED_READS);
+        let max_reads = MAX_FILTERED_READS.max(ef.saturating_mul(2));
+        let mut filtered = FilteredWalk::new(source, config, &target, filter, size, max_reads);
         let mut starts = descend(source, shape, config, &target, first_level)?;
         let mut is_complete = true;
         for level in (0..=first_level).rev() {

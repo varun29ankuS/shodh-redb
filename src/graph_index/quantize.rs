@@ -10,7 +10,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::vector_ops::{hamming_distance, sqrt_f32};
+use crate::vector_ops::hamming_distance;
 
 /// The `splitmix64` generator
 pub(super) struct Random(pub u64);
@@ -48,8 +48,17 @@ impl Rotation {
     pub(super) fn new(bits: usize, seed: u64) -> Self {
         let window = 1usize << bits.ilog2();
         let mut random = Random(seed);
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0 / sqrt_f32(window as f32);
+        // The inverse of the root of the window. Without computing a root, which is
+        // rounded differently without `std`: codes have to be the same on every
+        // device, because `verify` compares them.
+        let mut scale = if window.ilog2() % 2 == 1 {
+            core::f32::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        };
+        for _ in 0..window.ilog2() / 2 {
+            scale *= 0.5;
+        }
         Self {
             signs: (0..bits / 64 * ROUNDS).map(|_| random.next()).collect(),
             bits,
@@ -108,6 +117,10 @@ pub(super) struct Code {
 }
 
 /// Both arguments are rotated.
+///
+/// Uses only basic operations in a fixed order, not the functions for vectors, whose
+/// results depend on the processor: `verify` compares codes that another device may
+/// have made.
 pub(super) fn encode(from: &[f32], to: &[f32]) -> Code {
     let mut signs = vec![0u8; from.len() / 8];
     let mut length_sq = 0.0f32;

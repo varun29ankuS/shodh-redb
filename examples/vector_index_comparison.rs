@@ -5,12 +5,15 @@
 //! `metric` is `euclidean`, `cosine` or `dot`. `indexes` is `both`, `ivfpq`,
 //! `graph`, which also measures filters, or `churn`, which measures the graph
 //! index again after replacing its vectors. Prints recall@10, the ratio of true to found distances, queries
-//! per second, reads and writes. The counts of reads and writes do not depend on
+//! per second, reads and writes, and the most memory a search took. The counts of reads and writes do not depend on
 //! what else the computer does.
 
+#[path = "../tests/common/memory.rs"]
+mod memory;
 #[path = "../tests/common/vectors.rs"]
 mod vectors;
 
+use memory::peak_memory;
 use shodh_redb::backends::FileBackend;
 use shodh_redb::{
     BackendError, Builder, Database, DistanceMetric, GraphIndexDefinition, GraphSearchParams,
@@ -130,14 +133,15 @@ struct Setting<'a> {
 
 fn measure(path: &Path, data: &Data, truth: &[Vec<f32>], settings: &[Setting<'_>]) {
     println!(
-        "  {:<34} {:>9} {:>8} {:>8} {:>13} {:>13} {:>13}",
-        "", "recall@10", "ratio", "q/s", "4 MiB: q/s", "reads/query", "KiB/query"
+        "  {:<34} {:>9} {:>8} {:>8} {:>13} {:>13} {:>13} {:>13}",
+        "", "recall@10", "ratio", "q/s", "4 MiB: q/s", "reads/query", "KiB/query", "KiB memory"
     );
     for setting in settings {
         let mut recall = 0;
         let mut ratios = Vec::new();
         let mut speeds = Vec::new();
         let mut reads = (0, 0);
+        let mut memory = 0;
         for cache in [LARGE_CACHE, SMALL_CACHE] {
             let (db, counts) = open(path, cache);
             let txn = db.begin_read().unwrap();
@@ -152,7 +156,12 @@ fn measure(path: &Path, data: &Data, truth: &[Vec<f32>], settings: &[Setting<'_>
             let mut results = Vec::new();
             let start = Instant::now();
             for query in &data.queries {
-                results.push((setting.search)(&txn, query));
+                let (found, used) = peak_memory(|| (setting.search)(&txn, query));
+                results.push(found);
+                // With the large cache, all pages are in memory already.
+                if cache == LARGE_CACHE {
+                    memory = memory.max(used);
+                }
             }
             speeds.push(QUERIES as f64 / start.elapsed().as_secs_f64());
             reads = (
@@ -176,7 +185,7 @@ fn measure(path: &Path, data: &Data, truth: &[Vec<f32>], settings: &[Setting<'_>
             format!("{:.4}", ratios.iter().sum::<f64>() / ratios.len() as f64)
         };
         println!(
-            "  {:<34} {:>9.4} {:>8} {:>8.0} {:>13.0} {:>13.1} {:>13.0}",
+            "  {:<34} {:>9.4} {:>8} {:>8.0} {:>13.0} {:>13.1} {:>13.0} {:>13}",
             setting.name,
             recall as f64 / (K * QUERIES) as f64,
             ratio,
@@ -184,6 +193,7 @@ fn measure(path: &Path, data: &Data, truth: &[Vec<f32>], settings: &[Setting<'_>
             speeds[1],
             reads.0 as f64 / QUERIES as f64,
             reads.1 as f64 / 1024.0 / QUERIES as f64,
+            memory / 1024,
         );
     }
 }

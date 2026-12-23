@@ -18,6 +18,15 @@
   as integers, whose order is not that of their bytes. `drain_prefix` and
   `extract_prefix_if` remove such entries.
 * `get_many` returns the values of many keys at once, in the order of the keys.
+* **Vector indexes work without training.** `insert` and `search` no longer fail
+  with `IndexNotTrained`: the index compares the query with every vector until it
+  is trained. `Database::train_ivfpq_index` changes it to IVF-PQ in small steps
+  while others read and write, and continues after a crash.
+  `Database::ivfpq_training_due` says when that is worth it. Trained indexes and
+  their files stay as they are. Versions before 0.7 report an index that is not
+  or not completely trained as not trained. Calling `train` there removes its
+  vectors.
+* `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.
 * On storage of fixed capacity, space that was freed can be used at once.

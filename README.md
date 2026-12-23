@@ -137,10 +137,11 @@ Three quantization levels:
 | `ScalarQuantized<N>` | ~4x (u8) | Approximate L2 |
 | `BinaryQuantized<N>` | 32x (1-bit) | Hamming |
 
-For datasets beyond brute-force range, use the **IVF-PQ index** -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors.
+For anything that grows, use the **vector index**. It works from the first vector and searches exactly while it is small. When it has grown, `train_ivfpq_index` changes it to IVF-PQ -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors -- while others keep reading and writing.
 
 ```rust
-use shodh_redb::{DistanceMetric, IvfPqIndexDefinition, SearchParams};
+use shodh_redb::{DistanceMetric, IvfPqIndexDefinition, IvfPqTrainingOptions, SearchParams};
+use std::ops::ControlFlow;
 
 // 384 dimensions, 256 clusters, 48 bytes per vector
 const INDEX: IvfPqIndexDefinition =
@@ -150,10 +151,14 @@ const INDEX: IvfPqIndexDefinition =
 let wtxn = db.begin_write()?;
 {
     let mut index = wtxn.open_ivfpq_index(&INDEX)?;
-    index.train(samples.into_iter(), 25)?; // (id, vector) pairs
     index.insert(1, &embedding)?;
 }
 wtxn.commit()?;
+
+// Now and then, in a thread of the application
+if db.ivfpq_training_due(&INDEX)? {
+    db.train_ivfpq_index(&INDEX, &IvfPqTrainingOptions::default(), |_| ControlFlow::Continue(()))?;
+}
 
 let rtxn = db.begin_read()?;
 let index = rtxn.open_ivfpq_index(&INDEX)?;

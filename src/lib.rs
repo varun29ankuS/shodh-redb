@@ -125,8 +125,9 @@ pub use blob_store::{
 pub use cdc::{CdcConfig, CdcKey, CdcRecord, ChangeOp, ChangeStream};
 pub use composite::{BlobQueryProvider, CompositeQuery, ScoredBlob, SignalScores, SignalWeights};
 pub use ivfpq::{
-    Codebooks, IndexConfig, IvfPqIndex, IvfPqIndexDefinition, MetadataFilter, MetadataMap,
-    MetadataValue, ReadOnlyIvfPqIndex, SearchParams,
+    Codebooks, IndexConfig, IvfPqIndex, IvfPqIndexDefinition, IvfPqTrainingOptions,
+    IvfPqTrainingOutcome, IvfPqTrainingProgress, MetadataFilter, MetadataMap, MetadataValue,
+    ReadOnlyIvfPqIndex, SearchParams,
 };
 pub use merge::{
     BitwiseOr, BytesAppend, FloatAdd, FnMergeOperator, MergeOperator, NumericAdd, NumericMax,

@@ -49,7 +49,7 @@ pub struct IndexConfig {
     pub store_raw_vectors: bool,
     /// Default number of clusters to probe at search time.
     pub default_nprobe: u32,
-    /// Training state: 0 = untrained, 1 = trained.
+    /// 0 = never trained, 1 = trained, 2 and 3 = being converted.
     pub(crate) state: u8,
     /// Total number of vectors currently in the index.
     pub num_vectors: u64,
@@ -58,10 +58,24 @@ pub struct IndexConfig {
     pub format_version: u8,
 }
 
-/// Training state: index has not been trained yet.
+/// The index has not been trained. All vectors are in the `vectors` table, and
+/// searches compare the query with each of them.
 pub const STATE_UNTRAINED: u8 = 0;
-/// Training state: index is trained and ready for inserts/queries.
+/// All vectors are in the clusters. The `vectors` table has a copy of them if
+/// the index stores raw vectors, and is empty otherwise.
 pub const STATE_TRAINED: u8 = 1;
+/// The index is trained, but vectors from before are not in the clusters yet.
+///
+/// All vectors are in the `vectors` table. Those with an entry in the
+/// `assignments` table are also in a cluster and are found there, the others by
+/// comparing the query with them.
+///
+/// Versions before 0.7 refuse this state and the next, as they would miss
+/// vectors.
+pub const STATE_CONVERTING: u8 = 2;
+/// All vectors are in the clusters, but the `vectors` table of an index that
+/// does not store raw vectors still has rows, which mean nothing any more.
+pub const STATE_RELEASING: u8 = 3;
 
 /// Format version: legacy per-entry posting lists (deprecated).
 pub const FORMAT_V0_LEGACY: u8 = 0;
@@ -69,9 +83,38 @@ pub const FORMAT_V0_LEGACY: u8 = 0;
 pub const FORMAT_V1_BLOBS: u8 = 1;
 
 impl IndexConfig {
-    /// Returns the training state (0 = untrained, 1 = trained).
+    /// Returns the training state.
+    ///
+    /// - 0: not trained, searches are exact
+    /// - 1: trained
+    /// - 2, 3: trained, and
+    ///   [`Database::train_ivfpq_index`](crate::Database::train_ivfpq_index)
+    ///   has not finished. Everything works, but takes more time and space.
     pub fn state(&self) -> u8 {
         self.state
+    }
+
+    /// Whether there are centroids and codebooks.
+    pub(crate) fn has_model(&self) -> bool {
+        self.state != STATE_UNTRAINED
+    }
+
+    /// Whether some vectors may be only in the `vectors` table.
+    pub(crate) fn has_unassigned(&self) -> bool {
+        matches!(self.state, STATE_UNTRAINED | STATE_CONVERTING)
+    }
+
+    /// Whether a vector that is in a cluster needs a row in the `vectors` table.
+    pub(crate) fn keeps_vectors(&self) -> bool {
+        self.store_raw_vectors || self.state == STATE_CONVERTING
+    }
+
+    pub(crate) fn training_due(&self, exact_limit: u64) -> bool {
+        match self.state {
+            STATE_UNTRAINED => self.num_vectors >= exact_limit.max(1),
+            STATE_TRAINED => false,
+            _ => true,
+        }
     }
 
     /// Returns the dimensionality of each PQ sub-vector.
@@ -208,6 +251,27 @@ pub struct IvfPqIndexDefinition {
     metric: DistanceMetric,
     store_raw_vectors: bool,
     default_nprobe: u32,
+    exact_limit: u64,
+}
+
+/// Vectors per centroid and per codeword that are wanted for training. FAISS
+/// warns below 39.
+pub(crate) const TRAINING_POINTS: u64 = 40;
+
+/// Codewords of each sub-quantizer
+const CODEWORDS: u32 = 256;
+
+/// The number of vectors from which training is better than exact search.
+///
+/// See [`IvfPqIndexDefinition::with_exact_limit`].
+#[must_use]
+pub const fn default_exact_limit_for(num_clusters: u32) -> u64 {
+    let centroids = if num_clusters > CODEWORDS {
+        num_clusters
+    } else {
+        CODEWORDS
+    };
+    centroids as u64 * TRAINING_POINTS
 }
 
 /// Default number of clusters to probe, derived from the partition size.
@@ -268,7 +332,44 @@ impl IvfPqIndexDefinition {
             metric,
             store_raw_vectors: false,
             default_nprobe: default_nprobe_for(num_clusters),
+            exact_limit: default_exact_limit_for(num_clusters),
         }
+    }
+
+    /// Set the number of vectors from which training is
+    /// [due](crate::Database::ivfpq_training_due). Before that, searches are
+    /// exact.
+    ///
+    /// The default is 40 for each cluster, and at least 10240, because training
+    /// needs so many: 40 for each centroid, and for each of the 256 codewords.
+    ///
+    /// Measured with 384 dimensions, 256 clusters and re-ranking on a laptop
+    /// (i7-1355U) that was also doing other work, with all data in the cache:
+    ///
+    /// | vectors | exact | trained | recall@10 when trained with so many |
+    /// |---|---|---|---|
+    /// | 1000 | 0.7 ms | 2.9 ms | 0.67 |
+    /// | 5000 | 5.5 ms | 3.1 ms | 0.96 |
+    /// | 10000 | 11 ms | 3.2 ms | 1.00 |
+    /// | 50000 | 64 ms | 4.9 ms | 0.98 |
+    ///
+    /// So exact search takes about 1 ms for each 1.4 MB of vectors there. A
+    /// Raspberry Pi has not been measured. Expect several times as long, and much
+    /// longer if the vectors do not fit into its memory and come from an SD card.
+    /// Run the example `vector_index_growth` on the device, and set a limit if
+    /// exact search takes too long before the default is reached. That costs
+    /// recall, which stays as it was when the index was trained.
+    ///
+    /// The limit is not stored. 0 has the same effect as 1.
+    #[must_use]
+    pub const fn with_exact_limit(mut self, vectors: u64) -> Self {
+        self.exact_limit = vectors;
+        self
+    }
+
+    /// Returns the number of vectors from which training is due.
+    pub const fn exact_limit(&self) -> u64 {
+        self.exact_limit
     }
 
     /// Enable storage of full-precision vectors for re-ranking.

@@ -169,7 +169,9 @@ impl core::fmt::Debug for Codebooks {
 // ---------------------------------------------------------------------------
 
 /// Train one sub-quantizer: extract sub-vectors for position `m`, run k-means,
-/// return a flat `Vec<f32>` of exactly `256 * sub_dim` floats (padded if k < 256).
+/// return a flat `Vec<f32>` of exactly `256 * sub_dim` floats (padded if k < 256),
+/// or `None` as soon as `keep_going` says so.
+#[allow(clippy::too_many_arguments)]
 fn train_one_subvector(
     flat_vectors: &[f32],
     dim: usize,
@@ -178,18 +180,25 @@ fn train_one_subvector(
     sub_dim: usize,
     k: usize,
     max_iter: usize,
-) -> Vec<f32> {
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Option<Vec<f32>> {
     let mut sub_flat = Vec::with_capacity(n * sub_dim);
     for i in 0..n {
         let start = i * dim + m * sub_dim;
         sub_flat.extend_from_slice(&flat_vectors[start..start + sub_dim]);
     }
-    let centroids = kmeans::kmeans(&sub_flat, sub_dim, k, max_iter, DistanceMetric::EuclideanSq);
-    let mut result = centroids;
+    let mut result = kmeans::kmeans_while(
+        &sub_flat,
+        sub_dim,
+        k,
+        max_iter,
+        DistanceMetric::EuclideanSq,
+        keep_going,
+    )?;
     if k < 256 {
         result.resize(256 * sub_dim, 0.0);
     }
-    result
+    Some(result)
 }
 
 /// Parallel sub-vector training using `std::thread::scope`.
@@ -208,7 +217,10 @@ fn train_subvectors(
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..num_subvectors)
             .map(|m| {
-                s.spawn(move || train_one_subvector(flat_vectors, dim, n, m, sub_dim, k, max_iter))
+                s.spawn(move || {
+                    train_one_subvector(flat_vectors, dim, n, m, sub_dim, k, max_iter, &mut || true)
+                        .unwrap_or_default()
+                })
             })
             .collect();
         for handle in handles {
@@ -238,12 +250,38 @@ fn train_subvectors(
     k: usize,
     max_iter: usize,
 ) -> crate::Result<Vec<f32>> {
+    Ok(train_subvectors_here(
+        flat_vectors,
+        dim,
+        n,
+        num_subvectors,
+        sub_dim,
+        k,
+        max_iter,
+        &mut || true,
+    )
+    .unwrap_or_default())
+}
+
+/// Train one sub-vector after the other in the thread of the caller. Returns
+/// `None` as soon as `keep_going` says so.
+#[allow(clippy::too_many_arguments)]
+fn train_subvectors_here(
+    flat_vectors: &[f32],
+    dim: usize,
+    n: usize,
+    num_subvectors: usize,
+    sub_dim: usize,
+    k: usize,
+    max_iter: usize,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Option<Vec<f32>> {
     let mut all_data = Vec::with_capacity(num_subvectors * 256 * sub_dim);
     for m in 0..num_subvectors {
-        let chunk = train_one_subvector(flat_vectors, dim, n, m, sub_dim, k, max_iter);
+        let chunk = train_one_subvector(flat_vectors, dim, n, m, sub_dim, k, max_iter, keep_going)?;
         all_data.extend_from_slice(&chunk);
     }
-    Ok(all_data)
+    Some(all_data)
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +319,41 @@ pub fn train_codebooks(
         num_subvectors,
         sub_dim,
     })
+}
+
+/// [`train_codebooks`] without starting threads. The result is the same.
+///
+/// Returns `None` as soon as `keep_going`, which is asked at least once per
+/// iteration, says so.
+pub(crate) fn train_codebooks_here(
+    flat_vectors: &[f32],
+    dim: usize,
+    num_subvectors: usize,
+    max_iter: usize,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> crate::Result<Option<Codebooks>> {
+    if dim == 0 || num_subvectors == 0 || dim % num_subvectors != 0 {
+        return Err(crate::StorageError::invalid_index_config(
+            "PQ training: dim must be non-zero and divisible by num_subvectors",
+        ));
+    }
+    let n = flat_vectors.len() / dim;
+    let sub_dim = dim / num_subvectors;
+    Ok(train_subvectors_here(
+        flat_vectors,
+        dim,
+        n,
+        num_subvectors,
+        sub_dim,
+        256usize.min(n),
+        max_iter,
+        keep_going,
+    )
+    .map(|data| Codebooks {
+        data,
+        num_subvectors,
+        sub_dim,
+    }))
 }
 
 // ---------------------------------------------------------------------------

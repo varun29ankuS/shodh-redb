@@ -397,15 +397,18 @@ fn multiple_indices_same_database() {
 }
 
 #[test]
-fn untrained_index_errors_on_insert() {
+fn untrained_index_accepts_and_finds_vectors() {
     let tmpfile = create_tempfile();
     let db = Database::create(tmpfile.path()).unwrap();
 
     let write_txn = db.begin_write().unwrap();
     let mut idx = write_txn.open_ivfpq_index(&INDEX_8D).unwrap();
 
-    let result = idx.insert(1, &[1.0; 8]);
-    assert!(result.is_err(), "insert on untrained index should error");
+    idx.insert(1, &[1.0; 8]).unwrap();
+    let found = idx.search(&[1.0; 8], &SearchParams::top_k(5)).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].key, 1);
+    assert_eq!(found[0].distance, 0.0);
 }
 
 #[test]

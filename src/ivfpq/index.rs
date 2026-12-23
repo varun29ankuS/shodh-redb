@@ -14,13 +14,16 @@ use crate::observer::DatabaseObserver;
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
 use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
+use crate::tree_store::hash64_with_seed;
 use crate::vector_ops::{DistanceMetric, Neighbor, dot_product, l2_normalize};
 
 use super::adc::{IntAdcTable, uses_query_residual};
 use super::cluster_blob::{BlobRemoval, ClusterBlobRef, merge_into_blob, remove_from_blob};
 use super::config::{
-    FORMAT_V0_LEGACY, IndexConfig, IvfPqIndexDefinition, STATE_TRAINED, SearchParams,
+    FORMAT_V0_LEGACY, FORMAT_V1_BLOBS, IndexConfig, IvfPqIndexDefinition, STATE_CONVERTING,
+    STATE_RELEASING, STATE_TRAINED, SearchParams,
 };
+use super::exact;
 use super::kmeans;
 use super::metadata::{MetadataMap, passes_filter};
 
@@ -67,7 +70,7 @@ pub enum TrainProgress {
 // Table name helpers
 // ---------------------------------------------------------------------------
 
-fn meta_name(name: &str) -> String {
+pub(super) fn meta_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:meta")
 }
 fn centroids_name(name: &str) -> String {
@@ -76,17 +79,133 @@ fn centroids_name(name: &str) -> String {
 fn codebooks_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:codebooks")
 }
-fn clusters_name(name: &str) -> String {
+pub(super) fn clusters_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:clusters")
 }
-fn vectors_name(name: &str) -> String {
+pub(super) fn vectors_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:vectors")
 }
-fn assignments_name(name: &str) -> String {
+pub(super) fn assignments_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:assignments")
 }
 fn vector_meta_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:vector_meta")
+}
+
+/// The row of the meta table that identifies the centroids and codebooks while
+/// vectors are moved into the clusters. The settings are in the row "config".
+pub(super) const MODEL_KEY: &str = "model";
+
+pub(super) fn decode_model_id(name: &str, bytes: &[u8]) -> crate::Result<u64> {
+    bytes.try_into().map(u64::from_le_bytes).map_err(|_| {
+        StorageError::Corrupted(alloc::format!(
+            "IVF-PQ '{name}': model id has {} bytes",
+            bytes.len(),
+        ))
+    })
+}
+
+/// What training finds out.
+#[derive(Clone)]
+pub(super) struct Model {
+    /// `dim` numbers for each cluster
+    pub(super) centroids: Vec<f32>,
+    pub(super) codebooks: Codebooks,
+}
+
+impl Model {
+    /// Train on the vectors in `flat`, which are normalized if the metric
+    /// needs it. Returns `None` as soon as `keep_going` says so.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fit(
+        name: &str,
+        config: &IndexConfig,
+        num_clusters: u32,
+        mut flat: Vec<f32>,
+        max_iter: usize,
+        may_start_threads: bool,
+        event: &mut dyn FnMut(&TrainProgress),
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> crate::Result<Option<Self>> {
+        let dim = config.dim as usize;
+        let num_clusters = num_clusters as usize;
+        let num_subvectors = config.num_subvectors as usize;
+        let metric = config.metric;
+        let n = flat.len() / dim;
+        if n == 0 {
+            return Err(StorageError::invalid_index_config(alloc::format!(
+                "IVF-PQ '{name}': no training vectors provided",
+            )));
+        }
+
+        event(&TrainProgress::TrainingCentroids {
+            num_clusters,
+            num_vectors: n,
+        });
+        warn_if_undertrained(name, num_clusters, n);
+        let Some(centroids) =
+            kmeans::kmeans_while(&flat, dim, num_clusters, max_iter, metric, keep_going)
+        else {
+            return Ok(None);
+        };
+        // Relabel so spatially adjacent centroids get adjacent cluster IDs.
+        // Cluster blobs are keyed by ID in a B-tree, so this turns the
+        // `nprobe` reads of a search into a near-sequential run instead of
+        // scattered lookups. Done before any assignment, so it cannot affect
+        // which clusters a query probes -- recall is unchanged.
+        let centroids = kmeans::reorder_centroids_for_locality(&centroids, dim, metric);
+
+        // Replace the vectors by their residuals (vector - assigned centroid).
+        // Residual encoding is the standard Faiss IVFADC approach: PQ codebooks
+        // learn to quantize the *offset from the centroid* rather than the raw
+        // vector. This concentrates PQ precision on the intra-cluster
+        // structure, dramatically improving recall.
+        event(&TrainProgress::ComputingResiduals { num_vectors: n });
+        for vector in flat.chunks_exact_mut(dim) {
+            subtract_centroid(vector, &centroids, metric);
+        }
+        if !keep_going() {
+            return Ok(None);
+        }
+
+        event(&TrainProgress::TrainingCodebooks { num_subvectors });
+        let codebooks = if may_start_threads {
+            pq::train_codebooks(&flat, dim, num_subvectors, max_iter, metric)?
+        } else {
+            let trained =
+                pq::train_codebooks_here(&flat, dim, num_subvectors, max_iter, keep_going)?;
+            let Some(codebooks) = trained else {
+                return Ok(None);
+            };
+            codebooks
+        };
+        Ok(Some(Self {
+            centroids,
+            codebooks,
+        }))
+    }
+
+    /// Different for different centroids or codebooks.
+    pub(super) fn id(&self) -> u64 {
+        let seed = hash64_with_seed(&f32_slice_to_le_bytes(&self.centroids), 0);
+        hash64_with_seed(&f32_slice_to_le_bytes(&self.codebooks.data), seed)
+    }
+}
+
+/// Subtract the nearest centroid from the vector, and return its number.
+pub(super) fn subtract_centroid(
+    vector: &mut [f32],
+    centroids: &[f32],
+    metric: DistanceMetric,
+) -> u32 {
+    let dim = vector.len();
+    let (cluster, _) =
+        kmeans::assign_nearest(vector, centroids, dim, centroids.len() / dim, metric);
+    let start = cluster as usize * dim;
+    for (v, c) in vector.iter_mut().zip(&centroids[start..start + dim]) {
+        *v -= c;
+    }
+    cluster
 }
 
 /// Minimum training points per IVF centroid before the partition stops being
@@ -232,6 +351,12 @@ fn validate_config(config: &IndexConfig) -> crate::Result<()> {
             u16::MAX,
         )));
     }
+    if config.state > STATE_RELEASING {
+        return Err(StorageError::Corrupted(alloc::format!(
+            "IVF-PQ: unknown state {}",
+            config.state,
+        )));
+    }
     Ok(())
 }
 
@@ -266,12 +391,13 @@ fn read_codebook(
 /// automatically when the index handle is dropped. You can also call
 /// [`flush`](Self::flush) to persist explicitly at any point.
 pub struct IvfPqIndex<'txn, T: StorageWrite> {
-    txn: &'txn T,
+    pub(super) txn: &'txn T,
     pub(crate) config: IndexConfig,
-    name: String,
+    pub(super) name: String,
     /// The cluster count from the original definition, before any clamping.
     /// Used by re-training to restore the user's requested cluster count.
     requested_num_clusters: u32,
+    exact_limit: u64,
     centroids: Option<Vec<f32>>,
     codebooks: Option<Codebooks>,
     /// Tracks whether config has been modified since last persist.
@@ -330,6 +456,11 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             let _ = txn.open_storage_table(TableDefinition::<u64, &[u8]>::new_internal(&vn))?;
             let an = assignments_name(&name);
             let _ = txn.open_storage_table(TableDefinition::<u64, u32>::new_internal(&an))?;
+            // For searches with a filter before there is any metadata
+            if config.state != STATE_TRAINED {
+                let vm = vector_meta_name(&name);
+                let _ = txn.open_storage_table(TableDefinition::<u64, &[u8]>::new_internal(&vm))?;
+            }
         }
 
         let requested_num_clusters = definition.num_clusters();
@@ -339,6 +470,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             config,
             name,
             requested_num_clusters,
+            exact_limit: definition.exact_limit(),
             centroids: None,
             codebooks: None,
             config_dirty: false,
@@ -383,6 +515,15 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     /// [`IndexConfig::num_clusters`]), but a warning is logged whenever the
     /// ratio is below that threshold and the `logging` feature is enabled.
     ///
+    /// Training is optional: without it, searches are exact, and take longer the
+    /// more vectors there are. This function does all its work in the write
+    /// transaction, which other writers wait for. To train an index in use, call
+    /// [`Database::train_ivfpq_index`](crate::Database::train_ivfpq_index)
+    /// instead.
+    ///
+    /// The vectors of an index that was never trained stay in it. They are
+    /// searched exactly until `Database::train_ivfpq_index` has moved them.
+    ///
     /// Re-training is supported: calling `train()` again replaces the centroids
     /// and codebooks, and **clears all existing postings, assignments, and raw
     /// vectors**. You must re-insert all vectors after re-training.
@@ -390,123 +531,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     where
         I: Iterator<Item = (u64, Vec<f32>)>,
     {
-        validate_config(&self.config)?;
-        let dim = self.config.dim as usize;
-        // Always use the definition's requested cluster count so re-training
-        // doesn't get stuck at a previously clamped value.
-        let num_clusters = self.requested_num_clusters as usize;
-        let num_subvectors = self.config.num_subvectors as usize;
-
-        let mut flat: Vec<f32> = Vec::new();
-        for (_id, mut vec) in training_vectors {
-            if vec.len() != dim {
-                return Err(StorageError::dimension_mismatch(&self.name, dim, vec.len()));
-            }
-            // Before normalizing, not after: `l2_normalize` computes a norm by
-            // summing squares, which overflows on the same inputs.
-            validate_finite(&vec, &self.name)?;
-            if self.config.metric == DistanceMetric::Cosine {
-                l2_normalize(&mut vec);
-            }
-            flat.extend_from_slice(&vec);
-        }
-
-        let n = flat.len() / dim;
-        if n == 0 {
-            return Err(StorageError::invalid_index_config(alloc::format!(
-                "IVF-PQ '{}': no training vectors provided",
-                self.name,
-            )));
-        }
-
-        // 1. Train IVF centroids.
-        warn_if_undertrained(&self.name, num_clusters, n);
-        let centroid_data = kmeans::kmeans(&flat, dim, num_clusters, max_iter, self.config.metric);
-        // Relabel so spatially adjacent centroids get adjacent cluster IDs.
-        // Cluster blobs are keyed by ID in a B-tree, so this turns the
-        // `nprobe` reads of a search into a near-sequential run instead of
-        // scattered lookups. Done before any assignment, so it cannot affect
-        // which clusters a query probes -- recall is unchanged.
-        let centroid_data =
-            kmeans::reorder_centroids_for_locality(&centroid_data, dim, self.config.metric);
-
-        // kmeans clamps k to min(requested, n). Update config to reflect the
-        // actual number of centroids so that subsequent opens don't try to
-        // read centroids that were never persisted.
-        let actual_k = centroid_data.len() / dim;
-        let old_k = self.config.num_clusters as usize;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            self.config.num_clusters = actual_k as u32;
-        }
-
-        // 2. Compute residuals (vector - assigned centroid) for PQ training.
-        //    Residual encoding is the standard Faiss IVFADC approach: PQ
-        //    codebooks learn to quantize the *offset from the centroid* rather
-        //    than the raw vector. This concentrates PQ precision on the
-        //    intra-cluster structure, dramatically improving recall.
-        let mut residuals = Vec::with_capacity(flat.len());
-        for i in 0..n {
-            let vec_slice = &flat[i * dim..(i + 1) * dim];
-            let (cid, _) = kmeans::assign_nearest(
-                vec_slice,
-                &centroid_data,
-                dim,
-                actual_k,
-                self.config.metric,
-            );
-            let c_offset = cid as usize * dim;
-            for d in 0..dim {
-                residuals.push(vec_slice[d] - centroid_data[c_offset + d]);
-            }
-        }
-
-        // 3. Train PQ codebooks on residuals.
-        let codebooks_trained = pq::train_codebooks(
-            &residuals,
-            dim,
-            num_subvectors,
-            max_iter,
-            self.config.metric,
-        )?;
-
-        // 4. Clear stale data from a previous training cycle.
-        self.clear_stale_training_data(old_k, actual_k)?;
-
-        // 5. Persist new centroids.
-        {
-            let tn = centroids_name(&self.name);
-            let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
-            let mut table = self.txn.open_storage_table(def)?;
-            for c in 0..actual_k {
-                let bytes = f32_slice_to_le_bytes(&centroid_data[c * dim..(c + 1) * dim]);
-                #[allow(clippy::cast_possible_truncation)]
-                table.st_insert(&(c as u32), &bytes.as_slice())?;
-            }
-        }
-
-        // 6. Persist PQ codebooks.
-        {
-            let tn = codebooks_name(&self.name);
-            let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
-            let mut table = self.txn.open_storage_table(def)?;
-            for m in 0..num_subvectors {
-                let bytes = codebooks_trained.serialize_codebook(m);
-                #[allow(clippy::cast_possible_truncation)]
-                table.st_insert(&(m as u32), &bytes.as_slice())?;
-            }
-        }
-
-        // 7. Update config -- persist immediately since training is a major event.
-        self.config.state = STATE_TRAINED;
-        self.config.num_vectors = 0;
-        self.persist_config_inner()?;
-        self.config_dirty = false;
-
-        self.centroids = Some(centroid_data);
-        self.codebooks = Some(codebooks_trained);
-
-        Ok(())
+        self.train_inner(training_vectors, max_iter, &mut |_| {})
     }
 
     /// Train the IVF-PQ index with a progress callback.
@@ -524,13 +549,26 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         I: Iterator<Item = (u64, Vec<f32>)>,
         F: Fn(&TrainProgress),
     {
+        let observer = self.observer.clone();
+        let name = self.name.clone();
+        self.train_inner(training_vectors, max_iter, &mut |event| {
+            progress(event);
+            observer.on_train_progress(&name, event);
+        })
+    }
+
+    fn train_inner<I>(
+        &mut self,
+        training_vectors: I,
+        max_iter: usize,
+        event: &mut dyn FnMut(&TrainProgress),
+    ) -> crate::Result<()>
+    where
+        I: Iterator<Item = (u64, Vec<f32>)>,
+    {
         validate_config(&self.config)?;
         let dim = self.config.dim as usize;
-        let num_clusters = self.requested_num_clusters as usize;
-        let num_subvectors = self.config.num_subvectors as usize;
-
         let mut flat: Vec<f32> = Vec::new();
-        let mut count = 0usize;
         for (_id, mut vec) in training_vectors {
             if vec.len() != dim {
                 return Err(StorageError::dimension_mismatch(&self.name, dim, vec.len()));
@@ -542,121 +580,112 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 l2_normalize(&mut vec);
             }
             flat.extend_from_slice(&vec);
-            count += 1;
         }
-        let p = TrainProgress::CollectingVectors { count };
-        progress(&p);
-        self.observer.on_train_progress(&self.name, &p);
+        event(&TrainProgress::CollectingVectors {
+            count: flat.len() / dim,
+        });
 
-        let n = flat.len() / dim;
-        if n == 0 {
-            return Err(StorageError::invalid_index_config(alloc::format!(
-                "IVF-PQ '{}': no training vectors provided",
-                self.name,
-            )));
-        }
-
-        let p = TrainProgress::TrainingCentroids {
-            num_clusters,
-            num_vectors: n,
-        };
-        progress(&p);
-        self.observer.on_train_progress(&self.name, &p);
-        warn_if_undertrained(&self.name, num_clusters, n);
-        let centroid_data = kmeans::kmeans(&flat, dim, num_clusters, max_iter, self.config.metric);
-        // See train(): locality relabelling, recall-neutral.
-        let centroid_data =
-            kmeans::reorder_centroids_for_locality(&centroid_data, dim, self.config.metric);
-
-        let actual_k = centroid_data.len() / dim;
-        let old_k = self.config.num_clusters as usize;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            self.config.num_clusters = actual_k as u32;
-        }
-
-        let p = TrainProgress::ComputingResiduals { num_vectors: n };
-        progress(&p);
-        self.observer.on_train_progress(&self.name, &p);
-        let mut residuals = Vec::with_capacity(flat.len());
-        for i in 0..n {
-            let vec_slice = &flat[i * dim..(i + 1) * dim];
-            let (cid, _) = kmeans::assign_nearest(
-                vec_slice,
-                &centroid_data,
-                dim,
-                actual_k,
-                self.config.metric,
-            );
-            let c_offset = cid as usize * dim;
-            for d in 0..dim {
-                residuals.push(vec_slice[d] - centroid_data[c_offset + d]);
-            }
-        }
-
-        let p = TrainProgress::TrainingCodebooks { num_subvectors };
-        progress(&p);
-        self.observer.on_train_progress(&self.name, &p);
-        let codebooks_trained = pq::train_codebooks(
-            &residuals,
-            dim,
-            num_subvectors,
+        // Always use the definition's requested cluster count so re-training
+        // doesn't get stuck at a previously clamped value.
+        let Some(model) = Model::fit(
+            &self.name,
+            &self.config,
+            self.requested_num_clusters,
+            flat,
             max_iter,
-            self.config.metric,
-        )?;
+            true,
+            event,
+            &mut || true,
+        )?
+        else {
+            return Ok(());
+        };
 
-        self.clear_stale_training_data(old_k, actual_k)?;
+        event(&TrainProgress::Persisting);
+        self.install(model)?;
+        event(&TrainProgress::Done);
+        Ok(())
+    }
 
-        let p = TrainProgress::Persisting;
-        progress(&p);
-        self.observer.on_train_progress(&self.name, &p);
+    /// Use new centroids and codebooks.
+    ///
+    /// Vectors of an index that was never trained stay, and are found by
+    /// comparing the query with them until they have been moved into the
+    /// clusters. In a trained index the clusters mean nothing without the old
+    /// centroids, so all vectors are removed.
+    pub(super) fn install(&mut self, model: Model) -> crate::Result<()> {
+        let dim = self.config.dim as usize;
+        let keep = !self.config.has_model() && self.config.num_vectors > 0;
+        let old_k = self.config.num_clusters;
+        // k-means makes at most as many clusters as there were vectors. Update
+        // the config to the actual number of centroids so that subsequent opens
+        // don't try to read centroids that were never persisted.
+        #[allow(clippy::cast_possible_truncation)]
+        let new_k = (model.centroids.len() / dim) as u32;
+
+        self.clear_stale_training_data(old_k as usize, new_k as usize, keep)?;
+
         {
             let tn = centroids_name(&self.name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let mut table = self.txn.open_storage_table(def)?;
-            for c in 0..actual_k {
-                let bytes = f32_slice_to_le_bytes(&centroid_data[c * dim..(c + 1) * dim]);
-                #[allow(clippy::cast_possible_truncation)]
-                table.st_insert(&(c as u32), &bytes.as_slice())?;
+            for (c, centroid) in (0..new_k).zip(model.centroids.chunks_exact(dim)) {
+                table.st_insert(&c, &f32_slice_to_le_bytes(centroid).as_slice())?;
             }
         }
-
         {
             let tn = codebooks_name(&self.name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let mut table = self.txn.open_storage_table(def)?;
-            for m in 0..num_subvectors {
-                let bytes = codebooks_trained.serialize_codebook(m);
-                #[allow(clippy::cast_possible_truncation)]
-                table.st_insert(&(m as u32), &bytes.as_slice())?;
+            for m in 0..self.config.num_subvectors {
+                let bytes = model.codebooks.serialize_codebook(m as usize);
+                table.st_insert(&m, &bytes.as_slice())?;
+            }
+        }
+        {
+            let tn = meta_name(&self.name);
+            let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
+            let mut table = self.txn.open_storage_table(def)?;
+            if keep {
+                table.st_insert(&MODEL_KEY, &model.id().to_le_bytes().as_slice())?;
+            } else {
+                table.st_remove(&MODEL_KEY)?;
             }
         }
 
-        self.config.state = STATE_TRAINED;
-        self.config.num_vectors = 0;
+        self.config.num_clusters = new_k;
+        self.config.format_version = FORMAT_V1_BLOBS;
+        if keep {
+            self.config.state = STATE_CONVERTING;
+        } else {
+            self.config.state = STATE_TRAINED;
+            self.config.num_vectors = 0;
+        }
+        // Persist immediately since training is a major event.
         self.persist_config_inner()?;
         self.config_dirty = false;
 
-        self.centroids = Some(centroid_data);
-        self.codebooks = Some(codebooks_trained);
-
-        let p = TrainProgress::Done;
-        progress(&p);
-        self.observer.on_train_progress(&self.name, &p);
+        self.centroids = Some(model.centroids);
+        self.codebooks = Some(model.codebooks);
         Ok(())
+    }
+
+    /// Whether [`Database::train_ivfpq_index`](crate::Database::train_ivfpq_index)
+    /// has something to do. See [`IvfPqIndexDefinition::with_exact_limit`].
+    pub fn training_due(&self) -> bool {
+        self.config.training_due(self.exact_limit)
     }
 
     // -----------------------------------------------------------------------
     // Insert / Remove
     // -----------------------------------------------------------------------
 
-    /// Insert a vector into the index. Index must be trained first.
+    /// Insert a vector into the index.
     ///
     /// If `vector_id` already exists, the old entry is replaced (upsert semantics).
     /// Returns an error if the vector contains NaN or Inf values.
     #[allow(clippy::cast_possible_truncation)]
     pub fn insert(&mut self, vector_id: u64, vector: &[f32]) -> crate::Result<()> {
-        self.ensure_trained()?;
         let dim = self.config.dim as usize;
         if vector.len() != dim {
             return Err(StorageError::dimension_mismatch(
@@ -674,6 +703,14 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         } else {
             vector
         };
+
+        if !self.config.has_model() {
+            if !self.put_vector(vector_id, vec_ref)? {
+                self.config.num_vectors = self.config.num_vectors.saturating_add(1);
+                self.config_dirty = true;
+            }
+            return Ok(());
+        }
 
         let centroids = self.load_centroids()?;
 
@@ -730,12 +767,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
 
         // Store raw vector separately for reranking.
-        if self.config.store_raw_vectors {
-            let raw_bytes = f32_slice_to_le_bytes(vec_ref);
-            let vn = vectors_name(&self.name);
-            let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
-            let mut vt = self.txn.open_storage_table(vdef)?;
-            vt.st_insert(&vector_id, &raw_bytes.as_slice())?;
+        let mut existed = old_cluster.is_some();
+        if self.config.keeps_vectors() {
+            existed |= self.put_vector(vector_id, vec_ref)?;
         }
 
         // Update assignment.
@@ -746,7 +780,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             table.st_insert(&vector_id, &cluster_id)?;
         }
 
-        if old_cluster.is_none() {
+        if !existed {
             self.config.num_vectors = self.config.num_vectors.saturating_add(1);
             self.config_dirty = true;
         }
@@ -769,12 +803,14 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     where
         I: Iterator<Item = (u64, Vec<f32>)>,
     {
-        self.ensure_trained()?;
+        if !self.config.has_model() {
+            return self.put_vectors(vectors);
+        }
         let dim = self.config.dim as usize;
         let centroids = self.load_centroids()?;
         let num_clusters = self.config.num_clusters as usize;
         let metric = self.config.metric;
-        let store_raw = self.config.store_raw_vectors;
+        let store_raw = self.config.keeps_vectors();
         let pq_len = self.config.num_subvectors as u16;
 
         let codebooks = self.load_codebooks()?;
@@ -836,7 +872,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         // Track old cluster assignments for upsert cleanup.
         let mut old_assignments: Vec<(u64, u32)> = Vec::new();
-        let mut new_count = 0u64;
+        let mut new_ids: Vec<u64> = Vec::new();
 
         for EncodedVector {
             vector_id,
@@ -856,7 +892,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                     old_assignments.push((vector_id, old_cid));
                 }
             } else {
-                new_count += 1;
+                new_ids.push(vector_id);
             }
 
             at.st_insert(&vector_id, &cluster_id)?;
@@ -895,11 +931,20 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
 
-        // Phase 5: Write raw vectors to separate table.
+        // Phase 5: Write raw vectors to separate table. While converting, a
+        // vector without an assignment may have been there already.
+        let mut new_count = new_ids.len() as u64;
         if !raw_vectors.is_empty() {
             let vn = vectors_name(&self.name);
             let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
             let mut vt = self.txn.open_storage_table(vdef)?;
+            if self.config.has_unassigned() {
+                for vid in &new_ids {
+                    if vt.st_get(vid)?.is_some() {
+                        new_count -= 1;
+                    }
+                }
+            }
             for (vid, raw) in &raw_vectors {
                 vt.st_insert(vid, &raw.as_slice())?;
             }
@@ -919,21 +964,25 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             let tn = assignments_name(&self.name);
             let def = TableDefinition::<u64, u32>::new_internal(&tn);
             let mut table = self.txn.open_storage_table(def)?;
-            match table.st_remove(&vector_id)? {
-                Some(guard) => guard.value(),
-                None => return Ok(false),
-            }
+            table.st_remove(&vector_id)?.map(|guard| guard.value())
         };
 
-        let pq_len = self.config.num_subvectors as u16;
-        self.remove_from_cluster_blob(cluster_id, vector_id, pq_len)?;
+        if let Some(cluster_id) = cluster_id {
+            let pq_len = self.config.num_subvectors as u16;
+            self.remove_from_cluster_blob(cluster_id, vector_id, pq_len)?;
+        } else if !self.config.has_unassigned() {
+            return Ok(false);
+        }
 
         // Remove raw vector if stored.
-        if self.config.store_raw_vectors {
+        if self.config.store_raw_vectors || self.config.state != STATE_TRAINED {
             let vn = vectors_name(&self.name);
             let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
             let mut vt = self.txn.open_storage_table(vdef)?;
-            vt.st_remove(&vector_id)?;
+            let existed = vt.st_remove(&vector_id)?.is_some();
+            if !existed && cluster_id.is_none() {
+                return Ok(false);
+            }
         }
 
         self.config.num_vectors = self.config.num_vectors.saturating_sub(1);
@@ -984,7 +1033,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         query: &[f32],
         params: &SearchParams,
     ) -> crate::Result<Vec<Neighbor<u64>>> {
-        self.ensure_trained()?;
         self.flush()?;
         let dim = self.config.dim as usize;
         if query.len() != dim {
@@ -996,9 +1044,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
         validate_finite(query, &self.name)?;
 
-        let centroids = self.load_centroids()?;
-        let codebooks = self.load_codebooks()?;
-
         let query_owned;
         let q = if self.config.metric == DistanceMetric::Cosine {
             if crate::vector_ops::l2_norm(query) == 0.0 {
@@ -1009,6 +1054,22 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         } else {
             query
         };
+
+        let exact = if self.config.has_unassigned() {
+            exact_search_write(self.txn, q, &self.name, &self.config, params)?
+        } else {
+            Vec::new()
+        };
+        if !self.config.has_model() {
+            #[cfg(feature = "metrics")]
+            self.db_metrics
+                .vector_searches
+                .fetch_add(1, portable_atomic::Ordering::Relaxed);
+            return Ok(exact);
+        }
+
+        let centroids = self.load_centroids()?;
+        let codebooks = self.load_codebooks()?;
 
         let nprobe = (params.nprobe).max(1).min(self.config.num_clusters) as usize;
         let probes = kmeans::nearest_clusters(
@@ -1132,24 +1193,77 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             .vector_searches
             .fetch_add(1, portable_atomic::Ordering::Relaxed);
 
-        if want_rerank {
+        let found = if want_rerank {
             let sorted = heap.into_sorted();
-            rerank_from_vectors_table_write(self.txn, q, &sorted, &self.name, dim, metric, params.k)
+            rerank_from_vectors_table_write(
+                self.txn, q, &sorted, &self.name, dim, metric, params.k,
+            )?
         } else {
-            Ok(heap.into_sorted().into_iter().take(params.k).collect())
-        }
+            heap.into_sorted().into_iter().take(params.k).collect()
+        };
+        Ok(exact::merge(found, exact, params.k))
     }
 
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
 
+    /// Store a prepared vector in the `vectors` table. Returns whether the id
+    /// was there already.
+    fn put_vector(&self, vector_id: u64, vector: &[f32]) -> crate::Result<bool> {
+        let vn = vectors_name(&self.name);
+        let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
+        let mut vt = self.txn.open_storage_table(vdef)?;
+        let bytes = f32_slice_to_le_bytes(vector);
+        Ok(vt.st_insert(&vector_id, &bytes.as_slice())?.is_some())
+    }
+
+    /// [`insert_batch`](Self::insert_batch) of an index that was never trained.
+    fn put_vectors<I>(&mut self, vectors: I) -> crate::Result<u64>
+    where
+        I: Iterator<Item = (u64, Vec<f32>)>,
+    {
+        let dim = self.config.dim as usize;
+        let mut prepared: Vec<(u64, Vec<f32>)> = Vec::new();
+        for (vector_id, mut vec) in vectors {
+            if vec.len() != dim {
+                return Err(StorageError::dimension_mismatch(&self.name, dim, vec.len()));
+            }
+            validate_finite(&vec, &self.name)?;
+            if self.config.metric == DistanceMetric::Cosine {
+                l2_normalize(&mut vec);
+            }
+            prepared.push((vector_id, vec));
+        }
+
+        let vn = vectors_name(&self.name);
+        let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
+        let mut vt = self.txn.open_storage_table(vdef)?;
+        let mut new_count = 0u64;
+        for (vector_id, vec) in prepared {
+            let bytes = f32_slice_to_le_bytes(&vec);
+            if vt.st_insert(&vector_id, &bytes.as_slice())?.is_none() {
+                new_count += 1;
+            }
+        }
+        if new_count > 0 {
+            self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
+            self.config_dirty = true;
+        }
+        Ok(new_count)
+    }
+
     /// Remove stale data from a previous training cycle.
     ///
     /// Deletes orphaned centroid rows (indices `new_k..old_k`) and clears all
     /// cluster blobs and assignments -- they reference cluster IDs from
     /// the previous centroid set and are invalid after re-training.
-    fn clear_stale_training_data(&self, old_k: usize, new_k: usize) -> crate::Result<()> {
+    fn clear_stale_training_data(
+        &self,
+        old_k: usize,
+        new_k: usize,
+        keep_vectors: bool,
+    ) -> crate::Result<()> {
         if old_k > new_k {
             let tn = centroids_name(&self.name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
@@ -1169,7 +1283,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
 
         // Clear all raw vectors.
-        {
+        if !keep_vectors {
             let vn = vectors_name(&self.name);
             let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
             let mut vt = self.txn.open_storage_table(vdef)?;
@@ -1187,10 +1301,10 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         Ok(())
     }
 
-    fn ensure_trained(&self) -> crate::Result<()> {
-        if self.config.state != STATE_TRAINED {
-            return Err(StorageError::index_not_trained(&self.name));
-        }
+    pub(super) fn set_state(&mut self, state: u8) -> crate::Result<()> {
+        self.config.state = state;
+        self.persist_config_inner()?;
+        self.config_dirty = false;
         Ok(())
     }
 
@@ -1382,6 +1496,67 @@ macro_rules! impl_rerank_from_vectors {
 impl_rerank_from_vectors!(rerank_from_vectors_table, StorageRead);
 impl_rerank_from_vectors!(rerank_from_vectors_table_write, StorageWrite);
 
+/// Search the vectors that are in no cluster. `query` is normalized if the
+/// metric needs it.
+macro_rules! impl_exact_search {
+    ($fn_name:ident, $trait_bound:path) => {
+        fn $fn_name<S: $trait_bound>(
+            txn: &S,
+            query: &[f32],
+            index_name: &str,
+            config: &IndexConfig,
+            params: &SearchParams,
+        ) -> crate::Result<Vec<Neighbor<u64>>> {
+            // The tables of an index that was never written to may be missing
+            if config.num_vectors == 0 || params.k == 0 {
+                return Ok(Vec::new());
+            }
+            let vn = vectors_name(index_name);
+            let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
+            let vectors = txn.open_storage_table(vdef)?;
+            let an = assignments_name(index_name);
+            let adef = TableDefinition::<u64, u32>::new_internal(&an);
+            let assignments = txn.open_storage_table(adef)?;
+            let filter = match params.filter {
+                Some(ref filter) => {
+                    let mn = vector_meta_name(index_name);
+                    let mdef = TableDefinition::<u64, &[u8]>::new_internal(&mn);
+                    Some((filter, txn.open_storage_table(mdef)?))
+                }
+                None => None,
+            };
+
+            // The clusters give the negative cosine unless they are re-ranked.
+            // Distances have to be comparable, now and after training.
+            let reranks = params.rerank && config.store_raw_vectors;
+            let metric = if config.metric == DistanceMetric::Cosine && !reranks {
+                DistanceMetric::DotProduct
+            } else {
+                config.metric
+            };
+
+            exact::search(
+                index_name,
+                vectors.st_range(None, None, true, true)?,
+                assignments.st_range(None, None, true, true)?,
+                query,
+                metric,
+                params.k,
+                // Vectors without metadata pass the filter, as in the clusters
+                |id| match filter {
+                    Some((filter, ref metadata)) => Ok(metadata
+                        .st_get(&id)?
+                        .is_none_or(|bytes| passes_filter(bytes.value(), filter))),
+                    None => Ok(true),
+                },
+            )
+        }
+    };
+}
+
+impl_exact_search!(exact_search, StorageRead);
+impl_exact_search!(exact_search_write, StorageWrite);
+
 // ---------------------------------------------------------------------------
 // ReadOnlyIvfPqIndex -- read-only index handle
 // ---------------------------------------------------------------------------
@@ -1392,6 +1567,10 @@ impl_rerank_from_vectors!(rerank_from_vectors_table_write, StorageWrite);
 pub struct ReadOnlyIvfPqIndex {
     config: IndexConfig,
     name: String,
+    exact_limit: u64,
+    /// Identifies the model while vectors are moved into the clusters
+    model_id: Option<u64>,
+    /// Empty if the index was never trained
     centroids: Vec<f32>,
     codebooks: Codebooks,
     #[cfg(feature = "metrics")]
@@ -1405,9 +1584,51 @@ impl ReadOnlyIvfPqIndex {
         definition: &IvfPqIndexDefinition,
         #[cfg(feature = "metrics")] db_metrics: Arc<DbMetrics>,
     ) -> crate::Result<Self> {
-        let name = String::from(definition.name());
+        Self::load(
+            txn,
+            String::from(definition.name()),
+            definition.exact_limit(),
+            #[cfg(feature = "metrics")]
+            db_metrics,
+        )
+    }
 
-        let mn = meta_name(&name);
+    fn load<R: StorageRead>(
+        txn: &R,
+        name: String,
+        exact_limit: u64,
+        #[cfg(feature = "metrics")] db_metrics: Arc<DbMetrics>,
+    ) -> crate::Result<Self> {
+        let (config, model_id) = Self::read_config(txn, &name)?;
+        let model = if config.has_model() {
+            Self::read_model(txn, &name, &config)?
+        } else {
+            Model {
+                centroids: Vec::new(),
+                codebooks: Codebooks {
+                    data: Vec::new(),
+                    num_subvectors: config.num_subvectors as usize,
+                    sub_dim: config.sub_dim(),
+                },
+            }
+        };
+        Ok(Self {
+            config,
+            name,
+            exact_limit,
+            model_id,
+            centroids: model.centroids,
+            codebooks: model.codebooks,
+            #[cfg(feature = "metrics")]
+            db_metrics,
+        })
+    }
+
+    pub(super) fn read_config<R: StorageRead>(
+        txn: &R,
+        name: &str,
+    ) -> crate::Result<(IndexConfig, Option<u64>)> {
+        let mn = meta_name(name);
         let md = TableDefinition::<&str, &[u8]>::new_internal(&mn);
         let mt = txn.open_storage_table(md)?;
 
@@ -1423,11 +1644,26 @@ impl ReadOnlyIvfPqIndex {
                 )));
             }
         };
+        let model_id = if config.state == STATE_CONVERTING {
+            let id = mt.st_get(&MODEL_KEY)?.ok_or_else(|| {
+                StorageError::Corrupted(alloc::format!("IVF-PQ '{name}': missing model id"))
+            })?;
+            Some(decode_model_id(name, id.value())?)
+        } else {
+            None
+        };
+        Ok((config, model_id))
+    }
 
+    pub(super) fn read_model<R: StorageRead>(
+        txn: &R,
+        name: &str,
+        config: &IndexConfig,
+    ) -> crate::Result<Model> {
         let dim = config.dim as usize;
         let num_clusters = config.num_clusters as usize;
         let centroids = {
-            let tn = centroids_name(&name);
+            let tn = centroids_name(name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let table = txn.open_storage_table(def)?;
             // Not pre-allocated: both factors come from the file, while each
@@ -1460,7 +1696,7 @@ impl ReadOnlyIvfPqIndex {
         let codebooks = {
             let num_subvectors = config.num_subvectors as usize;
             let sub_dim = config.sub_dim();
-            let tn = codebooks_name(&name);
+            let tn = codebooks_name(name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let table = txn.open_storage_table(def)?;
             let mut data = Vec::new();
@@ -1471,7 +1707,7 @@ impl ReadOnlyIvfPqIndex {
                         alloc::format!("IVF-PQ '{name}': missing codebook {m}",),
                     )
                 })?;
-                data.extend_from_slice(&read_codebook(&name, m, guard.value(), sub_dim)?);
+                data.extend_from_slice(&read_codebook(name, m, guard.value(), sub_dim)?);
             }
             Codebooks {
                 data,
@@ -1480,13 +1716,9 @@ impl ReadOnlyIvfPqIndex {
             }
         };
 
-        Ok(Self {
-            config,
-            name,
+        Ok(Model {
             centroids,
             codebooks,
-            #[cfg(feature = "metrics")]
-            db_metrics,
         })
     }
 
@@ -1495,18 +1727,47 @@ impl ReadOnlyIvfPqIndex {
         &self.config
     }
 
-    /// Search for approximate nearest neighbors.
-    #[allow(clippy::cast_possible_truncation)]
+    /// Whether [`Database::train_ivfpq_index`](crate::Database::train_ivfpq_index)
+    /// has something to do. See [`IvfPqIndexDefinition::with_exact_limit`].
+    pub fn training_due(&self) -> bool {
+        self.config.training_due(self.exact_limit)
+    }
+
+    /// Search for nearest neighbors: the exact ones as long as the index is not
+    /// trained, approximate ones afterwards.
+    ///
+    /// Without re-ranking, distances for [`DistanceMetric::Cosine`] are the
+    /// negative cosine, otherwise one minus the cosine.
     pub fn search<R: StorageRead>(
         &self,
         txn: &R,
         query: &[f32],
         params: &SearchParams,
     ) -> crate::Result<Vec<Neighbor<u64>>> {
-        if self.config.state != STATE_TRAINED {
-            return Err(StorageError::index_not_trained(&self.name));
+        // The handle may be older or newer than this transaction, and vectors
+        // may have been moved in between.
+        let (config, model_id) = Self::read_config(txn, &self.name)?;
+        if config.state == self.config.state && model_id == self.model_id {
+            return self.search_current(txn, &config, query, params);
         }
+        let current = Self::load(
+            txn,
+            self.name.clone(),
+            self.exact_limit,
+            #[cfg(feature = "metrics")]
+            Arc::clone(&self.db_metrics),
+        )?;
+        current.search_current(txn, &config, query, params)
+    }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn search_current<R: StorageRead>(
+        &self,
+        txn: &R,
+        config: &IndexConfig,
+        query: &[f32],
+        params: &SearchParams,
+    ) -> crate::Result<Vec<Neighbor<u64>>> {
         let dim = self.config.dim as usize;
         if query.len() != dim {
             return Err(StorageError::dimension_mismatch(
@@ -1527,6 +1788,19 @@ impl ReadOnlyIvfPqIndex {
         } else {
             query
         };
+
+        let exact = if self.config.has_unassigned() {
+            exact_search(txn, q, &self.name, config, params)?
+        } else {
+            Vec::new()
+        };
+        if !self.config.has_model() {
+            #[cfg(feature = "metrics")]
+            self.db_metrics
+                .vector_searches
+                .fetch_add(1, portable_atomic::Ordering::Relaxed);
+            return Ok(exact);
+        }
 
         let nprobe = (params.nprobe).max(1).min(self.config.num_clusters) as usize;
         let probes = kmeans::nearest_clusters(
@@ -1650,12 +1924,13 @@ impl ReadOnlyIvfPqIndex {
             .vector_searches
             .fetch_add(1, portable_atomic::Ordering::Relaxed);
 
-        if want_rerank {
+        let found = if want_rerank {
             let sorted = heap.into_sorted();
-            rerank_from_vectors_table(txn, q, &sorted, &self.name, dim, metric, params.k)
+            rerank_from_vectors_table(txn, q, &sorted, &self.name, dim, metric, params.k)?
         } else {
-            Ok(heap.into_sorted().into_iter().take(params.k).collect())
-        }
+            heap.into_sorted().into_iter().take(params.k).collect()
+        };
+        Ok(exact::merge(found, exact, params.k))
     }
 }
 
@@ -1663,7 +1938,7 @@ impl ReadOnlyIvfPqIndex {
 // CandidateHeap -- fixed-size max-heap for top-k tracking
 // ---------------------------------------------------------------------------
 
-struct CandidateHeap {
+pub(super) struct CandidateHeap {
     capacity: usize,
     heap: BinaryHeap<CandidateEntry>,
 }
@@ -1684,15 +1959,18 @@ impl PartialOrd for CandidateEntry {
 
 impl Ord for CandidateEntry {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.distance.total_cmp(&other.distance)
+        self.distance
+            .total_cmp(&other.distance)
+            .then(self.vector_id.cmp(&other.vector_id))
     }
 }
 
 impl CandidateHeap {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            heap: BinaryHeap::with_capacity(capacity + 1),
+            // Not more, as the caller may ask for more vectors than there are
+            heap: BinaryHeap::with_capacity(capacity.min(4096)),
         }
     }
 
@@ -1703,14 +1981,14 @@ impl CandidateHeap {
     /// prune against. Once full, `push` admits only distances strictly less
     /// than this value, which makes it an exact pruning bound.
     #[inline]
-    fn worst_distance(&self) -> Option<f32> {
+    pub(super) fn worst_distance(&self) -> Option<f32> {
         if self.heap.len() < self.capacity {
             return None;
         }
         self.heap.peek().map(|e| e.distance)
     }
 
-    fn push(&mut self, vector_id: u64, distance: f32) {
+    pub(super) fn push(&mut self, vector_id: u64, distance: f32) {
         if self.heap.len() < self.capacity {
             self.heap.push(CandidateEntry {
                 vector_id,
@@ -1727,7 +2005,7 @@ impl CandidateHeap {
         }
     }
 
-    fn into_sorted(self) -> Vec<Neighbor<u64>> {
+    pub(super) fn into_sorted(self) -> Vec<Neighbor<u64>> {
         let mut items: Vec<Neighbor<u64>> = self
             .heap
             .into_iter()
@@ -1736,7 +2014,7 @@ impl CandidateHeap {
                 distance: e.distance,
             })
             .collect();
-        items.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+        items.sort_unstable_by(exact::nearest_first);
         items
     }
 }
@@ -1779,7 +2057,7 @@ fn f32_slice_to_le_bytes(floats: &[f32]) -> Vec<u8> {
 /// Decode LE f32s from `bytes` into the pre-allocated `buf`.
 /// Caller must ensure `bytes.len() == buf.len() * 4`.
 #[inline]
-fn bytes_to_f32_buf(bytes: &[u8], buf: &mut [f32]) {
+pub(super) fn bytes_to_f32_buf(bytes: &[u8], buf: &mut [f32]) {
     for (i, chunk) in bytes.chunks_exact(4).enumerate() {
         // chunks_exact guarantees exactly 4 bytes per chunk.
         buf[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);

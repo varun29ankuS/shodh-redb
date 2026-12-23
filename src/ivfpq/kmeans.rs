@@ -86,13 +86,16 @@ impl Xorshift64 {
 ///
 /// Each vector is `dim` contiguous f32 values. The total number of vectors is
 /// `vectors.len() / dim`.
+///
+/// Returns `None` if `keep_going`, which is asked before each centroid, says so.
 fn kmeans_pp_init(
     flat_vectors: &[f32],
     dim: usize,
     k: usize,
     rng: &mut Xorshift64,
     metric: DistanceMetric,
-) -> Vec<f32> {
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Option<Vec<f32>> {
     assert!(dim > 0, "kmeans: dimension must be positive");
     let n = flat_vectors.len() / dim;
     debug_assert!(k > 0 && k <= n);
@@ -108,6 +111,9 @@ fn kmeans_pp_init(
     let mut min_dists = vec![f32::INFINITY; n];
 
     for c in 1..k {
+        if !keep_going() {
+            return None;
+        }
         // Update min_dists with the most recently added centroid.
         let prev_start = (c - 1) * dim;
         let prev_centroid = &centroids[prev_start..prev_start + dim];
@@ -142,7 +148,7 @@ fn kmeans_pp_init(
         centroids.extend_from_slice(&flat_vectors[chosen * dim..(chosen + 1) * dim]);
     }
 
-    centroids
+    Some(centroids)
 }
 
 // ---------------------------------------------------------------------------
@@ -239,12 +245,8 @@ fn recompute_centroids(
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Run k-means clustering on flat vectors and return `k` centroids.
-///
-/// `flat_vectors` contains `n` vectors of dimension `dim`, stored contiguously.
-/// Uses k-means++ initialisation and Lloyd's algorithm.
-///
-/// Returns a flat `Vec<f32>` of length `k * dim`.
+/// [`kmeans_while`] that always goes on.
+#[cfg(any(test, fuzzing))]
 pub fn kmeans(
     flat_vectors: &[f32],
     dim: usize,
@@ -252,19 +254,37 @@ pub fn kmeans(
     max_iter: usize,
     metric: DistanceMetric,
 ) -> Vec<f32> {
+    kmeans_while(flat_vectors, dim, k, max_iter, metric, &mut || true).unwrap_or_default()
+}
+
+/// Run k-means clustering on flat vectors and return `k` centroids.
+///
+/// `flat_vectors` contains `n` vectors of dimension `dim`, stored contiguously.
+/// Uses k-means++ initialisation and Lloyd's algorithm.
+///
+/// Returns a flat `Vec<f32>` of length `k * dim`. Asks `keep_going` at least once
+/// per iteration, and returns `None` as soon as the answer is `false`.
+pub(crate) fn kmeans_while(
+    flat_vectors: &[f32],
+    dim: usize,
+    k: usize,
+    max_iter: usize,
+    metric: DistanceMetric,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Option<Vec<f32>> {
     let n = flat_vectors.len() / dim.max(1);
     if n == 0 || dim == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     // Clamp k to available points.
     let k = k.min(n);
     if k == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let mut rng = Xorshift64::from_data(&flat_vectors[..dim.min(flat_vectors.len())]);
-    let mut centroids = kmeans_pp_init(flat_vectors, dim, k, &mut rng, metric);
+    let mut centroids = kmeans_pp_init(flat_vectors, dim, k, &mut rng, metric, keep_going)?;
 
     let mut assignments = Vec::with_capacity(n);
     let mut prev_dist = f64::INFINITY;
@@ -272,6 +292,9 @@ pub fn kmeans(
     let mut counts = vec![0u32; k];
 
     for iter in 0..max_iter {
+        if !keep_going() {
+            return None;
+        }
         let total_dist = assign_all(flat_vectors, dim, &centroids, k, &mut assignments, metric);
 
         // Convergence: less than 0.1% relative improvement.
@@ -298,7 +321,7 @@ pub fn kmeans(
         }
     }
 
-    centroids
+    Some(centroids)
 }
 
 /// Assign a single vector to its nearest centroid.

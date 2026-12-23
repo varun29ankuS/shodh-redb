@@ -18,6 +18,13 @@
 //!   approximate distance computation via `num_subvectors` table lookups per
 //!   candidate.
 //!
+//! An index needs no training to begin with: until then, searches compare the
+//! query with every vector. [`Database::train_ivfpq_index`] changes it to IVF-PQ
+//! while it is in use, when [`Database::ivfpq_training_due`] says so.
+//!
+//! [`Database::train_ivfpq_index`]: crate::Database::train_ivfpq_index
+//! [`Database::ivfpq_training_due`]: crate::Database::ivfpq_training_due
+//!
 //! All index data is stored in regular B-tree tables with prefixed names,
 //! fully ACID and crash-safe.
 //!
@@ -37,10 +44,9 @@
 //!
 //! let db = Database::create("vectors.redb")?;
 //!
-//! // Train + insert
+//! // Insert
 //! let write_txn = db.begin_write()?;
 //! let mut idx = write_txn.open_ivfpq_index(&INDEX)?;
-//! idx.train(training_data.into_iter(), 25)?;
 //! idx.insert(1, &embedding)?;
 //! write_txn.commit()?;
 //!
@@ -57,6 +63,7 @@ pub mod cluster_blob;
 #[allow(dead_code)] // Wired into index.rs in upcoming commit.
 pub(crate) mod cluster_blob;
 pub mod config;
+mod exact;
 pub(crate) mod index;
 #[cfg(fuzzing)]
 pub mod kmeans;
@@ -67,6 +74,7 @@ pub mod metadata;
 pub mod pq;
 #[cfg(not(fuzzing))]
 pub(crate) mod pq;
+mod transition;
 #[cfg(fuzzing)]
 pub mod types;
 #[cfg(not(fuzzing))]
@@ -77,3 +85,4 @@ pub use index::{IvfPqIndex, ReadOnlyIvfPqIndex};
 pub use metadata::{MetadataFilter, MetadataMap, MetadataValue};
 
 pub use pq::Codebooks;
+pub use transition::{IvfPqTrainingOptions, IvfPqTrainingOutcome, IvfPqTrainingProgress};

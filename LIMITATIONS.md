@@ -38,7 +38,13 @@
 
 ## IVF-PQ Vector Index
 
-- **Non-incremental training**: `train()` retrains all codebooks and cluster centroids from scratch. There is no incremental training or online learning.
+- **Training is up to the application**: No thread is started for it. Until the application calls `Database::train_ivfpq_index()`, searches compare the query with every vector, so they become slower as the index grows. `Database::ivfpq_training_due()` says when to call it. Without `std` there is no pause between its write transactions, unless the callback makes one.
+
+- **An index is trained once**: Centroids and codebooks are not adapted when the data changes later. `train()` computes new ones, but removes all vectors, and does all its work in one write transaction.
+
+- **Bounded steps depend on the clusters**: A write transaction of the training moves a limited number of vectors, but writes the clusters they go to as a whole, as every insert does. If most vectors are in one cluster, such as many copies of the same vector, these transactions become larger.
+
+- **Distances for cosine**: Results that are not re-ranked have the negative cosine as their distance, others one minus the cosine. This depends on the index and on `SearchParams::rerank`, not on whether the index is trained.
 
 - **Savepoint reverts training**: Restoring a savepoint taken before training will revert the index to its pre-training state.
 

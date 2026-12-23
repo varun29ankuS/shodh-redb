@@ -170,9 +170,17 @@ fn a_small_region_keeps_every_allocation_small() {
 // Persistence and validation
 // ---------------------------------------------------------------------------
 
+fn create_tempfile() -> tempfile::NamedTempFile {
+    if cfg!(target_os = "wasi") {
+        tempfile::NamedTempFile::new_in("/tmp").unwrap()
+    } else {
+        tempfile::NamedTempFile::new().unwrap()
+    }
+}
+
 #[test]
 fn data_survives_growth_across_many_regions_and_a_differently_configured_reopen() {
-    let file = tempfile::NamedTempFile::new_in(std::env::temp_dir()).unwrap();
+    let file = create_tempfile();
     let value = vec![0xA5u8; 3000];
     {
         let db = Builder::new()

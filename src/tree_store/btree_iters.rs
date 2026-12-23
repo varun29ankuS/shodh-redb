@@ -1,5 +1,6 @@
 use crate::compat::Arc;
 use crate::compat::Mutex;
+use crate::tree_store::btree::check_tree_depth;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, Checksum, DEFERRED, LEAF, LeafAccessor, branch_checksum, leaf_checksum,
 };
@@ -626,6 +627,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Excluded(k) => find_iter_left::<K, V>(
                     manager.get_page(root)?,
@@ -635,6 +637,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Unbounded => {
                     let state = find_iter_unbounded::<K, V>(
@@ -644,6 +647,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                         fixed_value_size,
                         &manager,
                         root_checksum,
+                        0,
                     )?;
                     (true, state)
                 }
@@ -657,6 +661,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Excluded(k) => find_iter_right::<K, V>(
                     manager.get_page(root)?,
@@ -666,6 +671,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Unbounded => {
                     let state = find_iter_unbounded::<K, V>(
@@ -675,6 +681,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                         fixed_value_size,
                         &manager,
                         root_checksum,
+                        0,
                     )?;
                     (true, state)
                 }
@@ -879,7 +886,9 @@ fn find_iter_unbounded<K: Key, V: Value>(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<Option<RangeIterState>> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -942,6 +951,7 @@ fn find_iter_unbounded<K: Key, V: Value>(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -958,7 +968,9 @@ fn find_iter_left<K: Key, V: Value>(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<(bool, Option<RangeIterState>)> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -1013,6 +1025,7 @@ fn find_iter_left<K: Key, V: Value>(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1027,7 +1040,9 @@ fn find_iter_right<K: Key, V: Value>(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<(bool, Option<RangeIterState>)> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -1082,6 +1097,7 @@ fn find_iter_right<K: Key, V: Value>(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1099,7 +1115,9 @@ fn find_iter_unbounded_raw(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<Option<RangeIterState>> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -1139,6 +1157,7 @@ fn find_iter_unbounded_raw(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1181,7 +1200,15 @@ impl RawEntryIter {
     ) -> Result<Self> {
         let state = if let Some(root_page) = root {
             let page = manager.get_page(root_page)?;
-            find_iter_unbounded_raw(page, None, fixed_key_size, fixed_value_size, &manager, None)?
+            find_iter_unbounded_raw(
+                page,
+                None,
+                fixed_key_size,
+                fixed_value_size,
+                &manager,
+                None,
+                0,
+            )?
         } else {
             None
         };

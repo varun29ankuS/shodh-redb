@@ -263,10 +263,11 @@ impl PageList<'_> {
     }
 
     pub(crate) fn len(&self) -> usize {
-        let stored = self.data[..size_of::<u16>()]
-            .try_into()
-            .map(|b| u16::from_le_bytes(b) as usize)
-            .unwrap_or(0);
+        let stored = self
+            .data
+            .get(..size_of::<u16>())
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, |b| u16::from_le_bytes(b) as usize);
         // The count is read off a B-tree page, so it can disagree with the
         // buffer that follows it. Clamp it, otherwise `get` slices out of
         // bounds and panics. This is walked by `visit_freed_tree` during

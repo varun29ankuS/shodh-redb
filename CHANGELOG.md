@@ -34,6 +34,9 @@
 * **Deleting many entries no longer makes the file grow.** `retain`, `drain`,
   `extract_if`, `purge_expired` and similar kept every page they replaced until
   they were done. Purging 20,000 small entries made a file of 2 MB grow to 249 MB.
+* **Vector distances use NEON on 64-bit ARM** (Raspberry Pi 3 to 5, phones, Apple
+  silicon), also without `std`. Before, only x86_64 had SIMD code. The last
+  digits of results can differ from those of earlier versions.
 * `Builder::set_region_size` sets the region size. On `no_std` the default is
   now 16 MiB, for new databases only.
 * **Fixed for commits with `Durability::None`:**

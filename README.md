@@ -265,7 +265,7 @@ Batched fsync for write-heavy workloads. Multiple operations share a single tran
 
 ### SIMD vector ops
 
-Distance functions use hand-written AVX2 intrinsics on x86_64 with runtime feature detection and scalar fallback.
+Distance functions use hand-written SIMD code: AVX2 on x86_64, detected at run time, and NEON on 64-bit ARM (Raspberry Pi 3 to 5, phones, Apple silicon), also without `std`. Measured on x86_64:
 
 | Function | dim=128 | dim=384 | dim=1536 | Peak throughput |
 |---|---|---|---|---|
@@ -275,7 +275,7 @@ Distance functions use hand-written AVX2 intrinsics on x86_64 with runtime featu
 | `manhattan_distance` | 7.3 ns | 21.2 ns | 102.1 ns | 145 GB/s |
 | `hamming_distance` | 18.5 ns | 12.5 ns | -- | 62 GB/s |
 
-| Function | Strategy |
+| Function | Strategy on x86_64 |
 |---|---|
 | `dot_product` | `_mm256_mul_ps` + `_mm256_add_ps`, 8 f32/iter |
 | `euclidean_distance_sq` | Fused sub+mul, 8 f32/iter |
@@ -283,7 +283,9 @@ Distance functions use hand-written AVX2 intrinsics on x86_64 with runtime featu
 | `manhattan_distance` | `_mm256_andnot_ps` for abs |
 | `hamming_distance` | Mula's vectorized popcount (`pshufb` + SAD), 32 bytes/iter |
 
-On `no_std` or non-x86 targets, scalar code is structured for LLVM auto-vectorization.
+On ARM, the scalar-quantized distances (`sq_euclidean_distance_sq`, `sq_dot_product`) use NEON too. To measure on your device, run `cargo bench --bench criterion_vector_ops`.
+
+Other targets, 64-bit ARM targets without NEON, and x86_64 without `std` use scalar code. Results can differ in the last digits between them, because the order of summation differs.
 
 ### Zero-copy serialization
 
@@ -295,7 +297,7 @@ On little-endian targets (x86, ARM LE, RISC-V LE), `FixedVec` and `DynVec` use b
 
 The core library compiles with `#![no_std]` (disable the `std` feature). Vector types, distance functions, quantization, IVF-PQ indexing, and the B-tree engine all work without the standard library. Targets: wasm32, ARM Cortex-M, RISC-V bare metal.
 
-The `std` feature adds file backends, TTL tables, group commit, and runtime SIMD dispatch.
+The `std` feature adds file backends, TTL tables, group commit, and AVX2 distance functions on x86_64. NEON on 64-bit ARM does not need it.
 
 **On raw flash**, `FlashBackend` takes the place of a filesystem: it spreads wear, replaces bad blocks and survives power cuts. With the `embedded-storage` feature, `NorFlashRange` uses a part of any NOR flash that has an [`embedded-storage`](https://crates.io/crates/embedded-storage) driver. For other flash, implement `FlashHardware`.
 
@@ -335,7 +337,7 @@ Compression operates at the value level: each value is compressed *before* enter
 
 | Flag | Default | Description |
 |---|---|---|
-| `std` | Yes | File backends, group commit, TTL, SIMD dispatch |
+| `std` | Yes | File backends, group commit, TTL, AVX2 on x86_64 |
 | `logging` | No | `log` crate integration |
 | `cache_metrics` | No | Cache hit/miss counters |
 | `metrics` | No | Database-wide metrics (transaction counts, write amplification); implies `cache_metrics` |

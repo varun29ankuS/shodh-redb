@@ -8,6 +8,9 @@ use crate::vector::SQVec;
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 mod simd_x86;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd_neon;
+
 /// Portable `f32::sqrt` that works in `no_std` on wasm32.
 ///
 /// On targets with `std`, delegates to the hardware/libm-backed `f32::sqrt()`.
@@ -152,7 +155,15 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { simd_x86::dot_product_avx2(a, b) };
         }
     }
-    dot_product_scalar(a, b)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        unsafe { simd_neon::dot_product_neon(a, b) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        dot_product_scalar(a, b)
+    }
 }
 
 #[inline]
@@ -183,7 +194,15 @@ pub fn euclidean_distance_sq(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { simd_x86::euclidean_distance_sq_avx2(a, b) };
         }
     }
-    euclidean_distance_sq_scalar(a, b)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        unsafe { simd_neon::euclidean_distance_sq_neon(a, b) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        euclidean_distance_sq_scalar(a, b)
+    }
 }
 
 #[inline]
@@ -211,21 +230,41 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { simd_x86::cosine_similarity_avx2(a, b) };
         }
     }
-    cosine_similarity_scalar(a, b)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        let (dot, norm_a, norm_b) = unsafe { simd_neon::cosine_sums_neon(a, b) };
+        cosine_from_sums(dot, norm_a, norm_b)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        cosine_similarity_scalar(a, b)
+    }
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 fn cosine_similarity_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let (dot, norm_a, norm_b) = cosine_sums_scalar(a, b);
+    cosine_from_sums(dot, norm_a, norm_b)
+}
+
+/// Returns `(a . b, a . a, b . b)`.
+#[inline]
+fn cosine_sums_scalar(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     let mut dot = 0.0f32;
     let mut norm_a = 0.0f32;
     let mut norm_b = 0.0f32;
-    for i in 0..a.len() {
-        let x = a[i];
-        let y = b[i];
+    for (&x, &y) in a.iter().zip(b) {
         dot += x * y;
         norm_a += x * x;
         norm_b += y * y;
     }
+    (dot, norm_a, norm_b)
+}
+
+#[inline]
+fn cosine_from_sums(dot: f32, norm_a: f32, norm_b: f32) -> f32 {
     let denom = sqrt_f32(norm_a) * sqrt_f32(norm_b);
     if denom == 0.0 {
         0.0
@@ -266,7 +305,15 @@ pub fn manhattan_distance(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { simd_x86::manhattan_distance_avx2(a, b) };
         }
     }
-    manhattan_distance_scalar(a, b)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        unsafe { simd_neon::manhattan_distance_neon(a, b) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        manhattan_distance_scalar(a, b)
+    }
 }
 
 #[inline]
@@ -292,7 +339,15 @@ pub fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
             return unsafe { simd_x86::hamming_distance_avx2(a, b) };
         }
     }
-    hamming_distance_scalar(a, b)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        unsafe { simd_neon::hamming_distance_neon(a, b) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        hamming_distance_scalar(a, b)
+    }
 }
 
 #[inline]
@@ -496,12 +551,7 @@ pub fn sq_euclidean_distance_sq<const N: usize>(query: &[f32; N], sq: &SQVec<N>)
         return if d.is_nan() { f32::MAX } else { d };
     }
     let scale = range / 255.0;
-    let mut sum = 0.0f32;
-    for (i, &q) in query.iter().enumerate() {
-        let dequant = sq.min_val + f32::from(sq.codes[i]) * scale;
-        let diff = q - dequant;
-        sum += diff * diff;
-    }
+    let sum = sq_euclidean_sum(query, &sq.codes, sq.min_val, scale);
     if sum.is_nan() { f32::MAX } else { sum }
 }
 
@@ -522,12 +572,53 @@ pub fn sq_dot_product<const N: usize>(query: &[f32; N], sq: &SQVec<N>) -> f32 {
         return if d.is_nan() { 0.0 } else { d };
     }
     let scale = range / 255.0;
-    let mut sum = 0.0f32;
-    for (i, &q) in query.iter().enumerate() {
-        let dequant = sq.min_val + f32::from(sq.codes[i]) * scale;
-        sum += q * dequant;
-    }
+    let sum = sq_dot_sum(query, &sq.codes, sq.min_val, scale);
     if sum.is_nan() { 0.0 } else { sum }
+}
+
+#[inline]
+fn sq_euclidean_sum(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        unsafe { simd_neon::sq_euclidean_sum_neon(query, codes, min_val, scale) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        sq_euclidean_sum_scalar(query, codes, min_val, scale)
+    }
+}
+
+#[inline]
+fn sq_euclidean_sum_scalar(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for (&q, &code) in query.iter().zip(codes) {
+        let diff = q - (min_val + f32::from(code) * scale);
+        sum += diff * diff;
+    }
+    sum
+}
+
+#[inline]
+fn sq_dot_sum(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the target has NEON enabled at compile time.
+        unsafe { simd_neon::sq_dot_sum_neon(query, codes, min_val, scale) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        sq_dot_sum_scalar(query, codes, min_val, scale)
+    }
+}
+
+#[inline]
+fn sq_dot_sum_scalar(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for (&q, &code) in query.iter().zip(codes) {
+        sum += q * (min_val + f32::from(code) * scale);
+    }
+    sum
 }
 
 // ---------------------------------------------------------------------------

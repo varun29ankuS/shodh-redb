@@ -9,7 +9,7 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, 
 use shodh_redb::{
     DistanceMetric, cosine_distance, cosine_similarity, dot_product, euclidean_distance_sq,
     hamming_distance, l2_norm, l2_normalize, manhattan_distance, nearest_k, quantize_binary,
-    quantize_scalar, sq_euclidean_distance_sq,
+    quantize_scalar, sq_dot_product, sq_euclidean_distance_sq,
 };
 
 fn make_f32_vecs(dim: usize) -> (Vec<f32>, Vec<f32>) {
@@ -198,7 +198,7 @@ fn bench_quantize_scalar(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_sq_euclidean(c: &mut Criterion) {
+fn bench_scalar_quantized(c: &mut Criterion) {
     let dim = 384usize;
     let query: [f32; 384] = {
         let mut a = [0.0f32; 384];
@@ -221,6 +221,17 @@ fn bench_sq_euclidean(c: &mut Criterion) {
         bench.iter(|| sq_euclidean_distance_sq(&query, &sq));
     });
     group.finish();
+
+    // Only on ARM for now: CI compares the x86_64 results with those of master,
+    // and criterion fails for a benchmark that master does not have.
+    if cfg!(target_arch = "aarch64") {
+        let mut group = c.benchmark_group("vector_ops/sq_dot_product");
+        group.throughput(Throughput::Bytes((dim + dim * 4) as u64));
+        group.bench_function("dim_384", |bench| {
+            bench.iter(|| sq_dot_product(&query, &sq));
+        });
+        group.finish();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +298,7 @@ criterion_group! {
         bench_l2_normalize,
         bench_quantize_binary,
         bench_quantize_scalar,
-        bench_sq_euclidean,
+        bench_scalar_quantized,
         bench_nearest_k,
 }
 criterion_main!(benches);

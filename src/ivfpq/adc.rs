@@ -263,15 +263,19 @@ impl IntAdcTable {
     /// [`approximate_distance`]: Self::approximate_distance
     #[inline]
     pub(crate) fn approximate_distance_bounded(&self, pq_codes: &[u8], cutoff: u32) -> Option<u32> {
-        debug_assert!(pq_codes.len() >= self.num_subvectors);
-        debug_assert!(self.distances.len() >= self.num_subvectors * 256);
+        // Checked in release builds too, once per vector: the lengths derive
+        // from an index configuration that is read from the file.
+        assert!(
+            pq_codes.len() >= self.num_subvectors
+                && self.distances.len() / 256 >= self.num_subvectors,
+            "PQ code length does not match the distance table"
+        );
         let mut dist = 0u32;
         for m in 0..self.num_subvectors {
-            // SAFETY: identical to `approximate_distance` -- `pq_codes` length
-            // is validated by `ClusterBlobRef` (>= num_subvectors),
-            // `self.distances` has exactly `num_subvectors * 256` entries by
-            // the invariant of `build()`, and `code` is a u8 so
-            // `m * 256 + code` <= `num_subvectors * 256 - 1`.
+            // SAFETY: the assertion above guarantees at least `num_subvectors`
+            // codes and `num_subvectors * 256` distances. `m` is less than
+            // `num_subvectors` and `code` is a u8, so `m * 256 + code` is at
+            // most `num_subvectors * 256 - 1`.
             unsafe {
                 let code = *pq_codes.get_unchecked(m);
                 dist += u32::from(*self.distances.get_unchecked(m * 256 + code as usize));

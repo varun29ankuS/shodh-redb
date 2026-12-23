@@ -196,6 +196,11 @@ fn validate_finite(vector: &[f32], name: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Check a configuration, whether it comes from the caller or from the file.
+///
+/// The search loop reads PQ codes without bounds checks and relies on
+/// `num_subvectors` meaning the same thing everywhere, so a stored
+/// configuration has to pass this as well.
 fn validate_config(config: &IndexConfig) -> crate::Result<()> {
     if config.num_subvectors == 0 {
         return Err(StorageError::invalid_index_config(
@@ -219,7 +224,34 @@ fn validate_config(config: &IndexConfig) -> crate::Result<()> {
             "IVF-PQ: num_clusters must be > 0",
         ));
     }
+    // Cluster blobs record the number of codes per vector in 16 bits.
+    if u16::try_from(config.num_subvectors).is_err() {
+        return Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ: num_subvectors ({}) must be at most {}",
+            config.num_subvectors,
+            u16::MAX,
+        )));
+    }
     Ok(())
+}
+
+/// Decode a stored codebook, which must have all 256 codewords.
+fn read_codebook(
+    name: &str,
+    subvector: usize,
+    raw: &[u8],
+    sub_dim: usize,
+) -> crate::Result<Vec<f32>> {
+    // Checked before decoding, which allocates for the expected length and pads
+    // a shorter row.
+    let expected = 256 * 4 * sub_dim as u64;
+    if raw.len() as u64 != expected {
+        return Err(StorageError::Corrupted(alloc::format!(
+            "IVF-PQ '{name}': codebook {subvector} has {} bytes, expected {expected}",
+            raw.len(),
+        )));
+    }
+    Ok(Codebooks::deserialize_codebook(raw, sub_dim))
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +298,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         // Check if config exists; if not, persist the initial config.
         let existing = meta_table.st_get(&"config")?;
         let config = if let Some(guard) = existing {
-            decode_index_config(guard.value())
+            let config = decode_index_config(guard.value());
+            validate_config(&config)?;
+            config
         } else {
             let config = definition.to_config();
             // Validate before persisting a new config.
@@ -920,7 +954,12 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     ///
     /// The metadata is stored in a separate B-tree table keyed by `vector_id`.
     /// This must be called after inserting the vector itself.
+    ///
+    /// Fails if a key, or a string or bytes value, is longer than 65535 bytes.
     pub fn insert_metadata(&mut self, vector_id: u64, metadata: &MetadataMap) -> crate::Result<()> {
+        metadata
+            .check_encodable()
+            .map_err(StorageError::invalid_index_config)?;
         let encoded = metadata.encode();
         let mn = vector_meta_name(&self.name);
         let mdef = TableDefinition::<u64, &[u8]>::new_internal(&mn);
@@ -1180,7 +1219,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
         let table = self.txn.open_storage_table(def)?;
 
-        let mut flat = Vec::with_capacity(k * dim);
+        // Not pre-allocated: `k` and `dim` come from the file, while each row
+        // read below is known to exist.
+        let mut flat = Vec::new();
         for c in 0..k {
             #[allow(clippy::cast_possible_truncation)]
             let guard = table.st_get(&(c as u32))?.ok_or_else(|| {
@@ -1223,7 +1264,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
         let table = self.txn.open_storage_table(def)?;
 
-        let mut data = Vec::with_capacity(m * 256 * sd);
+        let mut data = Vec::new();
         for i in 0..m {
             #[allow(clippy::cast_possible_truncation)]
             let guard = table.st_get(&(i as u32))?.ok_or_else(|| {
@@ -1232,7 +1273,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                     self.name,
                 ))
             })?;
-            data.extend_from_slice(&Codebooks::deserialize_codebook(guard.value(), sd));
+            data.extend_from_slice(&read_codebook(&self.name, i, guard.value(), sd)?);
         }
 
         Ok(Codebooks {
@@ -1371,7 +1412,11 @@ impl ReadOnlyIvfPqIndex {
         let mt = txn.open_storage_table(md)?;
 
         let config = match mt.st_get(&"config")? {
-            Some(guard) => decode_index_config(guard.value()),
+            Some(guard) => {
+                let config = decode_index_config(guard.value());
+                validate_config(&config)?;
+                config
+            }
             None => {
                 return Err(StorageError::index_not_trained(alloc::format!(
                     "{name} (missing config)",
@@ -1385,7 +1430,9 @@ impl ReadOnlyIvfPqIndex {
             let tn = centroids_name(&name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let table = txn.open_storage_table(def)?;
-            let mut flat = Vec::with_capacity(num_clusters * dim);
+            // Not pre-allocated: both factors come from the file, while each
+            // row read below is known to exist.
+            let mut flat = Vec::new();
             for c in 0..num_clusters {
                 #[allow(clippy::cast_possible_truncation)]
                 let guard = table.st_get(&(c as u32))?.ok_or_else(|| {
@@ -1393,7 +1440,14 @@ impl ReadOnlyIvfPqIndex {
                         alloc::format!("IVF-PQ '{name}': missing centroid {c}",),
                     )
                 })?;
-                for chunk in guard.value().chunks_exact(4) {
+                let raw = guard.value();
+                if raw.len() % 4 != 0 || raw.len() / 4 != dim {
+                    return Err(StorageError::Corrupted(alloc::format!(
+                        "IVF-PQ '{name}': centroid {c} byte length {} does not match dim {dim}",
+                        raw.len(),
+                    )));
+                }
+                for chunk in raw.chunks_exact(4) {
                     if let Ok(bytes) = chunk.try_into() {
                         flat.push(f32::from_le_bytes(bytes));
                     }
@@ -1409,7 +1463,7 @@ impl ReadOnlyIvfPqIndex {
             let tn = codebooks_name(&name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let table = txn.open_storage_table(def)?;
-            let mut data = Vec::with_capacity(num_subvectors * 256 * sub_dim);
+            let mut data = Vec::new();
             for m in 0..num_subvectors {
                 #[allow(clippy::cast_possible_truncation)]
                 let guard = table.st_get(&(m as u32))?.ok_or_else(|| {
@@ -1417,7 +1471,7 @@ impl ReadOnlyIvfPqIndex {
                         alloc::format!("IVF-PQ '{name}': missing codebook {m}",),
                     )
                 })?;
-                data.extend_from_slice(&Codebooks::deserialize_codebook(guard.value(), sub_dim));
+                data.extend_from_slice(&read_codebook(&name, m, guard.value(), sub_dim)?);
             }
             Codebooks {
                 data,
@@ -1832,5 +1886,128 @@ mod magnitude_limit_tests {
             !(huge * huge).is_finite(),
             "squaring a value past the limit must overflow, otherwise the bound is pointless"
         );
+    }
+}
+
+#[cfg(test)]
+mod stored_config_tests {
+    use super::*;
+    use crate::ivfpq::metadata::MetadataValue;
+    use crate::{Database, ReadableDatabase, ReadableTable};
+
+    const INDEX: IvfPqIndexDefinition =
+        IvfPqIndexDefinition::new("stored", 8, 2, 2, DistanceMetric::EuclideanSq);
+
+    fn trained_db() -> Database {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let vectors: Vec<(u64, Vec<f32>)> = (0..40u16)
+            .map(|i| (u64::from(i), vec![f32::from(i); 8]))
+            .collect();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut index = txn.open_ivfpq_index(&INDEX).unwrap();
+            index.train(vectors.clone().into_iter(), 5).unwrap();
+            index.insert_batch(vectors.into_iter()).unwrap();
+        }
+        txn.commit().unwrap();
+        db
+    }
+
+    fn tamper(db: &Database, change: impl FnOnce(&mut IndexConfig)) {
+        let txn = db.begin_write().unwrap();
+        {
+            let name = meta_name("stored");
+            let mut table = txn
+                .open_table(TableDefinition::<&str, &[u8]>::new_internal(&name))
+                .unwrap();
+            let mut config = {
+                let stored = table.get(&"config").unwrap().unwrap();
+                decode_index_config(stored.value())
+            };
+            change(&mut config);
+            table
+                .insert(&"config", encode_index_config(&config).as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    fn assert_refused(db: &Database) {
+        let txn = db.begin_read().unwrap();
+        assert!(txn.open_ivfpq_index(&INDEX).is_err());
+        let txn = db.begin_write().unwrap();
+        let refused = match txn.open_ivfpq_index(&INDEX) {
+            Ok(mut index) => index.search(&[0.0; 8], &SearchParams::top_k(3)).is_err(),
+            Err(_) => true,
+        };
+        assert!(refused);
+    }
+
+    /// 65538 truncates to 2 in 16 bits, the real number of codes. The search
+    /// loop then read 64 KiB past the end of every vector's codes.
+    #[test]
+    fn a_subvector_count_that_wraps_is_refused() {
+        let db = trained_db();
+        tamper(&db, |config| config.num_subvectors = 65_538);
+        assert_refused(&db);
+        tamper(&db, |config| config.dim = 65_538 * 4);
+        assert_refused(&db);
+    }
+
+    /// These sizes used to be allocated before anything was read.
+    #[test]
+    fn huge_dimensions_are_refused_without_allocating() {
+        let db = trained_db();
+        tamper(&db, |config| config.num_clusters = u32::MAX);
+        assert_refused(&db);
+        tamper(&db, |config| {
+            config.num_clusters = 2;
+            config.dim = u32::MAX - 1;
+        });
+        assert_refused(&db);
+    }
+
+    #[test]
+    fn a_new_index_with_too_many_subvectors_is_refused() {
+        let db = trained_db();
+        let txn = db.begin_write().unwrap();
+        let wide =
+            IvfPqIndexDefinition::new("wide", 65_536, 1, 65_536, DistanceMetric::EuclideanSq);
+        assert!(txn.open_ivfpq_index(&wide).is_err());
+    }
+
+    /// The attacker controls `note`; the application adds `tenant`.
+    #[test]
+    fn a_long_value_cannot_forge_a_metadata_field() {
+        use crate::ivfpq::metadata::MetadataFilter;
+        use alloc::boxed::Box;
+
+        let mut forged = MetadataMap::new();
+        forged.insert("tenant", MetadataValue::String(String::from("victim")));
+        let field = forged.encode().split_off(3);
+        // The stored length wraps to zero, so decoding resumes at the payload.
+        let mut note = field;
+        note.resize(65_536, 0);
+        let mut metadata = MetadataMap::new();
+        metadata.insert("note", MetadataValue::Bytes(note));
+        metadata.insert("tenant", MetadataValue::String(String::from("attacker")));
+
+        let filter = MetadataFilter::Eq(
+            String::from("tenant"),
+            MetadataValue::String(String::from("victim")),
+        );
+        assert!(!crate::ivfpq::metadata::passes_filter(
+            &metadata.encode(),
+            &MetadataFilter::Or(Box::new(filter.clone()), Box::new(filter)),
+        ));
+
+        let db = trained_db();
+        let txn = db.begin_write().unwrap();
+        let mut index = txn.open_ivfpq_index(&INDEX).unwrap();
+        assert!(index.insert_metadata(1, &metadata).is_err());
+        metadata.insert("note", MetadataValue::Bytes(vec![1; 65_535]));
+        index.insert_metadata(1, &metadata).unwrap();
     }
 }

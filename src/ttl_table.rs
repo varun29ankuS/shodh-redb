@@ -21,6 +21,7 @@
 //! itself via [`TtlAccessGuard::expires_at_ms`] and apply its own cutoff,
 //! rather than relying on `get` returning `None`.
 
+use crate::key_prefix::KeyPrefix;
 use crate::sealed::Sealed;
 use crate::table::{Range, ReadableTable, ReadableTableMetadata, TableStats};
 use crate::tree_store::AccessGuard;
@@ -332,6 +333,20 @@ impl<'txn, K: Key + 'static, V: Value + 'static> TtlTable<'txn, K, V> {
         }
     }
 
+    /// Returns the values for the given keys, in the same order, with `None` for those that are
+    /// absent or expired. See [`ReadableTable::get_many`].
+    pub fn get_many<'a>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'a>>],
+    ) -> Result<Vec<Option<TtlAccessGuard<'_, V>>>> {
+        Ok(self
+            .inner
+            .get_many(keys)?
+            .into_iter()
+            .map(|guard| extract_ttl_guard_if_alive(guard?))
+            .collect())
+    }
+
     /// Removes the given key, returning the old value if it existed (even if expired).
     pub fn remove<'a>(
         &mut self,
@@ -339,6 +354,13 @@ impl<'txn, K: Key + 'static, V: Value + 'static> TtlTable<'txn, K, V> {
     ) -> Result<Option<TtlAccessGuard<'_, V>>> {
         let old = self.inner.remove(key)?;
         Ok(old.map(extract_ttl_guard))
+    }
+
+    /// Removes all entries whose keys start with `prefix`, including expired ones.
+    ///
+    /// Returns the number of entries removed. See [`Table::drain_prefix`].
+    pub fn drain_prefix(&mut self, prefix: impl KeyPrefix<K>) -> Result<u64> {
+        self.inner.drain_prefix(prefix)
     }
 
     /// Remove all expired entries from disk.
@@ -360,6 +382,15 @@ impl<'txn, K: Key + 'static, V: Value + 'static> TtlTable<'txn, K, V> {
         let inner = self.inner.range(range)?;
         Ok(TtlRange {
             inner,
+            _value_type: PhantomData,
+        })
+    }
+
+    /// Returns a double-ended iterator over the non-expired entries whose keys start with
+    /// `prefix`. See [`ReadableTable::prefix`].
+    pub fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<TtlRange<'_, K, V>> {
+        Ok(TtlRange {
+            inner: self.inner.prefix(prefix)?,
             _value_type: PhantomData,
         })
     }
@@ -470,6 +501,20 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTtlTable<K, V> {
         }
     }
 
+    /// Returns the values for the given keys, in the same order, with `None` for those that are
+    /// absent or expired. See [`ReadableTable::get_many`].
+    pub fn get_many<'a>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'a>>],
+    ) -> Result<Vec<Option<TtlAccessGuard<'_, V>>>> {
+        Ok(self
+            .inner
+            .get_many(keys)?
+            .into_iter()
+            .map(|guard| extract_ttl_guard_if_alive(guard?))
+            .collect())
+    }
+
     /// Returns a double-ended iterator over non-expired entries in the given range.
     pub fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<TtlRange<'_, K, V>>
     where
@@ -478,6 +523,15 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTtlTable<K, V> {
         let inner = self.inner.range(range)?;
         Ok(TtlRange {
             inner,
+            _value_type: PhantomData,
+        })
+    }
+
+    /// Returns a double-ended iterator over the non-expired entries whose keys start with
+    /// `prefix`. See [`ReadableTable::prefix`].
+    pub fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<TtlRange<'_, K, V>> {
+        Ok(TtlRange {
+            inner: self.inner.prefix(prefix)?,
             _value_type: PhantomData,
         })
     }

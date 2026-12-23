@@ -4,9 +4,10 @@ use crate::compat::{HashMap, Mutex};
 #[cfg(feature = "std")]
 use crate::db::CorruptPageInfo;
 use crate::db::TransactionGuard;
+use crate::key_prefix::KeyPrefix;
 use crate::multimap_table::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::sealed::Sealed;
-use crate::table::{PanicGuard, ReadableTableMetadata, TableStats};
+use crate::table::{DRAIN_BATCH, PanicGuard, ReadableTableMetadata, TableStats};
 use crate::tree_store::{
     AllPageNumbersBtreeIter, BRANCH, BranchAccessor, BranchMutator, Btree, BtreeHeader, BtreeMut,
     BtreeRangeIter, BtreeStats, Checksum, DEFERRED, LEAF, LeafAccessor, LeafMutator,
@@ -1162,6 +1163,14 @@ impl<K: Key + 'static, V: Key + 'static> MultimapRange<'_, K, V> {
             _lifetime: Default::default(),
         }
     }
+
+    // The entries of the table whose keys have the prefix, whatever the range of `self` is
+    fn into_prefix(self, prefix: &impl KeyPrefix<K>) -> Result<Self> {
+        Ok(Self {
+            inner: self.inner.into_prefix(prefix)?,
+            ..self
+        })
+    }
 }
 
 impl<'a, K: Key + 'static, V: Key + 'static> Iterator for MultimapRange<'a, K, V> {
@@ -1670,17 +1679,42 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
             .range(range)?
             .map(|result| result.map(|(k, _)| K::as_bytes(&k.value()).as_ref().to_vec()))
             .collect::<Result<Vec<_>>>()?;
+        self.remove_keys(&keys)?;
+        Ok(keys.len() as u64)
+    }
 
-        let mut count = 0u64;
-        for key_bytes in &keys {
-            let key = K::from_bytes(key_bytes);
+    /// Removes all keys (and their associated values) that start with `prefix`. See
+    /// [`ReadableMultimapTable::prefix`].
+    ///
+    /// Returns the number of keys removed
+    ///
+    /// If change data capture is enabled, every value is recorded as one deletion. These records
+    /// are kept in memory until the transaction is committed.
+    pub fn drain_prefix(&mut self, prefix: impl KeyPrefix<K>) -> Result<u64> {
+        let mut count = 0;
+        loop {
+            let keys = self
+                .tree
+                .prefix(&prefix)?
+                .take(DRAIN_BATCH)
+                .map(|entry| entry.map(|x| x.key_data()))
+                .collect::<Result<Vec<_>>>()?;
+            self.remove_keys(&keys)?;
+            count += keys.len() as u64;
+            if keys.len() < DRAIN_BATCH {
+                return Ok(count);
+            }
+        }
+    }
+
+    fn remove_keys(&mut self, keys: &[Vec<u8>]) -> Result {
+        for key in keys {
             // Consume the returned iterator to trigger page cleanup
-            for result in self.remove_all(&key)? {
+            for result in self.remove_all(K::from_bytes(key))? {
                 result?;
             }
-            count += 1;
         }
-        Ok(count)
+        Ok(())
     }
 
     /// Removes all keys (and their associated values) from the table
@@ -1839,6 +1873,14 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V> for Multima
             self.mem.clone(),
         ))
     }
+
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'_, K, V>> {
+        Ok(MultimapRange::new(
+            self.tree.prefix(&prefix)?,
+            self.transaction.transaction_guard(),
+            self.mem.clone(),
+        ))
+    }
 }
 
 impl<K: Key + 'static, V: Key + 'static> Sealed for MultimapTable<'_, K, V> {}
@@ -1858,6 +1900,14 @@ pub trait ReadableMultimapTable<K: Key + 'static, V: Key + 'static>: ReadableTab
     fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<MultimapRange<'_, K, V>>
     where
         KR: Borrow<K::SelfType<'a>> + 'a;
+
+    /// Returns a double-ended iterator over all keys that start with `prefix`, with their values
+    ///
+    /// See [`KeyPrefix`] for the types of keys that have prefixes, and
+    /// [`ReadableTable::prefix`](crate::ReadableTable::prefix) for examples.
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'_, K, V>> {
+        self.iter()?.into_prefix(&prefix)
+    }
 
     /// Returns an double-ended iterator over all elements in the table. Values are in ascending
     /// order.
@@ -1987,6 +2037,16 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
             self.mem.clone(),
         ))
     }
+
+    /// This method is like [`ReadableMultimapTable::prefix()`], but the iterator is reference
+    /// counted and keeps the transaction alive until it is dropped.
+    pub fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'static, K, V>> {
+        Ok(MultimapRange::new(
+            self.tree.prefix(&prefix)?,
+            self.transaction_guard.clone(),
+            self.mem.clone(),
+        ))
+    }
 }
 
 impl<K: Key + 'static, V: Key + 'static> ReadableTableMetadata for ReadOnlyMultimapTable<K, V> {
@@ -2048,6 +2108,10 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V>
             self.transaction_guard.clone(),
             self.mem.clone(),
         ))
+    }
+
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'_, K, V>> {
+        ReadOnlyMultimapTable::prefix(self, prefix)
     }
 }
 

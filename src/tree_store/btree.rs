@@ -36,6 +36,7 @@ fn count_visited_page(visited: &mut u64, mem: &TransactionalMemory) -> Result {
 }
 use crate::compat::Arc;
 use crate::db::TransactionGuard;
+use crate::key_prefix::KeyPrefix;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
     LeafAccessor, branch_checksum, is_leaf_intact, leaf_checksum, validate_tree_page,
@@ -59,7 +60,7 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::max;
 use core::marker::PhantomData;
-use core::ops::RangeBounds;
+use core::ops::{Range, RangeBounds};
 #[cfg(feature = "logging")]
 use log::trace;
 
@@ -864,6 +865,20 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
         self.read_tree()?.get(key)
     }
 
+    pub(crate) fn get_many<'k>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'k>>],
+    ) -> Result<Vec<Option<AccessGuard<'_, V>>>>
+    where
+        K: 'k,
+    {
+        self.read_tree()?.get_many(keys)
+    }
+
+    pub(crate) fn prefix(&self, prefix: &impl KeyPrefix<K>) -> Result<BtreeRangeIter<K, V>> {
+        self.read_tree()?.prefix(prefix)
+    }
+
     pub(crate) fn get_mut(
         &mut self,
         key: &K::SelfType<'_>,
@@ -1052,6 +1067,15 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
         K: 'a0,
     {
         let iter = self.range(range)?;
+        Ok(self.extract_iter_if(iter, predicate))
+    }
+
+    pub(crate) fn extract_prefix_if<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
+        &mut self,
+        prefix: &impl KeyPrefix<K>,
+        predicate: F,
+    ) -> Result<BtreeExtractIf<'_, K, V, F>> {
+        let iter = self.prefix(prefix)?;
         Ok(self.extract_iter_if(iter, predicate))
     }
 
@@ -1673,12 +1697,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                     let (start, end) = accessor.value_range(entry_index).ok_or_else(|| {
                         StorageError::invalid_entry_index(page.get_page_number(), entry_index)
                     })?;
-                    let guard = if self.compression().is_enabled() {
-                        AccessGuard::with_page_decompress(page, start..end)?
-                    } else {
-                        AccessGuard::with_page(page, start..end)
-                    };
-                    Ok(Some(guard))
+                    Ok(Some(self.value_guard(page, start..end)?))
                 } else {
                     Ok(None)
                 }
@@ -1696,6 +1715,107 @@ impl<K: Key, V: Value> Btree<K, V> {
                     child_checksum,
                     depth + 1,
                 )
+            }
+            x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
+        }
+    }
+
+    fn value_guard(&self, page: PageImpl, range: Range<usize>) -> Result<AccessGuard<'static, V>> {
+        if self.compression().is_enabled() {
+            AccessGuard::with_page_decompress(page, range)
+        } else {
+            Ok(AccessGuard::with_page(page, range))
+        }
+    }
+
+    /// Returns the values of `keys`, in the same order. Every page on the way to
+    /// them is only read once.
+    pub(crate) fn get_many<'k>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'k>>],
+    ) -> Result<Vec<Option<AccessGuard<'static, V>>>>
+    where
+        K: 'k,
+    {
+        let mut values = Vec::new();
+        values.resize_with(keys.len(), || None);
+        if let (Some(root_page), Some(header)) = (&self.cached_root, self.root) {
+            let mut queries: Vec<(K::AsBytes<'_>, usize)> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (K::as_bytes(key.borrow()), i))
+                .collect();
+            queries.sort_unstable_by(|(a, _), (b, _)| K::compare(a.as_ref(), b.as_ref()));
+            self.get_many_helper(root_page.clone(), &queries, &mut values, header.checksum, 0)?;
+        }
+        Ok(values)
+    }
+
+    // `queries` are sorted keys, each with the index of its value in `values`
+    fn get_many_helper(
+        &self,
+        page: PageImpl,
+        mut queries: &[(impl AsRef<[u8]>, usize)],
+        values: &mut [Option<AccessGuard<'static, V>>],
+        expected_checksum: Checksum,
+        depth: u32,
+    ) -> Result {
+        check_tree_depth(depth)?;
+        match page.memory()[0] {
+            LEAF => {
+                self.maybe_verify_page(&page, expected_checksum)?;
+                let accessor =
+                    LeafAccessor::new(page.memory(), K::fixed_width(), self.value_width())?;
+                let mut position = 0;
+                for (query, value_index) in queries {
+                    let found;
+                    (position, found) =
+                        accessor.position_by(position, |key| K::compare(query.as_ref(), key));
+                    if found {
+                        let (start, end) = accessor.value_range(position).ok_or_else(|| {
+                            StorageError::invalid_entry_index(page.get_page_number(), position)
+                        })?;
+                        values[*value_index] = Some(self.value_guard(page.clone(), start..end)?);
+                    }
+                }
+                Ok(())
+            }
+            BRANCH => {
+                self.maybe_verify_page(&page, expected_checksum)?;
+                let accessor = BranchAccessor::new(&page, K::fixed_width())?;
+                let mut min_child = 0;
+                while let Some((first, _)) = queries.first() {
+                    let (child_index, child_page) = accessor
+                        .child_for_key_by(min_child, |key| K::compare(first.as_ref(), key))?;
+                    let child_checksum = accessor.child_checksum(child_index).ok_or_else(|| {
+                        StorageError::invalid_child_checksum(page.get_page_number(), child_index)
+                    })?;
+                    let count = if child_index + 1 < accessor.count_children() {
+                        // No key in the child is greater than this one
+                        let last = accessor.key(child_index).ok_or_else(|| {
+                            StorageError::page_corrupted(
+                                page.get_page_number(),
+                                "Branch: key is outside the page",
+                            )
+                        })?;
+                        1 + count_leading(&queries[1..], |(query, _)| {
+                            K::compare(query.as_ref(), last).is_le()
+                        })
+                    } else {
+                        queries.len()
+                    };
+                    let (in_child, rest) = queries.split_at(count);
+                    self.get_many_helper(
+                        self.mem.get_page_extended(child_page, self.hint)?,
+                        in_child,
+                        values,
+                        child_checksum,
+                        depth + 1,
+                    )?;
+                    queries = rest;
+                    min_child = child_index + 1;
+                }
+                Ok(())
             }
             x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
         }
@@ -1840,6 +1960,17 @@ impl<K: Key, V: Value> Btree<K, V> {
         )
     }
 
+    pub(crate) fn prefix(&self, prefix: &impl KeyPrefix<K>) -> Result<BtreeRangeIter<K, V>> {
+        BtreeRangeIter::new_prefix(
+            prefix,
+            self.root.map(|x| x.root),
+            self.root.map(|x| x.checksum),
+            self.value_width(),
+            self.mem.clone(),
+            self.compression().is_enabled(),
+        )
+    }
+
     pub(crate) fn len(&self) -> Result<u64> {
         Ok(self.root.map_or(0, |x| x.length))
     }
@@ -1910,6 +2041,18 @@ impl<K: Key, V: Value> Drop for Btree<K, V> {
         // Make sure that we clear our reference to the root page, before the transaction guard goes out of scope
         self.cached_root = None;
     }
+}
+
+/// The number of items at the start of `sorted` for which `predicate` is true. It
+/// must be false for all items after the first one for which it is false. Fast if
+/// they are few.
+fn count_leading<T>(sorted: &[T], predicate: impl Fn(&T) -> bool) -> usize {
+    let mut end = 1;
+    while end <= sorted.len() && predicate(&sorted[end - 1]) {
+        end *= 2;
+    }
+    let start = end / 2;
+    start + sorted[start..sorted.len().min(end)].partition_point(predicate)
 }
 
 pub(crate) fn btree_stats(

@@ -41,7 +41,10 @@ fn serialize_tuple_elements_fixed(slices: &[&[u8]]) -> Vec<u8> {
     output
 }
 
-fn parse_lens<const N: usize>(fixed_width: [Option<usize>; N], data: &[u8]) -> (usize, [usize; N]) {
+pub(crate) fn parse_lens<const N: usize>(
+    fixed_width: [Option<usize>; N],
+    data: &[u8],
+) -> (usize, [usize; N]) {
     let mut result = [0; N];
     let mut offset = 0;
     for (i, &fixed) in fixed_width.iter().enumerate() {

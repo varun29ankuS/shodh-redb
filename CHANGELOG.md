@@ -12,6 +12,12 @@
   the firmware now selects the `portable-atomic` strategy, usually through its
   HAL. Before, builds for the ESP32-C2 and C3 with `esp-hal` failed. See the
   comment in `Cargo.toml`.
+* **Prefix scans:** `prefix` of normal, multimap and TTL tables iterates, in both
+  directions, over all keys that start with a byte string or string, or whose
+  first elements are those of a shorter tuple. It does not compile for keys such
+  as integers, whose order is not that of their bytes. `drain_prefix` and
+  `extract_prefix_if` remove such entries.
+* `get_many` returns the values of many keys at once, in the order of the keys.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.
 * On storage of fixed capacity, space that was freed can be used at once.

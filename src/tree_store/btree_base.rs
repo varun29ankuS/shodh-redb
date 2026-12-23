@@ -800,14 +800,23 @@ impl<'a> LeafAccessor<'a> {
     }
 
     pub(crate) fn position<K: Key>(&self, query: &[u8]) -> (usize, bool) {
-        // inclusive
-        let mut min_entry = 0;
+        self.position_by(0, |key| K::compare(query, key))
+    }
+
+    /// Like `position()`, but `compare` compares the query to a key, and the
+    /// entries before `min_entry` are known to be less than the query.
+    #[inline]
+    pub(super) fn position_by(
+        &self,
+        mut min_entry: usize,
+        compare: impl Fn(&[u8]) -> Ordering,
+    ) -> (usize, bool) {
         // inclusive. Start past end, since it might be positioned beyond the end of the leaf
         let mut max_entry = self.num_pairs();
         while min_entry < max_entry {
             let mid = min_entry.midpoint(max_entry);
             let key = self.key_unchecked(mid);
-            match K::compare(query, key) {
+            match compare(key) {
                 Ordering::Less => {
                     max_entry = mid;
                 }
@@ -1811,14 +1820,24 @@ impl<'a: 'b, 'b, T: Page + 'a> BranchAccessor<'a, 'b, T> {
         &self,
         query: &[u8],
     ) -> core::result::Result<(usize, PageNumber), StorageError> {
-        let mut min_child = 0; // inclusive
+        self.child_for_key_by(0, |key| K::compare(query, key))
+    }
+
+    /// Like `child_for_key()`, but `compare` compares the query to a key, and the
+    /// children before `min_child` are known to only have keys less than the query.
+    #[inline]
+    pub(super) fn child_for_key_by(
+        &self,
+        mut min_child: usize, // inclusive
+        compare: impl Fn(&[u8]) -> Ordering,
+    ) -> core::result::Result<(usize, PageNumber), StorageError> {
         let mut max_child = self.num_keys(); // inclusive
         while min_child < max_child {
             let mid = min_child.midpoint(max_child);
             let key = self.key(mid).ok_or_else(|| {
                 StorageError::Corrupted(format!("Branch: missing key at index {mid}"))
             })?;
-            match K::compare(query, key) {
+            match compare(key) {
                 Ordering::Less => {
                     max_child = mid;
                 }

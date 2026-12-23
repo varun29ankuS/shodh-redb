@@ -202,6 +202,23 @@ Row-level change streaming with cursors, retention pruning, and HLC timestamps.
 
 Multi-signal ranked retrieval fusing semantic similarity, temporal recency, causal proximity, and namespace/tag filtering into a single scored result set.
 
+### Prefix scans and reading many keys
+
+```rust
+const EVENTS: TableDefinition<&str, u64> = TableDefinition::new("events");
+const BY_USER: TableDefinition<(u64, &str), u64> = TableDefinition::new("by_user");
+
+for entry in events.prefix("user:42:")?.rev() { /* newest first */ }
+by_user.prefix((42,))?;              // all keys whose first element is 42
+events.drain_prefix("user:42:")?;    // delete everything of one user
+
+// Values in the order of the keys, `None` where there is no such key
+let values = events.get_many(&["user:1:a", "user:7:b", "user:1:c"])?;
+```
+
+Keys that are byte strings, strings, byte arrays or tuples have prefixes. Integers do not, because
+they are not ordered by their bytes; scanning them by prefix does not compile.
+
 ### Multimap tables
 
 Multiple values per key for tag indices, inverted lookups, and many-to-many relationships.

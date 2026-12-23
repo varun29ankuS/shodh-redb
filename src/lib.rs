@@ -97,6 +97,7 @@ pub use group_commit::{GroupCommitError, WriteBatch};
 pub use incremental::{IncrementalBackupReport, IncrementalImportReport, IncrementalSnapshot};
 #[cfg(feature = "std")]
 pub use integrity_scanner::{IntegrityScannerConfig, IntegrityScannerHandle, ScanCycleResult};
+pub use key_prefix::KeyPrefix;
 pub use legacy_tuple_types::Legacy;
 pub use multimap_table::{
     MultimapRange, MultimapTable, MultimapValue, ReadOnlyMultimapTable,
@@ -183,6 +184,7 @@ pub mod incremental;
 #[cfg(feature = "std")]
 pub mod integrity_scanner;
 pub mod ivfpq;
+mod key_prefix;
 mod legacy_tuple_types;
 pub mod merge;
 mod multimap_table;

@@ -18,6 +18,10 @@
 
 - **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller when `compact()` is called.
 
+- **Deleting many entries in one transaction**: Change data capture keeps every deleted entry, with its old value, in memory until the commit. This includes `drain_prefix()`.
+
+- **Prefixes**: The keys of a table can be scanned by prefix if they are byte strings, strings, byte arrays or tuples, but not if they are of a user-defined type. The elements of a tuple prefix must be equal to those of the key: a prefix of a string inside a tuple is not supported.
+
 ## TTL
 
 - **Lazy eviction**: Expired entries are not removed automatically. Call `purge_expired()` on each TTL table to reclaim space from expired entries. Purge frequency should be proportional to write rate — high-throughput tables may need purging every few seconds, low-write tables every few minutes. The cost of `purge_expired()` is O(expired entries), not O(total entries). File size grows monotonically until expired entries are purged and `compact()` is called.

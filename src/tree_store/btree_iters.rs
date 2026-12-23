@@ -1,5 +1,6 @@
 use crate::compat::Arc;
 use crate::compat::Mutex;
+use crate::key_prefix::KeyPrefix;
 use crate::tree_store::btree::check_tree_depth;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, Checksum, DEFERRED, LEAF, LeafAccessor, branch_checksum, is_leaf_intact,
@@ -18,6 +19,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::marker::PhantomData;
 use core::ops::Bound::{Excluded, Included, Unbounded};
 use core::ops::{Range, RangeBounds};
@@ -578,6 +580,9 @@ pub(crate) struct BtreeRangeIter<K: Key + 'static, V: Value + 'static> {
     include_left: bool,           // left is inclusive, instead of exclusive
     include_right: bool,          // right is inclusive, instead of exclusive
     compression_enabled: bool,
+    root: Option<PageNumber>,
+    root_checksum: Option<Checksum>,
+    fixed_value_size: Option<usize>,
     manager: Arc<TransactionalMemory>,
     _key_type: PhantomData<K>,
     _value_type: PhantomData<V>,
@@ -615,109 +620,158 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
         manager: Arc<TransactionalMemory>,
         compression_enabled: bool,
     ) -> Result<Self> {
+        let mut result = Self::empty(
+            table_root,
+            root_checksum,
+            fixed_value_size,
+            manager,
+            compression_enabled,
+        );
+        let Some(root) = table_root else {
+            return Ok(result);
+        };
         if range_is_empty::<K, KR, T>(query_range) {
-            return Ok(Self {
-                left: None,
-                right: None,
-                include_left: false,
-                include_right: false,
-                compression_enabled,
-                manager,
-                _key_type: Default::default(),
-                _value_type: Default::default(),
-            });
+            return Ok(result);
         }
-        if let Some(root) = table_root {
-            let (include_left, left) = match query_range.start_bound() {
-                Included(k) => find_iter_left::<K, V>(
-                    manager.get_page(root)?,
-                    None,
-                    K::as_bytes(k.borrow()).as_ref(),
-                    true,
-                    fixed_value_size,
-                    &manager,
-                    root_checksum,
-                    0,
-                )?,
-                Excluded(k) => find_iter_left::<K, V>(
-                    manager.get_page(root)?,
-                    None,
-                    K::as_bytes(k.borrow()).as_ref(),
-                    false,
-                    fixed_value_size,
-                    &manager,
-                    root_checksum,
-                    0,
-                )?,
-                Unbounded => {
-                    let state = find_iter_unbounded::<K, V>(
-                        manager.get_page(root)?,
-                        None,
-                        false,
-                        fixed_value_size,
-                        &manager,
-                        root_checksum,
-                        0,
-                    )?;
-                    (true, state)
-                }
-            };
-            let (include_right, right) = match query_range.end_bound() {
-                Included(k) => find_iter_right::<K, V>(
-                    manager.get_page(root)?,
-                    None,
-                    K::as_bytes(k.borrow()).as_ref(),
-                    true,
-                    fixed_value_size,
-                    &manager,
-                    root_checksum,
-                    0,
-                )?,
-                Excluded(k) => find_iter_right::<K, V>(
-                    manager.get_page(root)?,
-                    None,
-                    K::as_bytes(k.borrow()).as_ref(),
-                    false,
-                    fixed_value_size,
-                    &manager,
-                    root_checksum,
-                    0,
-                )?,
-                Unbounded => {
-                    let state = find_iter_unbounded::<K, V>(
-                        manager.get_page(root)?,
-                        None,
-                        true,
-                        fixed_value_size,
-                        &manager,
-                        root_checksum,
-                        0,
-                    )?;
-                    (true, state)
-                }
-            };
-            Ok(Self {
-                left,
-                right,
-                include_left,
-                include_right,
-                compression_enabled,
-                manager,
-                _key_type: Default::default(),
-                _value_type: Default::default(),
+        (result.include_left, result.left) = match query_range.start_bound() {
+            Included(k) => {
+                let query = K::as_bytes(k.borrow());
+                result.find_left(root, true, &|key: &[u8]| K::compare(query.as_ref(), key))?
+            }
+            Excluded(k) => {
+                let query = K::as_bytes(k.borrow());
+                result.find_left(root, false, &|key: &[u8]| K::compare(query.as_ref(), key))?
+            }
+            Unbounded => (true, result.find_unbounded(root, false)?),
+        };
+        (result.include_right, result.right) = match query_range.end_bound() {
+            Included(k) => {
+                let query = K::as_bytes(k.borrow());
+                result.find_right(root, true, &|key: &[u8]| K::compare(query.as_ref(), key))?
+            }
+            Excluded(k) => {
+                let query = K::as_bytes(k.borrow());
+                result.find_right(root, false, &|key: &[u8]| K::compare(query.as_ref(), key))?
+            }
+            Unbounded => (true, result.find_unbounded(root, true)?),
+        };
+        Ok(result)
+    }
+
+    /// Iterates over the entries whose keys have the prefix.
+    pub(crate) fn new_prefix(
+        prefix: &impl KeyPrefix<K>,
+        table_root: Option<PageNumber>,
+        root_checksum: Option<Checksum>,
+        fixed_value_size: Option<usize>,
+        manager: Arc<TransactionalMemory>,
+        compression_enabled: bool,
+    ) -> Result<Self> {
+        Self::empty(
+            table_root,
+            root_checksum,
+            fixed_value_size,
+            manager,
+            compression_enabled,
+        )
+        .into_prefix(prefix)
+    }
+
+    /// Iterates over the entries of the same tree whose keys have the prefix,
+    /// whatever the range of `self` is.
+    pub(crate) fn into_prefix(mut self, prefix: &impl KeyPrefix<K>) -> Result<Self> {
+        self.close();
+        let Some(root) = self.root else {
+            return Ok(self);
+        };
+        prefix
+            .with_position(|position| {
+                // Search for the gaps before the first and after the last key with the
+                // prefix. No key is equal to those, so the inclusion of an equal key
+                // does not matter.
+                (self.include_left, self.left) =
+                    self.find_left(root, true, &|key: &[u8]| match position(key) {
+                        Ordering::Greater => Ordering::Greater,
+                        Ordering::Equal | Ordering::Less => Ordering::Less,
+                    })?;
+                (self.include_right, self.right) =
+                    self.find_right(root, false, &|key: &[u8]| match position(key) {
+                        Ordering::Less => Ordering::Less,
+                        Ordering::Equal | Ordering::Greater => Ordering::Greater,
+                    })?;
+                Ok(())
             })
-        } else {
-            Ok(Self {
-                left: None,
-                right: None,
-                include_left: false,
-                include_right: false,
-                compression_enabled,
-                manager,
-                _key_type: Default::default(),
-                _value_type: Default::default(),
-            })
+            .map(|()| self)
+    }
+
+    fn empty(
+        root: Option<PageNumber>,
+        root_checksum: Option<Checksum>,
+        fixed_value_size: Option<usize>,
+        manager: Arc<TransactionalMemory>,
+        compression_enabled: bool,
+    ) -> Self {
+        Self {
+            left: None,
+            right: None,
+            include_left: false,
+            include_right: false,
+            compression_enabled,
+            root,
+            root_checksum,
+            fixed_value_size,
+            manager,
+            _key_type: Default::default(),
+            _value_type: Default::default(),
         }
+    }
+
+    fn find_left(
+        &self,
+        root: PageNumber,
+        include_query: bool,
+        compare: &impl Fn(&[u8]) -> Ordering,
+    ) -> Result<(bool, Option<RangeIterState>)> {
+        find_iter_left::<K, V>(
+            self.manager.get_page(root)?,
+            None,
+            compare,
+            include_query,
+            self.fixed_value_size,
+            &self.manager,
+            self.root_checksum,
+            0,
+        )
+    }
+
+    fn find_right(
+        &self,
+        root: PageNumber,
+        include_query: bool,
+        compare: &impl Fn(&[u8]) -> Ordering,
+    ) -> Result<(bool, Option<RangeIterState>)> {
+        find_iter_right::<K, V>(
+            self.manager.get_page(root)?,
+            None,
+            compare,
+            include_query,
+            self.fixed_value_size,
+            &self.manager,
+            self.root_checksum,
+            0,
+        )
+    }
+
+    fn find_unbounded(&self, root: PageNumber, reverse: bool) -> Result<Option<RangeIterState>> {
+        find_iter_unbounded::<K, V>(
+            self.manager.get_page(root)?,
+            None,
+            reverse,
+            self.fixed_value_size,
+            &self.manager,
+            self.root_checksum,
+            0,
+        )
     }
 
     fn close(&mut self) {
@@ -974,7 +1028,7 @@ fn find_iter_unbounded<K: Key, V: Value>(
 fn find_iter_left<K: Key, V: Value>(
     page: PageImpl,
     mut parent: Option<Box<RangeIterState>>,
-    query: &[u8],
+    compare: &impl Fn(&[u8]) -> Ordering, // compares the query to a key
     include_query: bool,
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
@@ -996,7 +1050,7 @@ fn find_iter_left<K: Key, V: Value>(
             if accessor.num_pairs() == 0 {
                 return Ok((false, None));
             }
-            let (mut position, found) = accessor.position::<K>(query);
+            let (mut position, found) = accessor.position_by(0, compare);
             let include = if position < accessor.num_pairs() {
                 include_query || !found
             } else {
@@ -1016,7 +1070,7 @@ fn find_iter_left<K: Key, V: Value>(
         }
         BRANCH => {
             let accessor = BranchAccessor::new(&page, K::fixed_width())?;
-            let (child_index, child_page_number) = accessor.child_for_key::<K>(query)?;
+            let (child_index, child_page_number) = accessor.child_for_key_by(0, compare)?;
             let child_checksum = accessor.child_checksum(child_index);
             let child_page = manager.get_page(child_page_number)?;
             if child_index + 1 < accessor.count_children() {
@@ -1031,7 +1085,7 @@ fn find_iter_left<K: Key, V: Value>(
             find_iter_left::<K, V>(
                 child_page,
                 parent,
-                query,
+                compare,
                 include_query,
                 fixed_value_size,
                 manager,
@@ -1047,7 +1101,7 @@ fn find_iter_left<K: Key, V: Value>(
 fn find_iter_right<K: Key, V: Value>(
     page: PageImpl,
     mut parent: Option<Box<RangeIterState>>,
-    query: &[u8],
+    compare: &impl Fn(&[u8]) -> Ordering, // compares the query to a key
     include_query: bool,
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
@@ -1069,7 +1123,7 @@ fn find_iter_right<K: Key, V: Value>(
             if accessor.num_pairs() == 0 {
                 return Ok((false, None));
             }
-            let (mut position, found) = accessor.position::<K>(query);
+            let (mut position, found) = accessor.position_by(0, compare);
             let include = if position < accessor.num_pairs() {
                 include_query && found
             } else {
@@ -1089,7 +1143,7 @@ fn find_iter_right<K: Key, V: Value>(
         }
         BRANCH => {
             let accessor = BranchAccessor::new(&page, K::fixed_width())?;
-            let (child_index, child_page_number) = accessor.child_for_key::<K>(query)?;
+            let (child_index, child_page_number) = accessor.child_for_key_by(0, compare)?;
             let child_checksum = accessor.child_checksum(child_index);
             let child_page = manager.get_page(child_page_number)?;
             if child_index > 0 && accessor.child_page(child_index - 1).is_some() {
@@ -1104,7 +1158,7 @@ fn find_iter_right<K: Key, V: Value>(
             find_iter_right::<K, V>(
                 child_page,
                 parent,
-                query,
+                compare,
                 include_query,
                 fixed_value_size,
                 manager,

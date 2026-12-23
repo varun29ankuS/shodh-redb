@@ -32,6 +32,8 @@
   the known cases, and stored vector index settings are verified before use.
 * **Compression** works with multimap tables, `insert_reserve`, persistent
   savepoints and raw iteration.
+* `compression_zstd` requires `zstd` 0.13.4 because of security advisories for
+  earlier versions. Its license changed from MIT to BSD-3-Clause.
 
 ## 0.6.0 - 2026-09-02
 

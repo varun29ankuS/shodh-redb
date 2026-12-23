@@ -509,6 +509,11 @@ impl PagedCachedFile {
         Ok(())
     }
 
+    /// The largest length the storage can have, if there is a fixed limit.
+    pub(super) fn capacity(&self) -> Option<u64> {
+        self.file.file.capacity()
+    }
+
     // Caller should invalidate all cached pages that are no longer valid
     pub(super) fn resize(&self, len: u64) -> Result {
         // Design: full read-cache invalidation on flush. Fine-grained tracking
@@ -542,6 +547,10 @@ impl PagedCachedFile {
     pub(super) fn ensure_len(&self, len: u64) -> Result {
         let current = self.file.len()?;
         if len > current {
+            // Refused here because an error from the backend is fatal
+            if self.capacity().is_some_and(|capacity| len > capacity) {
+                return Err(StorageError::OutOfSpace);
+            }
             self.file.set_len(len)?;
         }
         Ok(())

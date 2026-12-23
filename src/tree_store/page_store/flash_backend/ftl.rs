@@ -429,6 +429,21 @@ impl<H: FlashHardware> FlashTranslationLayer<H> {
         Ok(self.state.read().logical_len)
     }
 
+    /// The longest storage of which every block can be written.
+    ///
+    /// Besides the blocks that copy-on-write needs, one in 50 is set aside, so
+    /// that a few of them can go bad before a full storage is affected.
+    pub fn capacity(&self) -> u64 {
+        let state = self.state.read();
+        let bad = state.erase_counts.len() - state.bad_blocks.usable_block_count();
+        let blocks = state
+            .geometry
+            .logical_block_count()
+            .saturating_sub(bad)
+            .saturating_sub(state.geometry.total_blocks / 50);
+        u64::from(blocks) * u64::from(state.geometry.erase_block_size)
+    }
+
     /// Make every write and length change so far durable.
     pub fn sync(&self) -> core::result::Result<(), BackendError> {
         self.state.write().commit_journal()

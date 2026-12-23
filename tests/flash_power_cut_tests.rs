@@ -10,8 +10,9 @@
 //! writing to a block that was not erased corrupts it instead of succeeding.
 
 use shodh_redb::{
-    BackendError, Builder, Database, FlashBackend, FlashGeometry, FlashHardware, ReadableDatabase,
-    ReadableTableMetadata, StorageBackend, TableDefinition,
+    BackendError, Builder, CommitError, Database, Error, FlashBackend, FlashGeometry,
+    FlashHardware, ReadableDatabase, ReadableTableMetadata, StorageBackend, StorageError,
+    TableDefinition,
 };
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
@@ -641,4 +642,136 @@ fn regrown_space_reads_as_zeros() {
     backend.read(0, &mut read).unwrap();
     assert!(read[..100] == [0xEE; 100]);
     assert!(read[100..].iter().all(|&b| b == 0));
+}
+
+// ---------------------------------------------------------------------------
+// Running out of space
+// ---------------------------------------------------------------------------
+
+fn insert_rows(db: &Database, keys: &[u64], len: usize) -> Result<(), Error> {
+    let txn = db.begin_write()?;
+    {
+        let mut table = txn.open_table(TABLE)?;
+        for key in keys {
+            table.insert(key, value_for(*key, len).as_slice())?;
+        }
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+fn delete_rows(db: &Database, keys: &[u64]) -> Result<(), Error> {
+    let txn = db.begin_write()?;
+    {
+        let mut table = txn.open_table(TABLE)?;
+        for key in keys {
+            assert!(table.remove(key)?.is_some());
+        }
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+fn assert_rows(db: &Database, keys: &[u64], len: usize, context: &str) {
+    let txn = db.begin_read().unwrap();
+    let table = txn.open_table(TABLE).unwrap();
+    assert_eq!(table.len().unwrap(), keys.len() as u64, "{context}");
+    for key in keys {
+        let stored = table.get(key).unwrap().unwrap();
+        assert!(stored.value() == value_for(*key, len), "{context}: {key}");
+    }
+}
+
+/// A full chip refuses to insert, still deletes, and then inserts again. This
+/// must go on forever, for any size of chip and of row.
+#[test]
+fn a_full_chip_can_be_emptied_and_filled_again() {
+    for (blocks, len, batch) in [
+        (100, 100, 20),
+        (160, 3000, 3),
+        (448, 20 * 1024, 1),
+        (448, 600, 50),
+    ] {
+        let context = format!("{blocks} blocks, {len} byte rows");
+        let mut chip = Chip::blank(esp32(blocks));
+        let mut next_key = 0;
+        let mut keys: Vec<u64> = Vec::new();
+        let mut most = 0;
+        for round in 0..6 {
+            let mut db = open(&chip).unwrap_or_else(|e| panic!("{context}: {e}"));
+            loop {
+                let new: Vec<u64> = (next_key..next_key + batch).collect();
+                next_key += batch;
+                match insert_rows(&db, &new, len) {
+                    Ok(()) => keys.extend(new),
+                    Err(Error::OutOfSpace) => break,
+                    Err(e) => panic!("{context}, round {round}: {e}"),
+                }
+                assert!(next_key < 100_000, "{context}: never full");
+            }
+            assert_rows(&db, &keys, len, &context);
+            // The space that was freed before is used again
+            most = most.max(keys.len());
+            assert!(
+                keys.len() * 4 >= most * 3,
+                "{context}: {} of {most}",
+                keys.len()
+            );
+
+            for some in keys
+                .drain(..keys.len() / 2)
+                .collect::<Vec<_>>()
+                .chunks(batch as usize)
+            {
+                delete_rows(&db, some).unwrap_or_else(|e| panic!("{context}, delete: {e}"));
+            }
+            assert_rows(&db, &keys, len, &context);
+            assert!(db.check_integrity().unwrap(), "{context}");
+            drop(db);
+            chip = chip.power_cycle();
+        }
+        let stored = most * len;
+        let raw = blocks as usize * SECTOR;
+        eprintln!("{context}: {}% of the chip holds rows", stored * 100 / raw);
+        assert!(stored * 4 > raw, "{context}: only {stored} bytes fitted");
+    }
+}
+
+/// An insert that runs out of space part way may have changed half of a tree.
+/// Its transaction must not be committed, however the caller handles the error.
+#[test]
+fn a_transaction_that_ran_out_of_space_cannot_be_committed() {
+    let chip = Chip::blank(esp32(160));
+    let mut db = open(&chip).unwrap();
+    insert_rows(&db, &[1, 2, 3], 3000).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(TABLE).unwrap();
+        // Overwriting in place through get_mut() is not limited to the space
+        // that inserts may use, so this fails only when nothing is left.
+        let mut len = 3000;
+        let failed = loop {
+            let mut value = table.get_mut(&2).unwrap().unwrap();
+            if value.insert(vec![7u8; len].as_slice()).is_err() {
+                break true;
+            }
+            len += 3000;
+            if len > 1024 * 1024 {
+                break false;
+            }
+        };
+        assert!(failed);
+        assert!(matches!(
+            table.insert(&9, [1u8; 10].as_slice()),
+            Err(StorageError::OutOfSpace)
+        ));
+    }
+    assert!(matches!(
+        txn.commit(),
+        Err(CommitError::Storage(StorageError::OutOfSpace))
+    ));
+    assert_rows(&db, &[1, 2, 3], 3000, "after the failure");
+    insert_rows(&db, &[4], 3000).unwrap();
+    assert_rows(&db, &[1, 2, 3, 4], 3000, "afterwards");
+    assert!(db.check_integrity().unwrap());
 }

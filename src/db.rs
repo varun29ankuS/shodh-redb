@@ -71,6 +71,19 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// Writes the specified array to the storage.
     fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendError>;
 
+    /// The largest length that the storage can have, if there is a limit that
+    /// is known in advance, as on a flash chip or a partition.
+    ///
+    /// Every byte below it must be writable. The database never makes the
+    /// storage longer, except for one that already is. Inserting fails with
+    /// [`StorageError::OutOfSpace`] a little before the limit is reached, so
+    /// that there is always room left to delete something.
+    ///
+    /// The limit may become lower over time, for example when blocks wear out.
+    fn capacity(&self) -> Option<u64> {
+        None
+    }
+
     /// Release any resources held by the backend
     ///
     /// Note: redb will not access the backend after calling this method and will call it exactly

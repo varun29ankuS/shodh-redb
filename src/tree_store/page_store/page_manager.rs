@@ -44,6 +44,13 @@ pub(crate) const MAX_MAX_PAGE_ORDER: u8 = 20;
 pub(super) const MIN_USABLE_PAGES: u32 = 10;
 const MIN_DESIRED_USABLE_BYTES: u64 = 1024 * 1024;
 
+// Limits for the share of a storage with fixed capacity that inserts leave free.
+const MIN_RESERVED_PAGES: u64 = 16;
+const MAX_RESERVED_PAGES: u64 = 256;
+// The pages from the root to a leaf, in the table and in the trees that record
+// tables and freed pages, with some margin for splits.
+const PAGES_PER_INSERT: u64 = 8;
+
 pub(super) const INITIAL_REGIONS: u32 = 1000; // Enough for a 4TiB database
 
 // Original file format. No lengths stored with btrees
@@ -152,6 +159,9 @@ pub(crate) struct TransactionalMemory {
     // Design: lightweight guard retained independent of CheckedBackend, which
     // may not be enabled in all configurations.
     needs_recovery: AtomicBool,
+    // An allocation failed for lack of space. The operation that needed it may
+    // have been half done, so the transaction can only be aborted.
+    out_of_space: AtomicBool,
     /// Set when a commit slot failed its checksum on open and the other slot
     /// was used instead. Carries `(discarded_transaction_id,
     /// recovered_transaction_id)`. Written once during construction.
@@ -318,13 +328,27 @@ impl TransactionalMemory {
             );
             let tracker_space =
                 (page_size * region_tracker_required_bytes.div_ceil(page_size)) as u64;
-            let starting_size = size + tracker_space;
+            let mut starting_size = size + tracker_space;
 
             let page_size_u64 = u64::try_from(page_size)
                 .map_err(|_| StorageError::invalid_config("page_size exceeds u64 range"))?;
             let page_capacity = (region_size / page_size_u64)
                 .try_into()
                 .map_err(|_| StorageError::invalid_config("page_capacity exceeds u32 range"))?;
+            if let Some(capacity) = storage.capacity() {
+                let available = DatabaseLayout::max_usable_bytes(
+                    capacity.saturating_sub(DB_HEADER_SIZE as u64),
+                    page_capacity,
+                    NO_HEADER,
+                    page_size.try_into().map_err(|_| {
+                        StorageError::invalid_config("page_size exceeds target integer range")
+                    })?,
+                );
+                if available < page_size_u64 * u64::from(MIN_USABLE_PAGES) {
+                    return Err(StorageError::OutOfSpace.into());
+                }
+                starting_size = min(starting_size, available);
+            }
             let layout = DatabaseLayout::calculate(
                 starting_size,
                 page_capacity,
@@ -517,6 +541,7 @@ impl TransactionalMemory {
             allocated_since_commit: Mutex::new(Default::default()),
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
+            out_of_space: AtomicBool::new(false),
             commit_slot_rollback,
             storage,
             state: Mutex::new(state),
@@ -634,6 +659,7 @@ impl TransactionalMemory {
             allocated_since_commit: Mutex::new(Default::default()),
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
+            out_of_space: AtomicBool::new(false),
             commit_slot_rollback: None,
             storage,
             state: Mutex::new(state),
@@ -1873,6 +1899,75 @@ impl TransactionalMemory {
         Ok(())
     }
 
+    /// The usable bytes the B-tree part of the file can have at most, if the
+    /// storage has a fixed capacity. The blobs and the header mirror follow it.
+    fn max_usable_bytes(&self, layout: DatabaseLayout, blob_len: u64) -> Option<u64> {
+        let capacity = self.storage.capacity()?;
+        Some(DatabaseLayout::max_usable_bytes(
+            capacity
+                .saturating_sub(DB_HEADER_SIZE as u64)
+                .saturating_sub(blob_len),
+            layout.full_region_layout().num_pages(),
+            layout.full_region_layout().get_header_pages(),
+            self.page_size,
+        ))
+    }
+
+    /// Offset and length of the blob region, including changes of the current
+    /// transaction. The offset is zero if there is none.
+    fn effective_blob_region(&self, state: &InMemoryState) -> (u64, u64) {
+        let pending = self.pending_blob_state.lock();
+        if pending.region_offset > 0 {
+            return (pending.region_offset, pending.region_length);
+        }
+        let slot = if self.read_from_secondary.load(Ordering::Acquire) {
+            state.header.secondary_slot()
+        } else {
+            state.header.primary_slot()
+        };
+        (slot.blob_region_offset, slot.blob_region_length)
+    }
+
+    /// Fails if storing `len` more bytes would use up the space that is kept
+    /// for deleting and committing. Both need free pages, since nothing is
+    /// overwritten in place, so without a reserve a full database would stay
+    /// full.
+    pub(crate) fn check_space_for(&self, len: usize) -> Result {
+        if self.storage.capacity().is_none() {
+            return Ok(());
+        }
+        let state = self.state.lock();
+        let layout = state.header.layout();
+        let (_, blob_len) = self.effective_blob_region(&state);
+        let Some(max_usable) = self.max_usable_bytes(layout, blob_len) else {
+            return Ok(());
+        };
+        let page_size = u64::from(self.page_size);
+        let mut available = max_usable.saturating_sub(layout.usable_bytes()) / page_size;
+        for region in 0..layout.num_regions() {
+            available += u64::from(state.get_region(region)?.count_free_pages());
+        }
+        let reserve = (max_usable / page_size / 8).clamp(MIN_RESERVED_PAGES, MAX_RESERVED_PAGES);
+        // Allocations are rounded up to a power of two pages, and the pages on
+        // the path to the entry are copied.
+        let needed = (len as u64).div_ceil(page_size).next_power_of_two() + PAGES_PER_INSERT;
+        if available < reserve + needed {
+            return Err(StorageError::OutOfSpace);
+        }
+        Ok(())
+    }
+
+    /// Whether the current transaction can no longer be committed, because an
+    /// allocation failed.
+    pub(crate) fn is_out_of_space(&self) -> bool {
+        self.out_of_space.load(Ordering::Acquire)
+    }
+
+    /// To be called when a transaction begins or is about to be rolled back.
+    pub(crate) fn clear_out_of_space(&self) {
+        self.out_of_space.store(false, Ordering::Release);
+    }
+
     pub(crate) fn allocate_helper(
         &self,
         allocation_size: usize,
@@ -1881,6 +1976,10 @@ impl TransactionalMemory {
     ) -> Result<PageMut> {
         let required_pages = allocation_size.div_ceil(self.get_page_size());
         let required_order = ceil_log2(required_pages);
+
+        if self.out_of_space.load(Ordering::Acquire) {
+            return Err(StorageError::OutOfSpace);
+        }
 
         let mut state = self.state.lock();
 
@@ -1899,7 +1998,12 @@ impl TransactionalMemory {
         {
             page_number
         } else {
-            self.grow(&mut state, required_order)?;
+            if let Err(error) = self.grow(&mut state, required_order) {
+                if matches!(error, StorageError::OutOfSpace) {
+                    self.out_of_space.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
             // `grow` is expected to make room, and on a healthy file it does.
             // It extends a layout that was read off disk though, so a corrupt
             // one can leave the retry with nothing to hand back, and unwrapping
@@ -1909,7 +2013,12 @@ impl TransactionalMemory {
             //
             // An allocation that cannot be satisfied is a storage condition,
             // not a logic bug, so report it. Found by `fuzz_db_image`.
+            // With a fixed capacity, the last step may have been a short one.
             Self::allocate_helper_retry(&mut state, required_order, lowest)?.ok_or_else(|| {
+                if self.storage.capacity().is_some() {
+                    self.out_of_space.store(true, Ordering::Release);
+                    return StorageError::OutOfSpace;
+                }
                 StorageError::Corrupted(alloc::format!(
                     "failed to allocate {allocation_size} bytes (order {required_order}) after growing the file"
                 ))
@@ -2050,7 +2159,7 @@ impl TransactionalMemory {
             2u64.pow(required_order_allocation.into()) * u64::from(state.header.page_size());
         let max_region_size = u64::from(state.header.layout().full_region_layout().num_pages())
             * u64::from(state.header.page_size());
-        let next_desired_size = if layout.num_full_regions() > 0 {
+        let mut next_desired_size = if layout.num_full_regions() > 0 {
             if let Some(trailing) = layout.trailing_region_layout() {
                 if 2 * required_growth < max_region_size - trailing.usable_bytes() {
                     // Fill out the trailing region
@@ -2069,6 +2178,13 @@ impl TransactionalMemory {
                 layout.usable_bytes() + required_growth * 2,
             )
         };
+        let (_, blob_len) = self.effective_blob_region(state);
+        if let Some(max_usable) = self.max_usable_bytes(layout, blob_len) {
+            next_desired_size = min(next_desired_size, max_usable);
+            if next_desired_size <= layout.usable_bytes() {
+                return Err(StorageError::OutOfSpace);
+            }
+        }
 
         let new_layout = DatabaseLayout::calculate(
             next_desired_size,

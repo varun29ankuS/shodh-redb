@@ -232,6 +232,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         if value_len + key_len > MAX_PAIR_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len + key_len));
         }
+        self.tree.check_space_for(key.borrow(), value_len)?;
         let result = self.tree.insert(key.borrow(), value.borrow())?;
         if self.transaction.cdc_log.is_some() {
             let old_value = result
@@ -360,6 +361,7 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> Table<'_, K, V> {
         if value_length + key_len > MAX_PAIR_LENGTH {
             return Err(StorageError::ValueTooLarge(value_length + key_len));
         }
+        self.tree.check_space_for(key.borrow(), value_length)?;
         self.tree.insert_reserve(key.borrow(), value_length)
     }
 }

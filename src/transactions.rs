@@ -2581,6 +2581,9 @@ impl WriteTransaction {
     /// The parts of a commit that can fail for a valid transaction, done while
     /// it can still be aborted.
     fn prepare_commit(&self) -> Result<(), CommitError> {
+        if self.mem.is_out_of_space() {
+            return Err(StorageError::OutOfSpace.into());
+        }
         if matches!(self.durability, InternalDurability::None) {
             self.transaction_tracker.check_non_durable_capacity()?;
         }
@@ -2881,6 +2884,7 @@ impl WriteTransaction {
     fn abort_inner(&mut self) -> Result {
         #[cfg(feature = "logging")]
         debug!("Aborting transaction id={:?}", self.transaction_id);
+        self.mem.clear_out_of_space();
         self.tables.lock().table_tree.clear_root_updates_and_close();
         for savepoint in self.created_persistent_savepoints.lock().iter() {
             match self.delete_persistent_savepoint(savepoint.0) {

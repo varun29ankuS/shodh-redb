@@ -853,6 +853,13 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
         }
     }
 
+    /// Fails if the storage has a fixed capacity and an entry of this size
+    /// would take the space kept for deleting and committing.
+    pub(crate) fn check_space_for(&self, key: &K::SelfType<'_>, value_len: usize) -> Result {
+        self.mem
+            .check_space_for(K::as_bytes(key).as_ref().len() + value_len)
+    }
+
     pub(crate) fn get(&self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'_, V>>> {
         self.read_tree()?.get(key)
     }

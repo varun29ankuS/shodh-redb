@@ -77,11 +77,10 @@ pub struct FlashWearStats {
 ///
 /// # A full device
 ///
-/// When no space is left, writes that need new blocks fail and committed data
-/// stays readable. The database is not told how much space the device has, so
-/// a full device can refuse a transaction that only deletes: that one, too, may
-/// write to a part of the file that never had a block. Keep a margin free, and
-/// delete before the device is full rather than after.
+/// The database knows the capacity of the device. Inserting fails with
+/// [`StorageError::OutOfSpace`](crate::StorageError::OutOfSpace) while there is
+/// still room to delete something and commit, after which the space is used
+/// again.
 ///
 /// # Deleted data
 ///
@@ -187,6 +186,10 @@ impl<H: FlashHardware> StorageBackend for FlashBackend<H> {
 
     fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendError> {
         self.ftl.write(offset, data)
+    }
+
+    fn capacity(&self) -> Option<u64> {
+        Some(self.ftl.capacity())
     }
 
     fn close(&self) -> core::result::Result<(), BackendError> {

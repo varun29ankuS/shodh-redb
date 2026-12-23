@@ -461,7 +461,7 @@ fn rejects_invalid_definitions() {
         GraphIndexDefinition::new("a", 1 << 20, DistanceMetric::Cosine),
         GraphIndexDefinition::new("a", 8, DistanceMetric::Manhattan),
         NEW.with_links(0),
-        NEW.with_max_degree(4),
+        NEW.with_links(3).with_max_degree(3),
         NEW.with_max_degree(10_000),
         NEW.with_ef_construction(1),
         NEW.with_ef_search(0),
@@ -515,7 +515,7 @@ fn equal_vectors() {
         let found = index.search(&same, &GraphSearchParams::top_k(120)).unwrap();
         assert_eq!(found.len(), 120);
         let equal = found.iter().filter(|x| x.distance == 0.0).count();
-        assert!(equal >= 114, "{equal} of 120");
+        assert_eq!(equal, 120);
         index.verify().unwrap();
         assert_eq!(index.remove_batch(0..290).unwrap(), 290);
         index.verify().unwrap();

@@ -3,8 +3,13 @@
 //! Layout, little-endian:
 //! - id of the vector (8), highest level of the node (1), zero (7)
 //! - the vector (4 per dimension)
-//! - for each link: node number (6), factor (4), offset (4), signs (1 bit per
-//!   dimension, see [`super::quantize`])
+//! - for each link: node number (6, the highest bit says whether the link is
+//!   kept), id of the vector it leads to (8), factor (4), offset (4), signs
+//!   (1 bit per dimension, see [`super::quantize`])
+//!
+//! The kept links of a level are a tree of all its nodes: with them alone, there
+//! is exactly one way from each node to each other. So whatever happens to the
+//! other links, no node is cut off.
 
 use alloc::vec::Vec;
 
@@ -13,7 +18,9 @@ use super::quantize::{Code, signed_sum};
 use crate::vector_ops::write_f32_le;
 
 pub(super) const HEADER: usize = 16;
-pub(super) const LINK_HEADER: usize = 14;
+pub(super) const LINK_HEADER: usize = 22;
+/// In the last byte of a node number: the link must not be given up.
+const KEPT: u8 = 0x80;
 const NODE_BITS: u32 = 48;
 
 /// Key of a record in the table of nodes.
@@ -21,8 +28,10 @@ pub(super) fn node_key(level: u8, node: u64) -> u64 {
     (u64::from(level) << NODE_BITS) | node
 }
 
-pub(super) fn node_of_key(key: u64) -> u64 {
-    key & ((1 << NODE_BITS) - 1)
+/// Returns the level and the node number. The level can be any number if the
+/// key is damaged.
+pub(super) fn split_key(key: u64) -> (u64, u64) {
+    (key >> NODE_BITS, key & ((1 << NODE_BITS) - 1))
 }
 
 /// Sizes that all records of an index share.
@@ -77,24 +86,35 @@ impl Shape {
         })
     }
 
-    pub(super) fn add_link(record: &mut Vec<u8>, node: u64, code: &Code) {
+    pub(super) fn add_link(record: &mut Vec<u8>, node: u64, id: u64, kept: bool, code: &Code) {
         record.extend_from_slice(&node.to_le_bytes()[..6]);
+        if kept && let Some(last) = record.last_mut() {
+            *last |= KEPT;
+        }
+        record.extend_from_slice(&id.to_le_bytes());
         record.extend_from_slice(&code.factor.to_le_bytes());
         record.extend_from_slice(&code.offset.to_le_bytes());
         record.extend_from_slice(&code.signs);
     }
 
-    /// Returns whether there was such a link.
-    pub(super) fn remove_link(self, record: &mut Vec<u8>, node: u64) -> bool {
-        let position = match self.read(record) {
-            Ok(view) => view.links().position(|link| link.node == node),
-            Err(_) => None,
-        };
-        let Some(position) = position else {
+    fn find_link(self, record: &[u8], node: u64) -> Option<usize> {
+        let position = (self.read(record).ok()?.links()).position(|link| link.node == node)?;
+        Some(self.links_start() + position * self.link_size())
+    }
+
+    /// Does nothing if there is no such link.
+    pub(super) fn remove_link(self, record: &mut Vec<u8>, node: u64) {
+        if let Some(start) = self.find_link(record, node) {
+            record.drain(start..start + self.link_size());
+        }
+    }
+
+    /// Mark a link as kept. Returns whether there is such a link.
+    pub(super) fn keep_link(self, record: &mut [u8], node: u64) -> bool {
+        let Some(start) = self.find_link(record, node) else {
             return false;
         };
-        let start = self.links_start() + position * self.link_size();
-        record.drain(start..start + self.link_size());
+        record[start + 5] |= KEPT;
         true
     }
 }
@@ -110,11 +130,15 @@ fn f32_at(bytes: &[u8], at: usize) -> f32 {
     f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    let mut value = [0; 8];
+    value.copy_from_slice(&bytes[at..at + 8]);
+    u64::from_le_bytes(value)
+}
+
 impl<'a> Record<'a> {
     pub(super) fn id(self) -> u64 {
-        let mut id = [0; 8];
-        id.copy_from_slice(&self.bytes[..8]);
-        u64::from_le_bytes(id)
+        u64_at(self.bytes, 0)
     }
 
     pub(super) fn level(self) -> u8 {
@@ -142,21 +166,34 @@ impl<'a> Record<'a> {
             .chunks_exact(self.shape.link_size())
             .map(|bytes| Link {
                 node: u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], 0, 0,
+                    bytes[0],
+                    bytes[1],
+                    bytes[2],
+                    bytes[3],
+                    bytes[4],
+                    bytes[5] & !KEPT,
+                    0,
+                    0,
                 ]),
-                factor: f32_at(bytes, 6),
-                offset: f32_at(bytes, 10),
+                kept: bytes[5] & KEPT != 0,
+                id: u64_at(bytes, 6),
+                factor: f32_at(bytes, 14),
+                offset: f32_at(bytes, 18),
                 signs: &bytes[LINK_HEADER..],
             })
     }
 
-    pub(super) fn has_link(self, node: u64) -> bool {
-        self.links().any(|link| link.node == node)
+    pub(super) fn kept_degree(self) -> usize {
+        self.links().filter(|link| link.kept).count()
     }
 }
 
 pub(super) struct Link<'a> {
     pub node: u64,
+    /// Id of the vector of this node, so that a filter can be checked without
+    /// reading it
+    pub id: u64,
+    pub kept: bool,
     pub factor: f32,
     pub offset: f32,
     pub signs: &'a [u8],

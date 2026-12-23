@@ -1,19 +1,19 @@
-use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::config::{GraphIndexConfig, code_bits};
-use super::index::{ids_name, metadata_name, nodes_name, settings_name};
+use super::index::{choose_level, ids_name, metadata_name, nodes_name, settings_name};
 use super::node::Shape;
 use super::quantize::{ProductTable, Random, Rotation, encode, estimate_cosine, signed_sum};
-use super::search::{Filter, Filtered, Found, Nodes, Source, Visitor};
+use super::search::{Filter, FilteredWalk, Found, Nearest, Results, Target, descend};
 use super::{GraphIndexDefinition, GraphSearchParams};
 use crate::backends::InMemoryBackend;
 use crate::ivfpq::{MetadataFilter, MetadataMap, MetadataValue};
 use crate::vector_ops::{DistanceMetric, dot_product, euclidean_distance_sq};
 use crate::{
-    Builder, Database, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    Builder, Database, ReadableDatabase, ReadableTable, StorageError, TableDefinition, TableError,
     WriteTransaction,
 };
 
@@ -340,59 +340,319 @@ fn below(random: &mut Random, limit: usize) -> usize {
     usize::try_from(random.next() % limit as u64).unwrap()
 }
 
-struct Nothing;
-
-impl Nodes for Nothing {
-    fn node(&self, _: u64) -> crate::Result<Option<Cow<'_, [u8]>>> {
-        Ok(None)
-    }
-}
-
-impl Source for Nothing {
-    fn find(&self, _: u64) -> crate::Result<Option<u64>> {
-        Ok(None)
-    }
-    fn metadata(&self, _: u64) -> crate::Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-    fn each_id(&self, _: &mut dyn FnMut(u64, u64) -> crate::Result<()>) -> crate::Result<()> {
-        Ok(())
-    }
-    fn each_metadata(
-        &self,
-        _: &mut dyn FnMut(u64, &[u8]) -> crate::Result<()>,
-    ) -> crate::Result<()> {
-        Ok(())
-    }
-}
-
-/// At the limit of a walk with a filter, what it has found counts only if
-/// nothing nearer is left.
+/// A walk that is stopped early must not claim to have found the nearest ones.
 #[test]
 fn the_longest_filtered_walk() {
-    let predicate = |_| true;
+    let db = create(400);
+    let txn = db.begin_write().unwrap();
+    let index = txn.open_graph_index(&SMALL).unwrap();
+    let config = index.config();
+    let source = index.source().unwrap();
+    let predicate = |id| id % 3 == 0;
     let filter = Filter {
         metadata: None,
         predicate: Some(&predicate),
         allowed: None,
     };
-    let walk = |found: u16, next: f32| {
-        let mut visitor = Filtered::new(&Nothing, &filter, 1_000_000, 3, 10, 5);
-        for i in 0..found {
-            visitor.nearest.insert(Found {
-                distance: f32::from(i),
-                node: i.into(),
-                id: i.into(),
-            });
+    let shape = Shape::new(config);
+    let query = vec![0.1; 12];
+    let rotated = Rotation::new(shape.bits, config.seed).apply(&query);
+    let target = Target::new(query, &rotated, false);
+    let starts = descend(&source, shape, config, &target, 0).unwrap();
+    let mut complete = 0;
+    for max_reads in 0..100 {
+        let mut results = Results::new(8, false);
+        let mut walk = FilteredWalk::new(&source, config, &target, &filter, (5, 8), max_reads);
+        let is_complete = walk.run(0, &starts, &mut results).unwrap();
+        let found = results.nearest.into_sorted();
+        assert!(found.len() <= max_reads);
+        assert!(found.iter().all(|x| x.id % 3 == 0));
+        if is_complete {
+            complete += 1;
+            assert!(found.len() >= 5);
         }
-        assert!(!visitor.is_done(next));
-        visitor.visited = 5;
-        assert!(visitor.is_done(next));
-        visitor.gave_up
+    }
+    assert!(complete > 10, "{complete}");
+}
+
+/// How many nodes of a level cannot be reached from the others.
+fn unreachable(definition: &GraphIndexDefinition, txn: &WriteTransaction) -> usize {
+    let shape = Shape::new(&definition.to_config());
+    let nodes: BTreeMap<u64, Vec<u8>> = records(txn).into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut lost = 0;
+    let mut level = u64::MAX;
+    for &key in nodes.keys() {
+        if key >> 48 != level {
+            level = key >> 48;
+            let mut open = vec![key];
+            seen.insert(key);
+            while let Some(key) = open.pop() {
+                for link in shape.read(&nodes[&key]).unwrap().links() {
+                    let next = level << 48 | link.node;
+                    if seen.insert(next) {
+                        open.push(next);
+                    }
+                }
+            }
+        }
+        lost += usize::from(!seen.contains(&key));
+    }
+    lost
+}
+
+/// Without its kept links, or with one too many, an index is damaged.
+#[test]
+fn verify_checks_the_kept_links() {
+    let db = create(60);
+    let txn = db.begin_write().unwrap();
+    let shape = Shape::new(&config());
+    let originals: BTreeMap<u64, Vec<u8>> = records(&txn).into_iter().collect();
+    let flag = |records: &mut BTreeMap<u64, Vec<u8>>, node: u64, other: u64| {
+        let record = records.get_mut(&node).unwrap();
+        let read = shape.read(record).unwrap();
+        let position = read.links().position(|x| x.node == other).unwrap();
+        let start = shape.new_record(0, 0, &[0.0; 12]).len();
+        let size = (record.len() - start) / read.degree();
+        record[start + position * size + 5] ^= 0x80;
     };
-    assert!(!walk(3, 2.0));
-    assert!(!walk(5, 2.5));
-    // One that is nearer than the third may be left
-    assert!(walk(3, 1.5));
-    assert!(walk(2, 9.0));
+    for kept in [true, false] {
+        let mut changed = originals.clone();
+        let (node, other) = (0..60)
+            .find_map(|node| {
+                let record = shape.read(&originals[&node]).unwrap();
+                let link = record.links().find(|x| x.kept == kept)?;
+                Some((node, link.node))
+            })
+            .unwrap();
+        flag(&mut changed, node, other);
+        for both in [false, true] {
+            if both {
+                flag(&mut changed, other, node);
+            }
+            with_nodes(&txn, |table| {
+                for (key, record) in &changed {
+                    table.insert(key, record.as_slice()).unwrap();
+                }
+            });
+            let error = txn.open_graph_index(&SMALL).unwrap().verify().unwrap_err();
+            let expected = match (both, kept) {
+                (false, _) => "both ways",
+                (true, true) => "cannot be reached",
+                (true, false) => "not a tree",
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+}
+
+/// Vectors come and go, some of them equal, with few links for each. None may
+/// ever be cut off from the others, because no search would find it.
+#[test]
+fn every_vector_stays_reachable() {
+    let narrow = GraphIndexDefinition::new("small", 12, DistanceMetric::DotProduct)
+        .with_links(2)
+        .with_max_degree(4)
+        .with_ef_construction(8);
+    for (definition, equal) in [(&SMALL, 0), (&SMALL, 3), (&SMALL, 1), (&narrow, 2)] {
+        let mut random = Random(equal);
+        let db = Builder::new()
+            .create_with_backend(InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        let vectors: Vec<_> = (0..equal).map(|_| random_vector(&mut random, 12)).collect();
+        for round in 0..3000 {
+            let mut index = txn.open_graph_index(definition).unwrap();
+            let id = random.next() % 150;
+            // Grows, shrinks to a few, and grows again
+            if random.next() % 8 < if round / 500 % 2 == 0 { 5 } else { 3 } {
+                let vector = if equal > 0 && random.next() % 4 > 0 {
+                    vectors[below(&mut random, vectors.len())].clone()
+                } else {
+                    random_vector(&mut random, 12)
+                };
+                index.insert(id, &vector).unwrap();
+            } else {
+                index.remove(id).unwrap();
+            }
+            if round % 20 == 0 {
+                index.verify().unwrap();
+                let lost = unreachable(definition, &txn);
+                assert_eq!(lost, 0, "{equal} equal vectors, round {round}");
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_settings_are_not_replaced() {
+    let db = create(60);
+    let txn = db.begin_write().unwrap();
+    {
+        let name = settings_name("small");
+        let mut table = txn
+            .open_table(TableDefinition::<&str, &[u8]>::new_internal(&name))
+            .unwrap();
+        table.remove("config").unwrap();
+    }
+    assert!(matches!(
+        txn.open_graph_index(&SMALL),
+        Err(TableError::Storage(StorageError::Corrupted(_)))
+    ));
+}
+
+#[test]
+fn node_numbers_are_not_used_twice() {
+    let db = create(60);
+    let txn = db.begin_write().unwrap();
+    let mut settings = txn.open_graph_index(&SMALL).unwrap().config().clone();
+    settings.next_node = 59;
+    settings.num_vectors = 59;
+    settings.entry = settings.entry.min(58);
+    put_settings(&txn, &settings.encode());
+    let before = records(&txn);
+    let mut index = txn.open_graph_index(&SMALL).unwrap();
+    assert!(matches!(
+        index.insert(500, &[0.5; 12]),
+        Err(StorageError::Corrupted(_))
+    ));
+    assert!(records(&txn) == before);
+}
+
+#[test]
+fn verify_finds_ids_of_other_nodes() {
+    let db = create(60);
+    let txn = db.begin_write().unwrap();
+    {
+        // The vector 7 is lost, the number of ids is still right.
+        let name = ids_name("small");
+        let mut ids = txn
+            .open_table(TableDefinition::<u64, u64>::new_internal(&name))
+            .unwrap();
+        let node = ids.remove(7).unwrap().unwrap().value();
+        ids.insert(1000, node).unwrap();
+    }
+    let index = txn.open_graph_index(&SMALL).unwrap();
+    assert!(index.verify().is_err());
+    drop(index);
+    txn.abort().unwrap();
+    // A node of no vector, which others are linked with
+    let txn = db.begin_write().unwrap();
+    let mut settings = txn.open_graph_index(&SMALL).unwrap().config().clone();
+    settings.num_vectors -= 1;
+    put_settings(&txn, &settings.encode());
+    let name = ids_name("small");
+    (txn.open_table(TableDefinition::<u64, u64>::new_internal(&name)))
+        .unwrap()
+        .remove(7)
+        .unwrap();
+    let index = txn.open_graph_index(&SMALL).unwrap();
+    assert!(index.verify().is_err());
+}
+
+#[test]
+fn a_missing_index_does_not_exist() {
+    let db = create(1);
+    let txn = db.begin_read().unwrap();
+    let missing = GraphIndexDefinition::new("missing", 12, DistanceMetric::EuclideanSq);
+    assert!(matches!(
+        txn.open_graph_index(&missing),
+        Err(TableError::TableDoesNotExist(name)) if name == "missing"
+    ));
+}
+
+/// One very long vector must not keep all later ones from the upper levels.
+#[test]
+fn an_outlier_does_not_change_the_levels() {
+    let definition = GraphIndexDefinition::new("small", 12, DistanceMetric::DotProduct);
+    let mut settings = definition.to_config();
+    let mut random = Random(2);
+    let mut raised = |settings: &mut GraphIndexConfig, count: u64| {
+        (0..count)
+            .filter(|_| {
+                let vector = random_vector(&mut random, 12);
+                let node = settings.next_node;
+                settings.next_node += 1;
+                choose_level(settings, node, &vector) > 0
+            })
+            .count()
+    };
+    let before = raised(&mut settings, 4000);
+    assert!(before > 100, "{before}");
+    choose_level(&mut settings, 4000, &[1000.0; 12]);
+    let after = raised(&mut settings, 4000);
+    assert!(after > before / 2, "{before}, then {after}");
+}
+
+#[test]
+fn change_data_capture_leaves_out_the_index() {
+    let db = Builder::new()
+        .set_cdc(crate::CdcConfig {
+            enabled: true,
+            retention_max_txns: 0,
+        })
+        .create_with_backend(InMemoryBackend::new())
+        .unwrap();
+    let txn = db.begin_write().unwrap();
+    let mut index = txn.open_graph_index(&SMALL).unwrap();
+    index.insert(1, &[1.0; 12]).unwrap();
+    index.insert(2, &[2.0; 12]).unwrap();
+    index.insert_metadata(1, &MetadataMap::new()).unwrap();
+    index.remove(1).unwrap();
+    index.clear().unwrap();
+    drop(index);
+    let mut table = txn
+        .open_table(TableDefinition::<u64, u64>::new("other"))
+        .unwrap();
+    table.insert(1, 1).unwrap();
+    drop(table);
+    txn.commit().unwrap();
+    let changes = db.begin_read().unwrap().read_cdc_since(0).unwrap();
+    let tables: Vec<_> = changes.iter().map(|x| x.table_name.as_str()).collect();
+    assert_eq!(tables, ["other"]);
+}
+
+/// A search for all vectors within a distance has as many results as there are.
+#[test]
+fn collecting_many_results_is_fast() {
+    let mut nearest = Nearest::new(usize::MAX);
+    let start = std::time::Instant::now();
+    for i in 0..60_000u64 {
+        #[allow(clippy::cast_precision_loss)]
+        nearest.insert(Found {
+            distance: (60_000 - i) as f32,
+            node: i,
+            id: i,
+        });
+    }
+    println!("{:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
+
+#[test]
+fn delete_index() {
+    let db = create(60);
+    let txn = db.begin_write().unwrap();
+    let handles = || -> Vec<_> { txn.list_tables().unwrap().collect() };
+    assert_eq!(handles().len(), 4);
+    for handle in handles() {
+        assert!(txn.delete_table(handle).is_err());
+    }
+    for handle in handles() {
+        let name = TableDefinition::<u64, u64>::new("other");
+        assert!(txn.rename_table(handle, name).is_err());
+    }
+    assert!(!txn.delete_graph_index("other").unwrap());
+    // Whatever the state of the settings
+    put_settings(&txn, &[]);
+    assert!(txn.open_graph_index(&SMALL).is_err());
+    assert!(txn.delete_graph_index("small").unwrap());
+    assert!(!txn.delete_graph_index("small").unwrap());
+    assert_eq!(handles().len(), 0);
+    let other = GraphIndexDefinition::new("small", 3, DistanceMetric::Cosine);
+    let mut index = txn.open_graph_index(&other).unwrap();
+    index.insert(1, &[1.0, 2.0, 3.0]).unwrap();
+    index.verify().unwrap();
+    drop(index);
+    txn.commit().unwrap();
 }

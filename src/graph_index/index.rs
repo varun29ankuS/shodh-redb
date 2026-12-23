@@ -1,14 +1,15 @@
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use super::config::{
     GraphIndexConfig, GraphIndexDefinition, GraphSearchParams, MAX_LEVEL, MAX_NODES,
 };
-use super::node::{Record, Shape, node_key, node_of_key};
+use super::node::{Record, Shape, node_key, split_key};
 use super::quantize::{Code, Random, Rotation, encode, estimate_cosine};
 use super::search::{
     Filter, Nodes, STARTS, Source, Target, Visitor, corrupted, descend, prepare_vector, search,
@@ -32,10 +33,20 @@ const DEFAULT_BATCH_MEMORY: usize = 4 * 1024 * 1024;
 #[cfg(not(feature = "std"))]
 const DEFAULT_BATCH_MEMORY: usize = 64 * 1024;
 
-/// An eviction leaves the other vector with at least this many links.
+/// An eviction should leave the other vector with at least this many links.
 const MIN_DEGREE: usize = 2;
 /// How many vectors to look at for an eviction.
 const EVICTION_ATTEMPTS: usize = 4;
+
+/// Names of the tables of an index.
+pub(crate) fn table_names(index: &str) -> [String; 4] {
+    [
+        settings_name(index),
+        nodes_name(index),
+        ids_name(index),
+        metadata_name(index),
+    ]
+}
 
 pub(super) fn settings_name(index: &str) -> String {
     format!("__graph:{index}:meta")
@@ -102,6 +113,17 @@ macro_rules! impl_source {
                 for entry in self.0.ids.st_range(None, None, true, true)? {
                     let (id, node) = entry?;
                     visit(id.value(), node.value())?;
+                }
+                Ok(())
+            }
+
+            fn each_node(
+                &self,
+                visit: &mut dyn FnMut(u64, &[u8]) -> crate::Result<()>,
+            ) -> crate::Result<()> {
+                for entry in self.0.nodes.st_range(None, None, true, true)? {
+                    let (key, record) = entry?;
+                    visit(key.value(), record.value())?;
                 }
                 Ok(())
             }
@@ -284,8 +306,12 @@ impl ReadOnlyGraphIndex {
         get(&self.source(txn)?, Shape::new(&config), id)
     }
 
-    /// Check that the whole index is consistent: every vector has a node with
-    /// valid links, every link leads both ways, and searches can begin.
+    /// Check that the whole index is consistent: every vector has its nodes and
+    /// the other way around, every link is right and leads both ways, and every
+    /// vector can be reached from every other one.
+    ///
+    /// Reads each vector and all it is linked with, and needs up to 32 bytes of
+    /// memory per vector.
     pub fn verify<R: StorageRead>(&self, txn: &R) -> crate::Result<()> {
         let config = Self::read_config(txn, &self.name)?;
         verify(&self.source(txn)?, &config)
@@ -302,63 +328,155 @@ fn get(source: &impl Source, shape: Shape, id: u64) -> crate::Result<Option<Vec<
     Ok(Some(shape.read(&bytes).map_err(corrupted)?.vector()))
 }
 
+/// The nodes of a level, and the links that are kept.
+#[derive(Default)]
+struct Level {
+    /// By ascending number
+    nodes: Vec<u64>,
+    /// From the smaller number to the larger one
+    kept: Vec<(u64, u64)>,
+}
+
+impl Level {
+    /// Check that the kept links are a tree of all nodes.
+    fn verify(&self) -> crate::Result<()> {
+        fn root(parents: &mut [usize], mut i: usize) -> usize {
+            while parents[i] != i {
+                parents[i] = parents[parents[i]];
+                i = parents[i];
+            }
+            i
+        }
+        // Each link has to connect two groups of nodes. If there is one link
+        // less than nodes, a single group is left.
+        let mut parents: Vec<usize> = (0..self.nodes.len()).collect();
+        for (a, b) in &self.kept {
+            let (Ok(a), Ok(b)) = (self.nodes.binary_search(a), self.nodes.binary_search(b)) else {
+                return Err(corrupted("a link leads to a missing node"));
+            };
+            let (a, b) = (root(&mut parents, a), root(&mut parents, b));
+            if a == b {
+                return Err(corrupted("the kept links are not a tree"));
+            }
+            parents[a] = b;
+        }
+        if self.kept.len() + 1 < self.nodes.len() {
+            return Err(corrupted("some vectors cannot be reached"));
+        }
+        Ok(())
+    }
+}
+
+/// Check one node and its links.
+fn verify_node(
+    source: &impl Source,
+    config: &GraphIndexConfig,
+    rotation: &Rotation,
+    (level, node): (u8, u64),
+    record: Record<'_>,
+    kept: &mut Vec<(u64, u64)>,
+) -> crate::Result<()> {
+    let shape = Shape::new(config);
+    let id = record.id();
+    let highest = record.level();
+    if level > highest || highest > config.top_level || node >= config.next_node {
+        return Err(corrupted("a node has a wrong number or level"));
+    }
+    let vector = record.vector();
+    if level == 0 {
+        if source.find(id)? != Some(node) {
+            return Err(corrupted("a node belongs to no vector"));
+        }
+        if vector.iter().any(|x| !x.is_finite()) {
+            return Err(corrupted("a vector is not finite"));
+        }
+        for level in 1..=highest {
+            if source.node(node_key(level, node))?.is_none() {
+                return Err(corrupted("a node is missing on an upper level"));
+            }
+        }
+    } else {
+        let bytes = source
+            .node(node_key(0, node))?
+            .ok_or_else(|| corrupted("a node is missing on the lowest level"))?;
+        let lowest = shape.read(&bytes).map_err(corrupted)?;
+        if lowest.id() != id || lowest.level() != highest || lowest.vector() != vector {
+            return Err(corrupted("a node is not the same on all levels"));
+        }
+    }
+    let rotated = rotation.apply(&vector);
+    let mut linked = Vec::new();
+    for link in record.links() {
+        let bytes = source
+            .node(node_key(level, link.node))?
+            .ok_or_else(|| corrupted("a link leads to a missing node"))?;
+        let other = shape.read(&bytes).map_err(corrupted)?;
+        let is_mutual = other.links().any(|x| x.node == node && x.kept == link.kept);
+        if link.node == node || !is_mutual {
+            return Err(corrupted("a link does not lead both ways"));
+        }
+        let code = encode(&rotated, &rotation.apply(&other.vector()));
+        if link.id != other.id()
+            || code.signs != link.signs
+            || code.factor.to_bits() != link.factor.to_bits()
+            || code.offset.to_bits() != link.offset.to_bits()
+        {
+            return Err(corrupted("a link does not fit the vector it leads to"));
+        }
+        if link.kept && node < link.node {
+            kept.push((node, link.node));
+        }
+        linked.push(link.node);
+    }
+    linked.sort_unstable();
+    linked.dedup();
+    if linked.len() != record.degree() {
+        return Err(corrupted("a node has a link twice"));
+    }
+    Ok(())
+}
+
 fn verify(source: &impl Source, config: &GraphIndexConfig) -> crate::Result<()> {
     let shape = Shape::new(config);
     let rotation = Rotation::new(shape.bits, config.seed);
-    let mut count = 0u64;
-    source.each_id(&mut |id, node| {
-        count += 1;
-        let mut highest = 0;
-        let mut level = 0;
-        while level <= highest {
-            let bytes = source
-                .node(node_key(level, node))?
-                .ok_or_else(|| corrupted("a node is missing"))?;
-            let record = shape.read(&bytes).map_err(corrupted)?;
-            highest = record.level();
-            if record.id() != id || highest > config.top_level || node >= config.next_node {
-                return Err(corrupted("a node does not fit its vector"));
-            }
-            let vector = record.vector();
-            if vector.iter().any(|x| !x.is_finite()) {
-                return Err(corrupted("a vector is not finite"));
-            }
-            let rotated = rotation.apply(&vector);
-            let mut linked = Vec::new();
-            for link in record.links() {
-                let bytes = source
-                    .node(node_key(level, link.node))?
-                    .ok_or_else(|| corrupted("a link leads to a missing node"))?;
-                let other = shape.read(&bytes).map_err(corrupted)?;
-                if link.node == node || !other.has_link(node) {
-                    return Err(corrupted("a link does not lead both ways"));
-                }
-                let code = encode(&rotated, &rotation.apply(&other.vector()));
-                if code.signs != link.signs {
-                    return Err(corrupted("the code of a link is wrong"));
-                }
-                linked.push(link.node);
-            }
-            linked.sort_unstable();
-            linked.dedup();
-            if linked.len() != record.degree() {
-                return Err(corrupted("a node has a link twice"));
-            }
-            level += 1;
+    let mut nodes = 0u64;
+    let mut current = (0, Level::default());
+    source.each_node(&mut |key, bytes| {
+        let (level, node) = split_key(key);
+        let level = u8::try_from(level)
+            .ok()
+            .filter(|level| *level <= config.top_level)
+            .ok_or_else(|| corrupted("a node has a wrong number or level"))?;
+        if level != current.0 {
+            current.1.verify()?;
+            current = (level, Level::default());
         }
+        nodes += u64::from(level == 0);
+        current.1.nodes.push(node);
+        let record = shape.read(bytes).map_err(corrupted)?;
+        let kept = &mut current.1.kept;
+        verify_node(source, config, &rotation, (level, node), record, kept)
+    })?;
+    current.1.verify()?;
+
+    // Every node of the lowest level has an id of its own, so with the same
+    // number of ids there are no others.
+    let mut ids = 0u64;
+    source.each_id(&mut |_, _| {
+        ids += 1;
         Ok(())
     })?;
-    if count != config.num_vectors {
+    if ids != nodes || ids != config.num_vectors {
         return Err(corrupted("the number of vectors is wrong"));
     }
-    if count > 0
-        && source
-            .node(node_key(config.top_level, config.entry))?
-            .is_none()
-    {
+    let entry = node_key(config.top_level, config.entry);
+    if ids > 0 && source.node(entry)?.is_none() {
         return Err(corrupted("the node where searches begin is missing"));
     }
-    Ok(())
+    source.each_metadata(&mut |id, _| match source.find(id)? {
+        Some(_) => Ok(()),
+        None => Err(corrupted("there is metadata of a missing vector")),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -438,66 +556,112 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
         for changes in [&self.operation, &self.batch] {
             for (key, record) in changes.range(first..=last) {
                 if record.is_some() && self.node(*key)?.is_some() {
-                    return Ok(Some(node_of_key(*key)));
+                    return Ok(Some(split_key(*key).1));
                 }
             }
         }
         for entry in self.table.st_range(Some(&first), Some(&last), true, true)? {
             let key = entry?.0.value();
             if self.node(key)?.is_some() {
-                return Ok(Some(node_of_key(key)));
+                return Ok(Some(split_key(key).1));
             }
         }
         Ok(None)
     }
 
-    fn rotated(&self, key: u64) -> crate::Result<Option<Vec<f32>>> {
-        let Some(record) = self.node(key)? else {
-            return Ok(None);
-        };
-        let vector = self.shape.read(&record).map_err(corrupted)?.vector();
-        Ok(Some(self.rotation.apply(&vector)))
+    fn end(&self, level: u8, node: u64) -> crate::Result<End> {
+        let bytes = self
+            .node(node_key(level, node))?
+            .ok_or_else(|| corrupted("a node is missing"))?;
+        let record = self.shape.read(&bytes).map_err(corrupted)?;
+        Ok(End {
+            node,
+            id: record.id(),
+            rotated: self.rotation.apply(&record.vector()),
+        })
     }
 
-    fn degree(&self, key: u64) -> crate::Result<Option<usize>> {
-        let Some(record) = self.node(key)? else {
-            return Ok(None);
-        };
-        Ok(Some(self.shape.read(&record).map_err(corrupted)?.degree()))
+    /// Returns the number of links, and how many of them are kept.
+    fn degree(&self, level: u8, node: u64) -> crate::Result<(usize, usize)> {
+        let bytes = self
+            .node(node_key(level, node))?
+            .ok_or_else(|| corrupted("a node is missing"))?;
+        let record = self.shape.read(&bytes).map_err(corrupted)?;
+        Ok((record.degree(), record.kept_degree()))
     }
 
-    /// Link two nodes, given with their rotated vectors, that have room for it.
-    fn link(&mut self, level: u8, a: (u64, &[f32]), b: (u64, &[f32])) -> crate::Result<()> {
-        for (from, to) in [(a, b), (b, a)] {
-            let code = encode(from.1, to.1);
-            let record = self
-                .edit(node_key(level, from.0))?
+    /// Whether the node can get another link that is kept.
+    fn can_keep_more(&self, level: u8, node: u64) -> crate::Result<bool> {
+        Ok(self.degree(level, node)?.1 < self.shape.max_degree)
+    }
+
+    /// Returns a node that can get another link that is kept, and is connected
+    /// with `start` by such links.
+    ///
+    /// These links are a tree, so a way that never turns back ends at a node with
+    /// one of them, if there is no node with room before.
+    fn find_room(&self, level: u8, start: u64, nodes: u64) -> crate::Result<u64> {
+        let (mut last, mut node) = (None, start);
+        for _ in 0..=nodes {
+            let bytes = self
+                .node(node_key(level, node))?
                 .ok_or_else(|| corrupted("a node is missing"))?;
-            Shape::add_link(record, to.0, &code);
+            let record = self.shape.read(&bytes).map_err(corrupted)?;
+            if record.kept_degree() < self.shape.max_degree {
+                return Ok(node);
+            }
+            let next = (record.links())
+                .find(|link| link.kept && Some(link.node) != last)
+                .ok_or_else(|| corrupted("a node has too many links"))?;
+            (last, node) = (Some(node), next.node);
+        }
+        Err(corrupted("the kept links are not a tree"))
+    }
+
+    /// Returns the record of a node for changing it.
+    fn edit_node(&mut self, level: u8, node: u64) -> crate::Result<&mut Vec<u8>> {
+        self.edit(node_key(level, node))?
+            .ok_or_else(|| corrupted("a node is missing"))
+    }
+
+    /// Link two nodes. If one of them has no room, it gives up the link it needs
+    /// least. That can be the new one, unless it is to be kept.
+    fn link(&mut self, level: u8, a: &End, b: &End, kept: bool) -> crate::Result<()> {
+        for (node, new) in [(a, b), (b, a)] {
+            if self.degree(level, node.node)?.0 < self.shape.max_degree {
+                continue;
+            }
+            let Some(evicted) = self.find_eviction(level, node, new, !kept)? else {
+                return Ok(());
+            };
+            let shape = self.shape;
+            shape.remove_link(self.edit_node(level, node.node)?, evicted);
+            shape.remove_link(self.edit_node(level, evicted)?, node.node);
+        }
+        for (from, to) in [(a, b), (b, a)] {
+            let code = encode(&from.rotated, &to.rotated);
+            Shape::add_link(
+                self.edit_node(level, from.node)?,
+                to.node,
+                to.id,
+                kept,
+                &code,
+            );
         }
         Ok(())
     }
 
-    /// Link the new node with `other`. If that has no room, it gives up the link
-    /// it needs least, which can be the new one.
-    fn link_new(&mut self, level: u8, new: (u64, &[f32]), other: u64) -> crate::Result<()> {
-        let key = node_key(level, other);
-        let Some(rotated) = self.rotated(key)? else {
-            return Ok(());
-        };
-        if self.degree(key)?.unwrap_or(0) >= self.shape.max_degree {
-            let is_linked = self.degree(node_key(level, new.0))?.unwrap_or(0) > 0;
-            let Some(evicted) = self.find_eviction(level, other, &rotated, new, is_linked)? else {
-                return Ok(());
-            };
-            let shape = self.shape;
-            for (from, to) in [(other, evicted), (evicted, other)] {
-                if let Some(record) = self.edit(node_key(level, from))? {
-                    shape.remove_link(record, to);
-                }
+    /// Like [`Self::link`], for nodes that may have a link that is not kept.
+    fn link_or_keep(&mut self, level: u8, a: u64, b: u64) -> crate::Result<()> {
+        let shape = self.shape;
+        if shape.keep_link(self.edit_node(level, a)?, b) {
+            if !shape.keep_link(self.edit_node(level, b)?, a) {
+                return Err(corrupted("a link does not lead both ways"));
             }
+            return Ok(());
         }
-        self.link(level, new, (other, &rotated))
+        let (a, b) = (self.end(level, a)?, self.end(level, b)?);
+        self.link(level, &a, &b, true)
     }
 
     /// Returns which link `node` should give up for the new one, or `None` to
@@ -509,29 +673,34 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
     fn find_eviction(
         &self,
         level: u8,
-        node: u64,
-        rotated: &[f32],
-        new: (u64, &[f32]),
+        node: &End,
+        new: &End,
         may_reject: bool,
     ) -> crate::Result<Option<u64>> {
         let bytes = self
-            .node(node_key(level, node))?
+            .node(node_key(level, node.node))?
             .ok_or_else(|| corrupted("a node is missing"))?;
         let record = self.shape.read(&bytes).map_err(corrupted)?;
-        let code: Code = encode(rotated, new.1);
-        // (squared length, signs, node)
-        let mut links: Vec<(f32, &[u8], u64)> = record
+        let code: Code = encode(&node.rotated, &new.rotated);
+        // (squared length, signs, node, whether it must stay)
+        let mut links: Vec<(f32, &[u8], u64, bool)> = record
             .links()
-            .map(|link| (link.length_sq(rotated), link.signs, link.node))
+            .map(|link| {
+                let length = link.length_sq(&node.rotated);
+                (length, link.signs, link.node, link.kept)
+            })
             .collect();
-        let new_length = euclidean_distance_sq(rotated, new.1);
-        links.push((new_length, &code.signs, new.0));
+        let new_length = euclidean_distance_sq(&node.rotated, &new.rotated);
+        links.push((new_length, &code.signs, new.node, !may_reject));
         links.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
 
         let mut order: Vec<(f32, u64)> = Vec::with_capacity(links.len());
-        for (i, (length, signs, target)) in links.iter().enumerate() {
+        for (i, (length, signs, target, stays)) in links.iter().enumerate() {
+            if *stays {
+                continue;
+            }
             let mut redundancy = 0.0f32;
-            for (shorter, other_signs, _) in &links[..i] {
+            for (shorter, other_signs, ..) in &links[..i] {
                 let product = sqrt_f32(length * shorter) * estimate_cosine(signs, other_signs);
                 let between = length + shorter - 2.0 * product;
                 redundancy = redundancy.max(if between > 0.0 {
@@ -546,27 +715,22 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
         order.reverse();
         order.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut attempts = 0;
-        for &(_, target) in &order {
-            if target == new.0 {
-                if may_reject {
-                    return Ok(None);
-                }
-                continue;
+        for &(_, target) in order.iter().take(EVICTION_ATTEMPTS) {
+            if target == new.node {
+                return Ok(None);
             }
-            match self.degree(node_key(level, target))? {
-                Some(degree) if degree <= MIN_DEGREE => {}
-                _ => return Ok(Some(target)),
-            }
-            attempts += 1;
-            if attempts == EVICTION_ATTEMPTS {
-                break;
+            if self.degree(level, target)?.0 > MIN_DEGREE {
+                return Ok(Some(target));
             }
         }
         if may_reject {
             return Ok(None);
         }
-        Ok(order.iter().map(|x| x.1).find(|x| *x != new.0))
+        // Not its only one, because each node has one that is kept.
+        match order.first() {
+            Some((_, target)) => Ok(Some(*target)),
+            None => Err(corrupted("a node has too many links")),
+        }
     }
 
     fn insert(
@@ -589,28 +753,49 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
         }
 
         if config.num_vectors > 0 {
-            let rotated = self.rotation.apply(&vector);
+            let new = End {
+                node,
+                id,
+                rotated: self.rotation.apply(&vector),
+            };
             // Links lead to near vectors for every metric.
-            let target = Target::new(vector, &rotated, false);
+            let target = Target::new(vector, &new.rotated, false);
             let first = level.min(config.top_level);
             let mut starts = descend(self, self.shape, config, &target, first)?;
             for level in (0..=first).rev() {
-                let mut candidates = Candidates(Vec::new());
+                let ef = config.ef_construction as usize;
+                let mut candidates = Candidates::new(ef);
                 walk(
                     self,
                     self.shape,
                     &target,
                     level,
                     &starts,
-                    config.ef_construction as usize,
+                    ef,
                     &mut candidates,
                 )?;
-                let mut candidates = candidates.0;
-                // The newest first among equal ones, because older ones have no room
-                candidates
-                    .sort_by(|a, b| a.distance.total_cmp(&b.distance).then(b.node.cmp(&a.node)));
-                for other in select(&candidates, usize::from(config.links)) {
-                    self.link_new(level, (node, &rotated), other)?;
+                let candidates = candidates.nearest.into_sorted_vec();
+                let selected = select(&candidates, usize::from(config.links));
+                let nearest = *selected
+                    .first()
+                    .ok_or_else(|| corrupted("the node where searches begin is missing"))?;
+                // One link is kept, so that the new node can always be reached.
+                let mut keeper = None;
+                for other in &selected {
+                    if self.can_keep_more(level, *other)? {
+                        keeper = Some(*other);
+                        break;
+                    }
+                }
+                let keeper = match keeper {
+                    Some(keeper) => keeper,
+                    None => self.find_room(level, nearest, config.next_node)?,
+                };
+                self.link(level, &new, &self.end(level, keeper)?, true)?;
+                for other in selected {
+                    if other != keeper && self.degree(level, node)?.0 < self.shape.max_degree {
+                        self.link(level, &new, &self.end(level, other)?, false)?;
+                    }
                 }
                 starts = candidates.iter().take(STARTS).map(|x| x.node).collect();
             }
@@ -635,22 +820,19 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
                 .ok_or_else(|| corrupted("a node is missing"))?;
             let record = self.shape.read(&bytes).map_err(corrupted)?;
             highest = record.level();
-            let linked: Vec<u64> = record.links().map(|link| link.node).collect();
+            let mut around: Vec<(u64, bool)> = (record.links())
+                .map(|link| (link.node, link.kept))
+                .collect();
+            around.sort_by_key(|(_, kept)| !kept);
             self.operation.insert(key, None);
-
             let shape = self.shape;
-            let mut around = Vec::with_capacity(linked.len());
-            for other in linked {
-                if other == node {
-                    continue;
-                }
-                if let Some(record) = self.edit(node_key(level, other))? {
-                    shape.remove_link(record, node);
-                    around.push(other);
-                }
+            for (other, _) in &around {
+                shape.remove_link(self.edit_node(level, *other)?, node);
             }
+            let kept = around.iter().filter(|(_, kept)| *kept).count();
+            let around: Vec<u64> = around.into_iter().map(|(node, _)| node).collect();
             new_entry = around.first().copied();
-            self.reconnect(level, &around)?;
+            self.reconnect(level, &around, kept, config.next_node)?;
             level += 1;
         }
         config.num_vectors = config.num_vectors.saturating_sub(1);
@@ -675,73 +857,129 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
 
     /// Link the former neighbours of a removed node.
     ///
-    /// They get the shortest links with which each can be reached from the
-    /// others, so that the graph does not fall apart. All their records change
+    /// Without its links that were kept, which led to the first `kept` nodes, the
+    /// tree of these links is in as many parts. They are connected again first,
+    /// so every node can still be reached.
+    ///
+    /// Then all neighbours get the shortest links with which each can be reached
+    /// from the others, as far as they have room. All their records change
     /// anyway. More links would make the records grow when vectors come and go.
-    fn reconnect(&mut self, level: u8, nodes: &[u64]) -> crate::Result<()> {
-        let count = nodes.len();
-        let mut vectors = Vec::with_capacity(count);
-        let mut room = Vec::with_capacity(count);
-        let mut linked = vec![false; count * count];
-        for (i, node) in nodes.iter().enumerate() {
-            let bytes = self
-                .node(node_key(level, *node))?
-                .ok_or_else(|| corrupted("a node is missing"))?;
-            let record = self.shape.read(&bytes).map_err(corrupted)?;
-            for link in record.links() {
-                if let Some(j) = nodes.iter().position(|x| *x == link.node) {
-                    linked[i * count + j] = true;
-                    linked[j * count + i] = true;
-                }
-            }
-            room.push(self.shape.max_degree - record.degree());
-            vectors.push(record.vector());
+    fn reconnect(
+        &mut self,
+        level: u8,
+        nodes: &[u64],
+        kept: usize,
+        next_node: u64,
+    ) -> crate::Result<()> {
+        let mut ends = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            ends.push(self.end(level, *node)?);
         }
         // (distance, i, j)
-        let mut pairs = Vec::with_capacity(count * count.saturating_sub(1) / 2);
-        for i in 0..count {
-            for j in i + 1..count {
-                let distance = euclidean_distance_sq(&vectors[i], &vectors[j]);
-                pairs.push((distance, i, j));
+        let mut pairs = Vec::with_capacity(ends.len() * ends.len().saturating_sub(1) / 2);
+        for (j, b) in ends.iter().enumerate() {
+            for (i, a) in ends[..j].iter().enumerate() {
+                pairs.push((euclidean_distance_sq(&a.rotated, &b.rotated), i, j));
             }
         }
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
 
-        let mut group: Vec<usize> = (0..count).collect();
-        let merge = |group: &mut Vec<usize>, i: usize, j: usize| {
-            let (from, to) = (group[i], group[j]);
-            for x in group.iter_mut().filter(|x| **x == from) {
-                *x = to;
-            }
-        };
+        let linked = self.links_between(level, nodes)?;
+        let mut parts = Groups::new(kept);
         for &(_, i, j) in &pairs {
-            if linked[i * count + j] {
-                merge(&mut group, i, j);
+            if j < kept && linked[i * nodes.len() + j] && parts.join(i, j) {
+                self.link_or_keep(level, nodes[i], nodes[j])?;
             }
         }
-        let mut new_links = Vec::new();
         for &(_, i, j) in &pairs {
-            if group[i] != group[j] && room[i] > 0 && room[j] > 0 {
-                room[i] -= 1;
-                room[j] -= 1;
-                merge(&mut group, i, j);
-                new_links.push((i, j));
+            if j < kept
+                && !parts.are_joined(i, j)
+                && self.can_keep_more(level, nodes[i])?
+                && self.can_keep_more(level, nodes[j])?
+            {
+                parts.join(i, j);
+                self.link(level, &ends[i], &ends[j], true)?;
             }
         }
-        if new_links.is_empty() {
-            return Ok(());
+        for i in 1..kept {
+            if !parts.are_joined(0, i) {
+                let a = self.find_room(level, nodes[0], next_node)?;
+                let b = self.find_room(level, nodes[i], next_node)?;
+                self.link_or_keep(level, a, b)?;
+                parts.join(0, i);
+            }
         }
-        let rotated: Vec<Vec<f32>> = vectors.iter().map(|x| self.rotation.apply(x)).collect();
-        for (i, j) in new_links {
-            self.link(level, (nodes[i], &rotated[i]), (nodes[j], &rotated[j]))?;
+
+        let linked = self.links_between(level, nodes)?;
+        let mut groups = Groups::new(nodes.len());
+        for &(_, i, j) in &pairs {
+            if linked[i * nodes.len() + j] {
+                groups.join(i, j);
+            }
+        }
+        for &(_, i, j) in &pairs {
+            if !groups.are_joined(i, j)
+                && self.degree(level, nodes[i])?.0 < self.shape.max_degree
+                && self.degree(level, nodes[j])?.0 < self.shape.max_degree
+            {
+                groups.join(i, j);
+                self.link(level, &ends[i], &ends[j], false)?;
+            }
         }
         Ok(())
     }
+
+    /// Returns for each pair of positions in `nodes` whether there is a link.
+    fn links_between(&self, level: u8, nodes: &[u64]) -> crate::Result<Vec<bool>> {
+        let mut linked = vec![false; nodes.len() * nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            let bytes = self
+                .node(node_key(level, *node))?
+                .ok_or_else(|| corrupted("a node is missing"))?;
+            for link in self.shape.read(&bytes).map_err(corrupted)?.links() {
+                if let Some(j) = nodes.iter().position(|x| *x == link.node) {
+                    linked[i * nodes.len() + j] = true;
+                }
+            }
+        }
+        Ok(linked)
+    }
 }
 
+/// One end of a link.
+struct End {
+    node: u64,
+    id: u64,
+    rotated: Vec<f32>,
+}
+
+/// Which of a few things are connected.
+struct Groups(Vec<usize>);
+
+impl Groups {
+    fn new(count: usize) -> Self {
+        Self((0..count).collect())
+    }
+
+    fn are_joined(&self, i: usize, j: usize) -> bool {
+        self.0[i] == self.0[j]
+    }
+
+    /// Returns false if they were joined already.
+    fn join(&mut self, i: usize, j: usize) -> bool {
+        let (from, to) = (self.0[i], self.0[j]);
+        for group in self.0.iter_mut().filter(|x| **x == from) {
+            *group = to;
+        }
+        from != to
+    }
+}
+
+/// Which part of the vectors is on level 1 for the dot product.
+const LONG_VECTORS: f64 = 1.0 / 8.0;
+
 /// Choose the highest level of a new node.
-#[allow(clippy::cast_precision_loss)] // A probability
-fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f32]) -> u8 {
+pub(super) fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f32]) -> u8 {
     let mut random = Random(config.seed ^ node.wrapping_mul(0xD6E8_FEB8_6659_FD93));
     let mut probability = 1.0 / 16.0;
     if config.metric == DistanceMetric::DotProduct {
@@ -749,9 +987,18 @@ fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f32]) -> u8 
         // The sixth power of the length was best in measurements.
         let length_sq: f64 = vector.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
         let weight = length_sq * length_sq * length_sq;
-        config.norm_weight = (config.norm_weight + weight).min(f64::MAX);
-        let mean = config.norm_weight / (node + 1) as f64;
-        probability = if mean > 0.0 { weight / mean / 8.0 } else { 0.0 };
+        if weight > 0.0 {
+            if config.length_scale == 0.0 {
+                config.length_scale = LONG_VECTORS / weight;
+            }
+            probability = (config.length_scale * weight).min(1.0);
+            // Changes slowly, so a single vector has little influence, but goes
+            // on until the right part of the vectors is chosen.
+            config.length_scale *= 1.0 + 0.2 * (LONG_VECTORS - probability);
+            config.length_scale = config.length_scale.clamp(1e-300, 1e300);
+        } else {
+            probability = 0.0;
+        }
     }
     let mut level = 0;
     while level < MAX_LEVEL && random.unit() < probability {
@@ -761,22 +1008,63 @@ fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f32]) -> u8 
     level
 }
 
+/// Orders by distance, and the newest first among equal ones, because older ones
+/// have no room.
 struct Candidate {
     distance: f32,
     node: u64,
     vector: Vec<f32>,
 }
 
-/// Keeps all nodes of a walk, whose number the width of the walk limits.
-struct Candidates(Vec<Candidate>);
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.distance.total_cmp(&other.distance)).then(other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Candidate {}
+
+/// Keeps the nearest nodes of a walk, with their vectors.
+struct Candidates {
+    limit: usize,
+    nearest: BinaryHeap<Candidate>,
+}
+
+impl Candidates {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            nearest: BinaryHeap::new(),
+        }
+    }
+}
 
 impl Visitor for Candidates {
-    fn is_done(&mut self, _next: f32) -> bool {
-        false
-    }
-
     fn visit(&mut self, node: u64, record: Record<'_>, distance: f32) -> crate::Result<()> {
-        self.0.push(Candidate {
+        if self.nearest.len() >= self.limit {
+            let is_nearer = |x: &Candidate| {
+                (distance.total_cmp(&x.distance))
+                    .then(x.node.cmp(&node))
+                    .is_lt()
+            };
+            if !self.nearest.peek().is_some_and(is_nearer) {
+                return Ok(());
+            }
+            self.nearest.pop();
+        }
+        self.nearest.push(Candidate {
             distance,
             node,
             vector: record.vector(),
@@ -839,11 +1127,18 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
             check_definition(definition, &config)?;
             config
         } else {
-            settings.st_insert(&CONFIG_KEY, &requested.encode().as_slice())?;
             // Readers expect all tables to exist.
-            txn.open_storage_table(bytes_table::<u64>(&nodes_name(&name)))?;
-            txn.open_storage_table(ids_table(&ids_name(&name)))?;
+            let nodes = txn.open_storage_table(bytes_table::<u64>(&nodes_name(&name)))?;
+            let ids = txn.open_storage_table(ids_table(&ids_name(&name)))?;
             txn.open_storage_table(bytes_table::<u64>(&metadata_name(&name)))?;
+            if nodes.st_range(None, None, true, true)?.next().is_some()
+                || ids.st_range(None, None, true, true)?.next().is_some()
+            {
+                return Err(StorageError::Corrupted(format!(
+                    "graph index '{name}': there are vectors, but the settings are missing"
+                )));
+            }
+            settings.st_insert(&CONFIG_KEY, &requested.encode().as_slice())?;
             requested
         };
         drop(settings);
@@ -878,7 +1173,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         decode_settings(&self.name, table.st_get(&CONFIG_KEY)?)
     }
 
-    fn source(&self) -> crate::Result<impl Source + use<'txn, T>> {
+    pub(super) fn source(&self) -> crate::Result<impl Source + use<'txn, T>> {
         Ok(WriteSource(Tables {
             nodes: self
                 .txn
@@ -916,6 +1211,16 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
             batch: BTreeMap::new(),
             batch_bytes: 0,
         };
+        // New nodes would replace these.
+        let (first, last) = (node_key(0, before.next_node), node_key(0, MAX_NODES - 1));
+        if first <= last {
+            let mut later = editor
+                .table
+                .st_range(Some(&first), Some(&last), true, true)?;
+            if later.next().is_some() {
+                return Err(corrupted("a node has a number that was not used yet"));
+            }
+        }
         let mut ids = self
             .txn
             .open_storage_table(ids_table(&ids_name(&self.name)))?;
@@ -1006,7 +1311,10 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         })
     }
 
-    /// Remove all vectors and metadata. Also works if the index is damaged.
+    /// Remove all vectors and metadata, but keep the settings.
+    ///
+    /// Also works if vectors or links are damaged. If the settings are, use
+    /// [`crate::WriteTransaction::delete_graph_index`].
     pub fn clear(&mut self) -> crate::Result<()> {
         let mut config = self.read_config()?;
         self.txn
@@ -1022,7 +1330,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         config.next_node = 0;
         config.entry = 0;
         config.top_level = 0;
-        config.norm_weight = 0.0;
+        config.length_scale = 0.0;
         let table_name = settings_name(&self.name);
         self.txn
             .open_storage_table(bytes_table::<&str>(&table_name))?

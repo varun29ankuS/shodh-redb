@@ -1,12 +1,14 @@
 //! Walking through the graph, and the search.
 
 use alloc::borrow::Cow;
+use alloc::collections::BinaryHeap;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::{Ordering, Reverse};
 
 use super::config::{GraphIndexConfig, GraphSearchParams, MAX_EF, MAX_LEVEL};
-use super::node::{Record, Shape, node_key};
+use super::node::{Link, Record, Shape, node_key};
 use super::quantize::{ProductTable, Rotation};
 use crate::compat::HashSet;
 use crate::error::StorageError;
@@ -19,9 +21,13 @@ use crate::vector_ops::{
 /// A level is entered at this many nodes, the best ones of the level above.
 pub(super) const STARTS: usize = 4;
 
-/// The most nodes a search with a filter walks through, or `ef` if that is more.
-/// Bounds its memory. Beyond it, all matching vectors are compared.
-const MAX_FILTERED_WALK: usize = 2048;
+/// The most nodes a search with a filter reads during the walk. Bounds its
+/// memory. Beyond it, all matching vectors are compared.
+pub(super) const MAX_FILTERED_READS: usize = 1024;
+
+/// A search with a filter reads all nodes that match, and of the others, which
+/// it only needs to find more, the nearest ones and then one in this many.
+const GUIDE_STRIDE: usize = 4;
 
 /// A walk may always read this many nodes, however narrow it is.
 const MIN_READ_LIMIT: usize = 1024;
@@ -95,6 +101,11 @@ pub(super) trait Source: Nodes {
     fn metadata(&self, id: u64) -> crate::Result<Option<Vec<u8>>>;
     /// Calls `visit` with the id and node of every vector.
     fn each_id(&self, visit: &mut dyn FnMut(u64, u64) -> crate::Result<()>) -> crate::Result<()>;
+    /// Calls `visit` with the key and record of every node, by ascending key.
+    fn each_node(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u8]) -> crate::Result<()>,
+    ) -> crate::Result<()>;
     fn each_metadata(
         &self,
         visit: &mut dyn FnMut(u64, &[u8]) -> crate::Result<()>,
@@ -132,13 +143,25 @@ impl Target {
             f32::MAX
         }
     }
+
+    /// Estimate the distance of a node from a link to it. `distance` is that of
+    /// the node with the link.
+    fn estimate(&self, distance: f32, link: &Link<'_>) -> f32 {
+        let product = link.factor * self.products.product(link.signs);
+        let estimate = if self.by_dot_product {
+            distance - product
+        } else {
+            distance + link.offset - 2.0 * product
+        };
+        if estimate.is_finite() {
+            estimate
+        } else {
+            f32::MAX
+        }
+    }
 }
 
 pub(super) trait Visitor {
-    /// Whether to stop, although `next`, an estimated distance, is the smallest
-    /// one that is left.
-    fn is_done(&mut self, next: f32) -> bool;
-
     /// Called for each node the walk reads, with its exact distance.
     fn visit(&mut self, node: u64, record: Record<'_>, distance: f32) -> crate::Result<()>;
 }
@@ -184,9 +207,6 @@ pub(super) fn walk(
             position += 1;
             continue;
         }
-        if candidate.estimate > f32::MIN && visitor.is_done(candidate.estimate) {
-            break;
-        }
         if reads_left == 0 {
             break;
         }
@@ -208,15 +228,7 @@ pub(super) fn walk(
             if !seen.insert(link.node) {
                 continue;
             }
-            let product = link.factor * target.products.product(link.signs);
-            let mut estimate = if target.by_dot_product {
-                distance - product
-            } else {
-                distance + link.offset - 2.0 * product
-            };
-            if !estimate.is_finite() {
-                estimate = f32::MAX;
-            }
+            let estimate = target.estimate(distance, &link);
             if candidates.len() >= width
                 && candidates.last().is_some_and(|x| estimate >= x.estimate)
             {
@@ -243,6 +255,7 @@ pub(super) fn walk(
     }
 }
 
+/// Orders by distance, and equal distances by id.
 #[derive(Clone, Copy)]
 pub(super) struct Found {
     pub distance: f32,
@@ -250,48 +263,68 @@ pub(super) struct Found {
     pub id: u64,
 }
 
-/// The nearest vectors so far.
+impl Ord for Found {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.distance.total_cmp(&other.distance))
+            .then(self.id.cmp(&other.id))
+            .then(self.node.cmp(&other.node))
+    }
+}
+
+impl PartialOrd for Found {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Found {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Found {}
+
+/// The nearest vectors so far, up to a limit.
 pub(super) struct Nearest {
     limit: usize,
-    pub found: Vec<Found>,
+    found: BinaryHeap<Found>,
 }
 
 impl Nearest {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
-            found: Vec::new(),
+            found: BinaryHeap::new(),
         }
     }
 
-    pub(super) fn accepts(&self, distance: f32) -> bool {
-        self.found.len() < self.limit || self.found.last().is_some_and(|x| distance < x.distance)
+    fn is_full(&self) -> bool {
+        self.found.len() >= self.limit
     }
 
     pub(super) fn insert(&mut self, new: Found) {
-        // A walk through another level may have found it before
-        if !self.accepts(new.distance) || self.found.iter().any(|x| x.node == new.node) {
-            return;
+        if !self.is_full() {
+            self.found.push(new);
+        } else if let Some(mut worst) = self.found.peek_mut()
+            && new < *worst
+        {
+            *worst = new;
         }
-        let at = self.found.partition_point(|x| {
-            (x.distance.total_cmp(&new.distance))
-                .then(x.id.cmp(&new.id))
-                .is_lt()
-        });
-        self.found.insert(at, new);
-        self.found.truncate(self.limit);
     }
 
+    pub(super) fn into_sorted(self) -> Vec<Found> {
+        self.found.into_sorted_vec()
+    }
+
+    /// The nearest first.
     pub(super) fn nodes(&self) -> Vec<u64> {
-        self.found.iter().map(|x| x.node).collect()
+        let found = self.found.clone().into_sorted_vec();
+        found.iter().map(|x| x.node).collect()
     }
 }
 
 impl Visitor for Nearest {
-    fn is_done(&mut self, _next: f32) -> bool {
-        false
-    }
-
     fn visit(&mut self, node: u64, record: Record<'_>, distance: f32) -> crate::Result<()> {
         self.insert(Found {
             distance,
@@ -355,131 +388,302 @@ impl Filter<'_> {
     }
 }
 
-/// Collects the nearest vectors that match, and stops when comparing all that
-/// match would be cheaper.
-pub(super) struct Filtered<'a, S> {
-    source: &'a S,
-    filter: &'a Filter<'a>,
-    num_vectors: usize,
-    k: usize,
-    max_visits: usize,
-    pub visited: usize,
-    checked: usize,
-    matched: usize,
+/// What a search has found on the levels it has walked through.
+pub(super) struct Results {
     pub nearest: Nearest,
     /// Regardless of the filter, to start on the next level
     starts: Nearest,
-    pub gave_up: bool,
+    /// If there are several levels, the nodes on the ones above
+    seen: Option<HashSet<u64>>,
 }
 
-impl<'a, S: Source> Filtered<'a, S> {
-    pub(super) fn new(
-        source: &'a S,
-        filter: &'a Filter<'a>,
-        num_vectors: usize,
-        k: usize,
-        collect: usize,
-        max_visits: usize,
-    ) -> Self {
+impl Results {
+    pub(super) fn new(limit: usize, has_levels: bool) -> Self {
         Self {
-            source,
-            filter,
-            num_vectors,
-            k,
-            max_visits,
-            visited: 0,
-            checked: 0,
-            matched: 0,
-            nearest: Nearest::new(collect),
+            nearest: Nearest::new(limit),
             starts: Nearest::new(STARTS),
-            gave_up: false,
+            seen: has_levels.then(HashSet::new),
         }
+    }
+
+    fn insert(&mut self, new: Found) {
+        if let Some(seen) = &mut self.seen
+            && !seen.insert(new.node)
+        {
+            return;
+        }
+        self.nearest.insert(new);
     }
 }
 
-impl<S: Source> Visitor for Filtered<'_, S> {
-    fn is_done(&mut self, next: f32) -> bool {
-        if self.filter.is_none() {
-            return false;
-        }
-        if !self.nearest.accepts(next) {
-            return true;
-        }
-        if self.visited >= self.max_visits {
-            // Enough if the walk is past the `k` nearest matches. More were
-            // only wanted to be sure of that.
-            let last = self.nearest.found.get(self.k - 1);
-            self.gave_up = last.is_none_or(|last| next < last.distance);
-            return true;
-        }
-        if self.visited >= 64 && self.visited.is_multiple_of(16) {
-            // What finding enough matches takes at this rate, and what it takes
-            // to check all vectors and read those that match
-            let missing = self.nearest.limit - self.nearest.found.len();
-            let walk = missing.saturating_mul(self.checked) / self.matched.max(1);
-            let scan = match &self.filter.allowed {
-                Some(allowed) => allowed.len(),
-                None => {
-                    self.num_vectors / CHECKS_PER_READ
-                        + self.num_vectors.saturating_mul(self.matched) / self.checked.max(1)
-                }
-            };
-            self.gave_up = walk > scan;
-        }
-        self.gave_up
-    }
-
+impl Visitor for Results {
     fn visit(&mut self, node: u64, record: Record<'_>, distance: f32) -> crate::Result<()> {
-        self.visited += 1;
         let found = Found {
             distance,
             node,
             id: record.id(),
         };
         self.starts.insert(found);
-        if self.nearest.accepts(distance) {
-            self.checked += 1;
-            if self.filter.is_none() || self.filter.matches(self.source, found.id)? {
-                self.matched += 1;
-                self.nearest.insert(found);
+        self.insert(found);
+        Ok(())
+    }
+}
+
+/// A node that a walk has seen as the target of a link. Orders by estimated
+/// distance, and the newest first among equal ones, to get through many equal
+/// vectors.
+struct Seen {
+    estimate: f32,
+    node: u64,
+    /// `None` for a node to start at
+    id: Option<u64>,
+}
+
+impl Ord for Seen {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.estimate.total_cmp(&other.estimate)).then(other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for Seen {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Seen {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Seen {}
+
+/// A walk that looks for vectors that match a filter.
+///
+/// A link has the id of the vector it leads to, so most of those that do not
+/// match need not be read. Each node that is read shows its neighbours, so some
+/// of them are enough to see all vectors near the query.
+pub(super) struct FilteredWalk<'a, S> {
+    source: &'a S,
+    shape: Shape,
+    target: &'a Target,
+    filter: &'a Filter<'a>,
+    k: usize,
+    ef: usize,
+    num_vectors: usize,
+    max_reads: usize,
+    checked: usize,
+    matched: usize,
+    reads: usize,
+}
+
+impl<'a, S: Source> FilteredWalk<'a, S> {
+    pub(super) fn new(
+        source: &'a S,
+        config: &GraphIndexConfig,
+        target: &'a Target,
+        filter: &'a Filter<'a>,
+        (k, ef): (usize, usize),
+        max_reads: usize,
+    ) -> Self {
+        Self {
+            source,
+            shape: Shape::new(config),
+            target,
+            filter,
+            k,
+            ef,
+            num_vectors: usize::try_from(config.num_vectors).unwrap_or(usize::MAX),
+            max_reads,
+            checked: 0,
+            matched: 0,
+            reads: 0,
+        }
+    }
+
+    /// Whether comparing all vectors that match is likely to read less than what
+    /// is left of this walk.
+    fn scan_is_cheaper(&self, results: &Results) -> bool {
+        let missing = results.nearest.limit - results.nearest.found.len();
+        let checks = missing.saturating_mul(self.checked) / self.matched.max(1);
+        let walk = missing + checks / GUIDE_STRIDE;
+        let scan = match &self.filter.allowed {
+            Some(allowed) => allowed.len(),
+            None => {
+                self.num_vectors / CHECKS_PER_READ
+                    + self.num_vectors.saturating_mul(self.matched) / self.checked.max(1)
+            }
+        };
+        // Neither if it would end without a result
+        walk > scan || self.reads.saturating_add(walk) > self.max_reads
+    }
+
+    /// Returns false if all matching vectors should be compared instead.
+    pub(super) fn run(
+        &mut self,
+        level: u8,
+        starts: &[u64],
+        results: &mut Results,
+    ) -> crate::Result<bool> {
+        let mut seen = HashSet::new();
+        let mut open = BinaryHeap::new();
+        for &node in starts {
+            if seen.insert(node) {
+                open.push(Reverse(Seen {
+                    estimate: f32::MIN,
+                    node,
+                    id: None,
+                }));
+            }
+        }
+        let mut vector = vec![0.0; self.shape.dim];
+        let mut found_any = false;
+        let mut reads = 0;
+        let mut guides = 0;
+        let mut skipped = 0;
+        while let Some(Reverse(next)) = open.pop() {
+            if reads >= self.ef
+                && results.nearest.is_full()
+                && (results.nearest.found.peek()).is_some_and(|x| next.estimate >= x.distance)
+            {
+                return Ok(true);
+            }
+            let mut is_match = false;
+            if let Some(id) = next.id {
+                is_match = self.filter.matches(self.source, id)?;
+                self.checked += 1;
+                self.matched += usize::from(is_match);
+                if !is_match {
+                    if guides >= self.ef / 2 && skipped + 1 < GUIDE_STRIDE {
+                        skipped += 1;
+                        continue;
+                    }
+                    guides += 1;
+                    skipped = 0;
+                }
+            }
+            if self.reads >= self.max_reads {
+                // Enough if the walk is past the `k` nearest matches. More were
+                // only wanted to be sure of that.
+                let found = results.nearest.found.clone().into_sorted_vec();
+                return Ok((found.get(self.k - 1)).is_some_and(|x| next.estimate >= x.distance));
+            }
+            if self.reads >= 32 && self.reads.is_multiple_of(16) && self.scan_is_cheaper(results) {
+                return Ok(false);
+            }
+            self.reads += 1;
+            reads += 1;
+            let Some(bytes) = self.source.node(node_key(level, next.node))? else {
+                // A damaged link
+                continue;
+            };
+            found_any = true;
+            let record = self.shape.read(&bytes).map_err(corrupted)?;
+            match next.id {
+                None => is_match = self.filter.matches(self.source, record.id())?,
+                Some(id) if id == record.id() => {}
+                Some(_) => return Err(corrupted("a link has the id of another vector")),
+            }
+            record.read_vector(&mut vector);
+            let found = Found {
+                distance: self.target.distance(&vector),
+                node: next.node,
+                id: record.id(),
+            };
+            results.starts.insert(found);
+            if is_match {
+                results.insert(found);
+            }
+            for link in record.links() {
+                if seen.insert(link.node) {
+                    open.push(Reverse(Seen {
+                        estimate: self.target.estimate(found.distance, &link),
+                        node: link.node,
+                        id: Some(link.id),
+                    }));
+                }
+            }
+        }
+        if !found_any {
+            return Err(corrupted("the node where searches begin is missing"));
+        }
+        // Nothing is left to look at. There may be more on the next level.
+        Ok(level > 0 || results.nearest.is_full())
+    }
+}
+
+/// How many vectors a scan finds before it reads them in the order in which they
+/// are stored.
+const SCAN_BATCH: usize = 1024;
+
+/// Compares the target with vectors, one at a time.
+struct Scan<'a, S> {
+    source: &'a S,
+    shape: Shape,
+    target: &'a Target,
+    max_distance: f32,
+    vector: Vec<f32>,
+    /// (node, id)
+    batch: Vec<(u64, u64)>,
+    nearest: Nearest,
+}
+
+impl<S: Source> Scan<'_, S> {
+    fn add(&mut self, id: u64, node: u64) -> crate::Result<()> {
+        self.batch.push((node, id));
+        if self.batch.len() >= SCAN_BATCH {
+            self.compare()?;
+        }
+        Ok(())
+    }
+
+    fn compare(&mut self) -> crate::Result<()> {
+        self.batch.sort_unstable();
+        for (node, id) in self.batch.drain(..) {
+            let bytes = self
+                .source
+                .node(node_key(0, node))?
+                .ok_or_else(|| corrupted("the node of a vector is missing"))?;
+            let record = self.shape.read(&bytes).map_err(corrupted)?;
+            if record.id() != id {
+                return Err(corrupted("a node belongs to another vector"));
+            }
+            record.read_vector(&mut self.vector);
+            let distance = self.target.distance(&self.vector);
+            if distance <= self.max_distance {
+                self.nearest.insert(Found { distance, node, id });
             }
         }
         Ok(())
     }
 }
 
-/// Compare the target with all vectors that match, one at a time.
+/// Compare the target with all vectors that match and are not farther than
+/// `max_distance`.
 fn scan(
     source: &impl Source,
     shape: Shape,
     target: &Target,
     filter: &Filter<'_>,
     k: usize,
+    max_distance: f32,
 ) -> crate::Result<Nearest> {
-    let mut nearest = Nearest::new(k);
-    let mut vector = vec![0.0; shape.dim];
-    let mut compare = |id: u64, node: u64| {
-        let bytes = source
-            .node(node_key(0, node))?
-            .ok_or_else(|| corrupted("the node of a vector is missing"))?;
-        let record = shape.read(&bytes).map_err(corrupted)?;
-        if record.id() != id {
-            return Err(corrupted("a node belongs to another vector"));
-        }
-        record.read_vector(&mut vector);
-        nearest.insert(Found {
-            distance: target.distance(&vector),
-            node,
-            id,
-        });
-        Ok(())
+    let mut scan = Scan {
+        source,
+        shape,
+        target,
+        max_distance,
+        vector: vec![0.0; shape.dim],
+        batch: Vec::new(),
+        nearest: Nearest::new(k),
     };
     if let Some(allowed) = &filter.allowed {
         for &id in allowed {
             if filter.matches(source, id)?
                 && let Some(node) = source.find(id)?
             {
-                compare(id, node)?;
+                scan.add(id, node)?;
             }
         }
     } else if let Some(metadata_filter) = filter.metadata {
@@ -488,19 +692,20 @@ fn scan(
                 && passes_filter(metadata, metadata_filter)
                 && let Some(node) = source.find(id)?
             {
-                compare(id, node)?;
+                scan.add(id, node)?;
             }
             Ok(())
         })?;
     } else {
         source.each_id(&mut |id, node| {
             if filter.matches_id(id) {
-                compare(id, node)?;
+                scan.add(id, node)?;
             }
             Ok(())
         })?;
     }
-    Ok(nearest)
+    scan.compare()?;
+    Ok(scan.nearest)
 }
 
 pub(super) fn search(
@@ -530,49 +735,64 @@ pub(super) fn search(
     let rotated = Rotation::new(shape.bits, config.seed).apply(&query);
     let by_dot_product = config.metric == DistanceMetric::DotProduct;
     let target = Target::new(query, &rotated, by_dot_product);
+    // The distance of normalized vectors is twice the cosine distance.
+    let is_cosine = config.metric == DistanceMetric::Cosine;
+    let max_distance = params.max_distance.map_or(f32::INFINITY, |max| {
+        // Rounding may put the largest distance above it.
+        if is_cosine && max >= 2.0 {
+            f32::INFINITY
+        } else if is_cosine {
+            max * 2.0
+        } else {
+            max
+        }
+    });
 
     let ef = params.ef.unwrap_or(config.ef_search).clamp(1, MAX_EF) as usize;
     let ef = ef.max(k);
     let nearest = if ef >= candidates || ef > MAX_EF as usize {
-        scan(source, shape, &target, filter, k)?
+        None
     } else {
-        let filtered = !filter.is_none();
-        let max_visits = MAX_FILTERED_WALK.max(ef);
-        // With a filter, the walk ends when it has found this many. More than
-        // `k`, so that it also looks behind vectors that do not match.
-        let collect = if filtered { k.max(ef / 2) } else { k };
-        let mut visitor = Filtered::new(source, filter, num_vectors, k, collect, max_visits);
-        let width = if filtered { max_visits } else { ef };
         // The upper level has the longest vectors, which are likely results.
         let first_level = u8::from(by_dot_product).min(config.top_level);
+        // With a filter, the walk goes on until it has more than `k`, so that it
+        // also looks behind vectors that do not match.
+        let collect = if filter.is_none() { k } else { k + ef / 8 };
+        let mut results = Results::new(collect, first_level > 0);
+        let size = (k, ef);
+        let mut filtered =
+            FilteredWalk::new(source, config, &target, filter, size, MAX_FILTERED_READS);
         let mut starts = descend(source, shape, config, &target, first_level)?;
+        let mut is_complete = true;
         for level in (0..=first_level).rev() {
-            walk(source, shape, &target, level, &starts, width, &mut visitor)?;
-            if visitor.gave_up {
+            if filter.is_none() {
+                walk(source, shape, &target, level, &starts, ef, &mut results)?;
+            } else if !filtered.run(level, &starts, &mut results)? {
+                is_complete = false;
                 break;
             }
-            starts = visitor.starts.nodes();
+            starts = results.starts.nodes();
         }
         // There may be more matches than the walk has found.
-        if visitor.gave_up || visitor.nearest.found.len() < k {
-            scan(source, shape, &target, filter, k)?
-        } else {
-            visitor.nearest
-        }
+        (is_complete && results.nearest.found.len() >= k).then_some(results.nearest)
+    };
+    let nearest = match nearest {
+        Some(nearest) => nearest,
+        None => scan(source, shape, &target, filter, k, max_distance)?,
     };
 
     Ok(nearest
-        .found
+        .into_sorted()
         .into_iter()
         .take(k)
+        .filter(|x| x.distance <= max_distance)
         .map(|found| Neighbor {
             key: found.id,
-            distance: match config.metric {
-                // For normalized vectors
-                DistanceMetric::Cosine => (found.distance * 0.5).min(2.0),
-                _ => found.distance,
+            distance: if is_cosine {
+                (found.distance * 0.5).min(2.0)
+            } else {
+                found.distance
             },
         })
-        .filter(|x| params.max_distance.is_none_or(|max| x.distance <= max))
         .collect())
 }

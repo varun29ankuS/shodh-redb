@@ -54,4 +54,5 @@ mod search;
 mod tests;
 
 pub use config::{GraphIndexConfig, GraphIndexDefinition, GraphSearchParams};
+pub(crate) use index::table_names;
 pub use index::{GraphIndex, ReadOnlyGraphIndex};

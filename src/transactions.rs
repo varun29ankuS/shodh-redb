@@ -1076,6 +1076,24 @@ pub struct WriteTransaction {
     db_metrics: Arc<crate::observer::DbMetrics>,
 }
 
+/// Prefixes of the names of tables that belong to vector indexes.
+const GRAPH_INDEX_PREFIX: &str = "__graph:";
+const IVFPQ_INDEX_PREFIX: &str = "__ivfpq:";
+
+fn is_index_table(name: &str) -> bool {
+    name.starts_with(GRAPH_INDEX_PREFIX) || name.starts_with(IVFPQ_INDEX_PREFIX)
+}
+
+/// A graph index without one of its tables would be damaged.
+fn check_not_in_graph_index(name: &str) -> Result<(), TableError> {
+    if name.starts_with(GRAPH_INDEX_PREFIX) {
+        return Err(TableError::Storage(StorageError::invalid_index_config(
+            format!("the table '{name}' is part of a graph index, see delete_graph_index()"),
+        )));
+    }
+    Ok(())
+}
+
 impl WriteTransaction {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -1825,6 +1843,31 @@ impl WriteTransaction {
         self.tables.lock().open_multimap_table(self, definition)
     }
 
+    /// Delete a graph vector index with all vectors and metadata.
+    ///
+    /// Returns a bool indicating whether the index existed. Also works if the index is damaged.
+    pub fn delete_graph_index(&self, name: &str) -> Result<bool, TableError> {
+        let mut tables = self.tables.lock();
+        let mut existed = false;
+        for table in crate::graph_index::table_names(name) {
+            // Without some of its tables, the rest of the index is damaged.
+            existed |= (tables.delete_table(self, &table)).inspect_err(|_| {
+                if existed {
+                    self.poison()
+                }
+            })?;
+        }
+        Ok(existed)
+    }
+
+    /// Whether the changes of a table are recorded.
+    ///
+    /// The tables of vector indexes are left out. Their content cannot be applied to another
+    /// database, and one insert changes many of their records.
+    pub(crate) fn captures(&self, table: &str) -> bool {
+        self.cdc_log.is_some() && !is_index_table(table)
+    }
+
     pub(crate) fn close_table<K: Key + 'static, V: Value + 'static>(
         &self,
         name: &str,
@@ -1843,6 +1886,8 @@ impl WriteTransaction {
         let name = definition.name().to_string();
         // Drop the definition so that callers can pass in a `Table` to rename, without getting a TableAlreadyOpen error
         drop(definition);
+        check_not_in_graph_index(&name)?;
+        check_not_in_graph_index(new_name.name())?;
         self.tables
             .lock()
             .rename_table(self, &name, new_name.name())
@@ -1869,6 +1914,7 @@ impl WriteTransaction {
         let name = definition.name().to_string();
         // Drop the definition so that callers can pass in a `Table` or `MultimapTable` to delete, without getting a TableAlreadyOpen error
         drop(definition);
+        check_not_in_graph_index(&name)?;
         self.tables.lock().delete_table(self, &name)
     }
 
@@ -4450,11 +4496,20 @@ impl ReadTransaction {
 
     /// Open a graph vector index for reading.
     ///
-    /// Returns an error if the index does not exist.
+    /// Returns [`TableError::TableDoesNotExist`] if the index does not exist.
     pub fn open_graph_index(
         &self,
         definition: &crate::graph_index::GraphIndexDefinition,
     ) -> Result<crate::graph_index::ReadOnlyGraphIndex, TableError> {
+        let mut exists = false;
+        for table in crate::graph_index::table_names(definition.name()) {
+            exists |= (self.tree)
+                .get_table_untyped(&table, TableType::Normal)?
+                .is_some();
+        }
+        if !exists {
+            return Err(TableError::TableDoesNotExist(definition.name().to_string()));
+        }
         crate::graph_index::ReadOnlyGraphIndex::open(
             self,
             definition,

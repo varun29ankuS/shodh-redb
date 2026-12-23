@@ -202,7 +202,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     where
         KR: Borrow<K::SelfType<'a>> + 'a,
     {
-        if self.transaction.cdc_log.is_some() {
+        if self.transaction.captures(&self.name) {
             // Route through extract_from_if so CDC events are recorded for each removal
             for result in self.extract_from_if(range, move |k, v| !predicate(k, v))? {
                 result?;
@@ -271,7 +271,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let result = self.tree.insert(key.borrow(), value.borrow());
         guard.disarm();
         let result = result?;
-        if self.transaction.cdc_log.is_some() {
+        if self.transaction.captures(&self.name) {
             let old_value = result
                 .as_ref()
                 .map(|g| V::as_bytes(&g.value()).as_ref().to_vec());
@@ -301,7 +301,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let result = self.tree.remove(key.borrow());
         guard.disarm();
         let result = result?;
-        if self.transaction.cdc_log.is_some() && result.is_some() {
+        if result.is_some() && self.transaction.captures(&self.name) {
             let old_value = result
                 .as_ref()
                 .map(|g| V::as_bytes(&g.value()).as_ref().to_vec());
@@ -884,7 +884,7 @@ impl<
         transaction: &'a WriteTransaction,
         table_name: &str,
     ) -> Self {
-        if transaction.cdc_log.is_some() {
+        if transaction.captures(table_name) {
             Self::with_cdc(inner, transaction, table_name.to_string())
         } else {
             Self::new(inner, Some(transaction))

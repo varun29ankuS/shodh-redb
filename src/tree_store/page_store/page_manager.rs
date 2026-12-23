@@ -884,6 +884,19 @@ impl TransactionalMemory {
         self.read_from_secondary.load(Ordering::Acquire)
     }
 
+    /// The number of pages that were written since the last durable commit.
+    #[cfg(feature = "std")]
+    pub(crate) fn unpersisted_pages(&self) -> usize {
+        self.unpersisted.lock().len()
+    }
+
+    /// Syncs everything that has been written, which does not make any commit
+    /// durable. Can be used during a write transaction.
+    #[cfg(feature = "std")]
+    pub(crate) fn sync_file(&self) -> Result {
+        self.storage.sync_file()
+    }
+
     /// Whether the file has the length that belongs to the layout in memory.
     pub(crate) fn file_len_matches_layout(&self) -> Result<bool> {
         let state = self.state.lock();

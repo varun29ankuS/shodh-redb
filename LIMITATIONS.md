@@ -8,6 +8,14 @@
 
 - **`Durability::None` page reclamation**: Non-durable commits defer page freeing when concurrent readers exist. This prevents MVCC corruption but means page reclamation is delayed until readers close or a durable commit runs. Write-heavy non-durable workloads with long-lived readers may see higher memory/file usage.
 
+- **Loss window**: Commits can only become durable while no write transaction is open. One that stays open for more than half of `Builder::set_max_loss_window` can therefore break the window for the commits before it. `Database::loss_window_status` reports this. The clock may stand still while the device sleeps, so call `Database::make_durable` before that.
+
+- **Repair after a power cut**: Unless the last durable commit used quick-repair, opening the database reads all of it. Commits that become durable because of a loss window do not use quick-repair.
+
+- **Backups within a loss window**: `Database::backup` copies the last durable commit. Call `Database::make_durable` before to include all commits.
+
+- **Dropping a database**: This waits for an open write transaction to end. If the same thread has it, it waits forever.
+
 ## Storage
 
 - **No at-rest encryption**: Data is stored unencrypted on disk. Use filesystem-level encryption (LUKS, FileVault, BitLocker) if encryption at rest is required.

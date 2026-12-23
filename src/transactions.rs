@@ -11,6 +11,7 @@ use crate::compat::Arc;
 use crate::compat::{HashMap, HashSet, Mutex};
 use crate::db::TransactionGuard;
 use crate::error::CommitError;
+use crate::loss_window::LossWindow;
 use crate::multimap_table::ReadOnlyUntypedMultimapTable;
 #[cfg_attr(target_has_atomic = "ptr", allow(unused_imports))]
 use crate::observer::DatabaseObserver;
@@ -46,6 +47,7 @@ use core::mem::size_of;
 use core::ops::{RangeBounds, RangeFull};
 use core::panic;
 use core::sync::atomic::Ordering;
+use core::time::Duration;
 #[cfg(feature = "logging")]
 use log::{debug, warn};
 use portable_atomic::AtomicBool;
@@ -594,7 +596,10 @@ impl DatabaseStats {
 #[non_exhaustive]
 pub enum Durability {
     /// Commits with this durability level will not be persisted to disk unless followed by a
-    /// commit with [`Durability::Immediate`].
+    /// commit with [`Durability::Immediate`], by [`Database::make_durable`], or if the database has
+    /// a loss window.
+    ///
+    /// [`Database::make_durable`]: crate::Database::make_durable
     None,
     /// Commits with this durability level are guaranteed to be persistent as soon as
     /// [`WriteTransaction::commit`] returns.
@@ -607,6 +612,14 @@ pub enum Durability {
 enum InternalDurability {
     None,
     Immediate,
+}
+
+/// When a commit with `InternalDurability::Immediate` has to be synced
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SyncPolicy {
+    WhenCommitting,
+    /// The application has not asked for more
+    WithinLossWindow,
 }
 
 // Like a Table but only one may be open at a time to avoid possible races
@@ -1036,6 +1049,8 @@ pub struct WriteTransaction {
     pub(crate) cdc_log: Option<Mutex<Vec<CdcEvent>>>,
     cdc_config: CdcConfig,
     history_retention: u64,
+    loss_window: Option<Arc<LossWindow>>,
+    sync_policy: SyncPolicy,
     observer: crate::observer::ObserverRef,
     #[cfg(feature = "metrics")]
     db_metrics: Arc<crate::observer::DbMetrics>,
@@ -1088,10 +1103,40 @@ impl WriteTransaction {
             },
             cdc_config,
             history_retention,
+            loss_window: None,
+            sync_policy: SyncPolicy::WhenCommitting,
             observer,
             #[cfg(feature = "metrics")]
             db_metrics,
         })
+    }
+
+    /// Commits do not have to be durable at once, but before the window is over.
+    pub(crate) fn set_loss_window(&mut self, loss_window: Arc<LossWindow>) {
+        self.loss_window = Some(loss_window);
+        self.sync_policy = SyncPolicy::WithinLossWindow;
+    }
+
+    /// Decides whether this commit is durable. It has to be if it asks for
+    /// something that only durable commits have, or if earlier commits have
+    /// waited for too long.
+    fn choose_durability(&mut self, loss_window: &LossWindow, now: Duration) -> Result {
+        let requested = self.durability == InternalDurability::Immediate
+            && (self.sync_policy == SyncPolicy::WhenCommitting
+                || self.two_phase_commit
+                || self.quick_repair
+                || !matches!(self.shrink_policy, ShrinkPolicy::Default)
+                || !self.created_persistent_savepoints.lock().is_empty()
+                || !self.deleted_persistent_savepoints.lock().is_empty());
+        let durable = requested
+            || loss_window.commit_has_to_sync(now)
+            || !self.transaction_tracker.has_non_durable_capacity()?;
+        self.durability = if durable {
+            InternalDurability::Immediate
+        } else {
+            InternalDurability::None
+        };
+        Ok(())
     }
 
     /// Makes it impossible to commit this transaction.
@@ -1531,7 +1576,8 @@ impl WriteTransaction {
     }
 
     /// Set the desired durability level for writes made in this transaction
-    /// Defaults to [`Durability::Immediate`]
+    /// Defaults to [`Durability::Immediate`], unless the database has a loss window,
+    /// see [`Builder::set_max_loss_window`](crate::Builder::set_max_loss_window)
     ///
     /// If a persistent savepoint has been created or deleted, in this transaction, the durability may not
     /// be reduced below [`Durability::Immediate`]
@@ -1546,6 +1592,7 @@ impl WriteTransaction {
             Durability::None => InternalDurability::None,
             Durability::Immediate => InternalDurability::Immediate,
         };
+        self.sync_policy = SyncPolicy::WhenCommitting;
 
         Ok(())
     }
@@ -2793,12 +2840,20 @@ impl WriteTransaction {
     /// Commit this transaction, which is empty, only to release the pages that
     /// earlier ones have freed.
     pub(crate) fn commit_to_reclaim_space(mut self) -> Result<(), CommitError> {
+        self.sync_policy = SyncPolicy::WhenCommitting;
         // Nothing has changed, so this must not push a snapshot out
         self.history_retention = 0;
         self.commit_and_close()
     }
 
     fn commit_and_close(mut self) -> Result<(), CommitError> {
+        let loss_window = self.loss_window.take().map(|window| {
+            let now = window.now();
+            (window, now)
+        });
+        if let Some((window, now)) = &loss_window {
+            self.choose_durability(window, *now)?;
+        }
         // On an error here `completed` is still false, so dropping `self` aborts
         self.prepare_commit()?;
 
@@ -2814,6 +2869,10 @@ impl WriteTransaction {
         };
         self.commit_inner()?;
         unless_committed.armed = false;
+        // This still has the write lock, so commits are recorded in order
+        if let Some((window, began)) = loss_window {
+            window.committed(self.durability == InternalDurability::Immediate, began);
+        }
         Ok(())
     }
 
@@ -3526,6 +3585,7 @@ impl WriteTransaction {
     // Relocate pages to lower number regions/pages
     // Returns true if a page(s) was moved
     pub(crate) fn compact_pages(&mut self) -> Result<bool> {
+        self.sync_policy = SyncPolicy::WhenCommitting;
         let mut progress = false;
 
         // Find the 1M highest pages

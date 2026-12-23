@@ -32,6 +32,11 @@
   * After `check_integrity`, the next such commit could fail.
   * `compact` and `compact_blobs` returned `TransactionInProgress` while such
     commits were pending.
+* `Builder::set_max_loss_window` limits what a power cut can undo to the commits
+  of, for example, the last second, without a sync at every commit. It also
+  works when writes stop. `Durability::Immediate` still syncs at once. On
+  `no_std`, use `set_max_loss_window_with_clock`.
+* `Database::make_durable` makes all earlier commits durable.
 * **Fixed data loss:**
   * A commit that failed could damage data that later commits relied on.
   * `insert_batch` of a vector index deleted a cluster when it did not find an

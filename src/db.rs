@@ -1,9 +1,14 @@
+#[cfg(feature = "std")]
+use crate::Durability;
 use crate::blob_store::{BlobCompactionPolicy, BlobCompactionReport, BlobDedupConfig, BlobStats};
 use crate::cdc::CdcConfig;
 use crate::compat::Arc;
 use crate::error::{BackendError, TransactionError};
 #[cfg(feature = "std")]
 use crate::group_commit::{GroupCommitError, GroupCommitter, WriteBatch};
+#[cfg(feature = "std")]
+use crate::loss_window::Background;
+use crate::loss_window::{LossWindow, LossWindowClock, LossWindowStatus, Writer};
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
 use crate::observer::{DatabaseObserver, ObserverRef, default_observer};
@@ -36,13 +41,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
 use core::marker::PhantomData;
+use core::time::Duration;
 
 #[cfg(feature = "std")]
 use std::fs::{File, OpenOptions};
 #[cfg(feature = "std")]
 use std::path::Path;
 #[cfg(feature = "std")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(feature = "std")]
 use crate::tree_store::file_backend::FileBackend;
@@ -753,6 +759,9 @@ pub struct Database {
     db_metrics: Arc<DbMetrics>,
     #[cfg(feature = "std")]
     group_committer: GroupCommitter,
+    loss_window: Option<Arc<LossWindow>>,
+    #[cfg(feature = "std")]
+    background: Option<Background>,
 }
 
 impl ReadableDatabase for Database {
@@ -1382,6 +1391,10 @@ impl Database {
     /// durable if they pass the check. If they do not, they are rolled back, and this returns
     /// `Ok(false)`.
     pub fn check_integrity(&mut self) -> Result<bool, DatabaseError> {
+        self.with_background_paused(Self::check_integrity_paused)
+    }
+
+    fn check_integrity_paused(&mut self) -> Result<bool, DatabaseError> {
         if Arc::get_mut(&mut self.mem).is_none() {
             return Err(DatabaseError::Storage(StorageError::invalid_config(
                 "check_integrity() requires exclusive database access, but other references to the memory exist",
@@ -1532,6 +1545,10 @@ impl Database {
     }
 
     pub fn compact(&mut self) -> Result<bool, CompactionError> {
+        self.with_background_paused(Self::compact_paused)
+    }
+
+    fn compact_paused(&mut self) -> Result<bool, CompactionError> {
         // Savepoints also hold a read reference, so check for them first. This
         // has to be done before beginning a transaction, which would block
         // forever if the caller still has the one that created the savepoint.
@@ -2443,6 +2460,9 @@ impl Database {
             db_metrics,
             #[cfg(feature = "std")]
             group_committer: GroupCommitter::new(),
+            loss_window: None,
+            #[cfg(feature = "std")]
+            background: None,
         };
 
         // Restore the tracker state for any persistent savepoints
@@ -2653,7 +2673,14 @@ impl Database {
     /// Returns a [`WriteTransaction`] which may be used to read/write to the database. Only a single
     /// write may be in progress at a time. If a write is in progress, this function will block
     /// until it completes.
+    ///
+    /// If making earlier commits durable in the background has failed, see
+    /// [`Builder::set_max_loss_window`], this returns the error once, unless they have
+    /// become durable since.
     pub fn begin_write(&self) -> Result<WriteTransaction, TransactionError> {
+        if let Some(loss_window) = &self.loss_window {
+            loss_window.report_error()?;
+        }
         if self.mem.should_reclaim_space()? {
             self.start_write()?
                 .commit_to_reclaim_space()
@@ -2663,28 +2690,94 @@ impl Database {
     }
 
     fn start_write(&self) -> Result<WriteTransaction, TransactionError> {
-        // Fail early if there has been an I/O error -- nothing can be committed in that case
-        self.mem.check_io_errors()?;
-        // Likewise if an earlier commit failed part way through
-        if self.mem.storage_failure() {
-            return Err(StorageError::RecoveryRequired.into());
-        }
-        let guard = TransactionGuard::new_write(
-            self.transaction_tracker.start_write_transaction()?,
-            self.transaction_tracker.clone(),
-        );
-        WriteTransaction::new(
-            guard,
-            self.transaction_tracker.clone(),
-            self.mem.clone(),
-            self.blob_dedup_config.clone(),
-            self.cdc_config.clone(),
-            self.history_retention,
-            Arc::clone(&self.observer),
+        Ok(self.writer().begin()?)
+    }
+
+    pub(crate) fn writer(&self) -> Writer {
+        Writer {
+            mem: self.mem.clone(),
+            transaction_tracker: self.transaction_tracker.clone(),
+            blob_dedup_config: self.blob_dedup_config.clone(),
+            cdc_config: self.cdc_config.clone(),
+            history_retention: self.history_retention,
+            observer: Arc::clone(&self.observer),
             #[cfg(feature = "metrics")]
-            Arc::clone(&self.db_metrics),
-        )
-        .map_err(|e| e.into())
+            db_metrics: Arc::clone(&self.db_metrics),
+            loss_window: self.loss_window.clone(),
+        }
+    }
+
+    /// Makes all commits durable that are not durable yet, such as those with
+    /// [`Durability::None`](crate::Durability::None) or within a loss window.
+    /// Returns whether there were any. If not, this does not access the storage.
+    ///
+    /// Like [`Self::begin_write`], this waits for an open write transaction to end.
+    /// On `no_std` it fails with [`StorageError::LockTimeout`] if that takes too long.
+    ///
+    /// If this failed in the background before, and no write has returned that error
+    /// yet, this returns it without trying again.
+    ///
+    /// Dropping the database does this too, but cannot return an error.
+    pub fn make_durable(&self) -> Result<bool> {
+        if let Some(loss_window) = &self.loss_window {
+            loss_window.report_error()?;
+        }
+        self.writer().make_durable()
+    }
+
+    /// Whether [`Self::make_durable`] has to be called now in order to keep the
+    /// loss window, see [`Builder::set_max_loss_window_with_clock`]. This is the
+    /// case once the oldest commit that is not durable is half as old as the window.
+    ///
+    /// Always `false` without a loss window.
+    pub fn is_durability_due(&self) -> bool {
+        self.loss_window
+            .as_ref()
+            .is_some_and(|loss_window| loss_window.is_due())
+    }
+
+    /// Which commits a power cut would undo now, and whether the loss window was
+    /// kept so far. `None` without a loss window.
+    pub fn loss_window_status(&self) -> Option<LossWindowStatus> {
+        self.loss_window
+            .as_ref()
+            .map(|loss_window| loss_window.status())
+    }
+
+    fn start_loss_window(mut self, window: Duration, clock: LossWindowClock) -> Result<Self> {
+        let loss_window = Arc::new(LossWindow::new(window, clock)?);
+        self.loss_window = Some(loss_window.clone());
+        #[cfg(feature = "std")]
+        if matches!(clock, LossWindowClock::Background) {
+            self.background = Some(Background::start(loss_window, self.writer())?);
+        }
+        Ok(self)
+    }
+
+    /// Calls `f` while nothing else uses the database.
+    fn with_background_paused<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(feature = "std")]
+        if let Some(background) = &self.background {
+            background.pause(&self.transaction_tracker);
+        }
+        // After a panic the thread has to go on, too
+        #[cfg(feature = "std")]
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        #[cfg(not(feature = "std"))]
+        let result = f(self);
+        // An integrity check may have undone them
+        if let Some(loss_window) = &self.loss_window
+            && !self.mem.has_pending_non_durable_commit()
+        {
+            loss_window.forget_pending();
+        }
+        #[cfg(feature = "std")]
+        if let Some(background) = &self.background {
+            background.resume(self.writer());
+        }
+        #[cfg(feature = "std")]
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        result
     }
 
     /// Returns the observer registered with this database.
@@ -2869,7 +2962,14 @@ impl Database {
                 }
             }
 
-            let txn = match self.begin_write() {
+            // The caller of `submit_write_batch` relies on this being durable, and
+            // a batch could not ask for it
+            let txn = self.begin_write().and_then(|mut txn| {
+                txn.set_durability(Durability::Immediate)
+                    .map_err(|error| StorageError::Internal(error.to_string()))?;
+                Ok(txn)
+            });
+            let txn = match txn {
                 Ok(txn) => txn,
                 Err(e) => {
                     let msg = e.into_storage_error().to_string();
@@ -2993,6 +3093,13 @@ impl Drop for Database {
                 false
             }
         };
+
+        // This does not wait for a write transaction. When panicking, it is the
+        // last opportunity to make commits durable.
+        #[cfg(feature = "std")]
+        if let Some(background) = &mut self.background {
+            background.stop(&self.transaction_tracker, is_panicking);
+        }
 
         if !is_panicking && self.ensure_allocator_state_table_and_trim().is_err() {
             #[cfg(feature = "logging")]
@@ -3302,6 +3409,7 @@ pub struct Builder {
     read_verification_callback: Option<Arc<ReadVerificationCallback>>,
     observer: Option<ObserverRef>,
     blob_compaction_policy: BlobCompactionPolicy,
+    loss_window: Option<(Duration, LossWindowClock)>,
 }
 
 impl Builder {
@@ -3331,6 +3439,7 @@ impl Builder {
             read_verification_callback: None,
             observer: None,
             blob_compaction_policy: BlobCompactionPolicy::default(),
+            loss_window: None,
         };
 
         result.set_cache_size(Self::default_cache_size());
@@ -3504,6 +3613,93 @@ impl Builder {
     pub fn set_observer(&mut self, observer: impl DatabaseObserver) -> &mut Self {
         self.observer = Some(Arc::new(observer));
         self
+    }
+
+    /// Limit how much a power cut can undo to the commits of the last `window`,
+    /// without syncing every commit.
+    ///
+    /// Commits then return before they are durable. A background thread makes them
+    /// durable together, also if no more commits follow. A power cut can only undo
+    /// the newest commits: what is left is always the state after one of them, with
+    /// everything that was committed before it.
+    ///
+    /// The age of a commit counts from when [`WriteTransaction::commit`] is called.
+    /// The thread begins to make commits durable when the oldest is half as old as
+    /// the window, which leaves the other half for the sync. **This can fail to keep
+    /// the window** if one write transaction stays open for longer than that, since
+    /// syncing has to wait for it, or if the storage takes longer. The first commit
+    /// after that is durable itself, and [`Database::loss_window_status`] reports it.
+    ///
+    /// These commits are still durable when they return:
+    /// * with [`WriteTransaction::set_durability`] and `Durability::Immediate`
+    /// * with two-phase commit, quick-repair, or if they create or delete a persistent
+    ///   savepoint
+    /// * [`Database::submit_write_batch`], as well as compaction
+    ///
+    /// All other commits are covered by the window, including `Durability::None`.
+    ///
+    /// Other writers can continue during most of the sync, unless it lasts until 3/4 of
+    /// the window. Then the next commit syncs too, and they have to wait.
+    ///
+    /// If making commits durable fails in the background, the next
+    /// [`Database::begin_write`] returns the error, and
+    /// [`Database::loss_window_status`] keeps it. As always, the database has to be
+    /// reopened after an I/O error, and is then back at the last durable commit.
+    ///
+    /// With [`Self::set_history_retention`], there is only one snapshot for all
+    /// commits that become durable together. Databases that are opened read-only
+    /// ignore the window.
+    ///
+    /// Opening fails if `window` is zero, or if threads are not supported, as on
+    /// WebAssembly. Use [`Self::set_max_loss_window_with_clock`] there.
+    #[cfg(feature = "std")]
+    pub fn set_max_loss_window(&mut self, window: Duration) -> &mut Self {
+        self.loss_window = Some((window, LossWindowClock::Background));
+        self
+    }
+
+    /// Like `set_max_loss_window`, but without a background thread, and therefore
+    /// also for `no_std`.
+    ///
+    /// `clock` returns the time since any fixed moment, such as the start of the
+    /// device. It must never go backwards.
+    ///
+    /// **The application has to call [`Database::make_durable`] when
+    /// [`Database::is_durability_due`] returns `true`.** To keep the window, ask at
+    /// least every quarter of it, which leaves another quarter for the sync. A commit
+    /// that is due does it by itself, but the last commits before a pause would
+    /// otherwise stay volatile.
+    ///
+    /// ```
+    /// # use shodh_redb::{Builder, StorageError};
+    /// # use shodh_redb::backends::InMemoryBackend;
+    /// # use std::time::Duration;
+    /// # fn uptime() -> Duration { Duration::from_secs(1) }
+    /// # fn main() -> Result<(), shodh_redb::Error> {
+    /// let db = Builder::new()
+    ///     .set_max_loss_window_with_clock(Duration::from_secs(1), uptime)
+    ///     .create_with_backend(InMemoryBackend::new())?;
+    /// // In the main loop:
+    /// if db.is_durability_due() {
+    ///     db.make_durable()?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_max_loss_window_with_clock(
+        &mut self,
+        window: Duration,
+        clock: fn() -> Duration,
+    ) -> &mut Self {
+        self.loss_window = Some((window, LossWindowClock::Custom(clock)));
+        self
+    }
+
+    fn start_loss_window(&self, db: Database) -> Result<Database, DatabaseError> {
+        match self.loss_window {
+            Some((window, clock)) => Ok(db.start_loss_window(window, clock)?),
+            None => Ok(db),
+        }
     }
 
     /// Set the advisory policy used by
@@ -3731,6 +3927,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     /// Opens an existing redb database.
@@ -3758,6 +3955,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     /// Opens an existing redb database.
@@ -3809,6 +4007,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     /// Open an existing or create a new database with the given backend.
@@ -3836,6 +4035,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     fn resolve_observer(&self) -> ObserverRef {

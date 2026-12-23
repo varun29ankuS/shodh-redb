@@ -99,6 +99,7 @@ pub use incremental::{IncrementalBackupReport, IncrementalImportReport, Incremen
 pub use integrity_scanner::{IntegrityScannerConfig, IntegrityScannerHandle, ScanCycleResult};
 pub use key_prefix::KeyPrefix;
 pub use legacy_tuple_types::Legacy;
+pub use loss_window::LossWindowStatus;
 pub use multimap_table::{
     MultimapRange, MultimapTable, MultimapValue, ReadOnlyMultimapTable,
     ReadOnlyUntypedMultimapTable, ReadableMultimapTable,
@@ -186,6 +187,7 @@ pub mod integrity_scanner;
 pub mod ivfpq;
 mod key_prefix;
 mod legacy_tuple_types;
+mod loss_window;
 pub mod merge;
 mod multimap_table;
 pub mod observer;

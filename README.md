@@ -227,6 +227,10 @@ Multiple values per key for tag indices, inverted lookups, and many-to-many rela
 
 Batched fsync for write-heavy workloads. Multiple operations share a single transaction and disk sync.
 
+### Loss window
+
+`Builder::set_max_loss_window(Duration::from_secs(1))` stops syncing at every commit, which is slow and wears out SD cards. A power cut then loses at most the commits of the last second, and always the newest ones. A background thread keeps the window even when writes stop. If it cannot, because a write transaction stays open or the storage is too slow, `Database::loss_window_status` says so. Without threads or `std`, use `set_max_loss_window_with_clock`.
+
 ---
 
 ## Performance

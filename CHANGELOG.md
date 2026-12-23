@@ -20,8 +20,14 @@
   needs no training, and vectors can be inserted, replaced and removed at any
   time. Searches can be limited by metadata, a list of ids, a predicate, or a
   maximum distance, and return `k` results if so many vectors match. A vector
-  without metadata does not match a filter. Table names that begin with
-  `__graph:` are now reserved.
+  without metadata does not match a filter. `delete_graph_index` deletes an
+  index. Table names that begin with `__graph:` are now reserved, and these
+  tables cannot be deleted or renamed one by one. If a change of the index
+  cannot be written completely, for lack of space for example, the transaction
+  can no longer be committed.
+* Change data capture leaves out the internal tables of vector indexes, also of
+  IVF-PQ. They could not be used anywhere else, and one insert changes many of
+  their records, which were all held in memory until the commit.
 * **Blobs written by 0.4 are readable again.** 0.5.0 changed where blobs are
   stored without converting existing ones: 0.5 and 0.6 report them as corrupted,
   and may replace them, because they number new blobs from zero. Opening a

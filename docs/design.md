@@ -521,7 +521,7 @@ of the index. All numbers are little-endian.
 | Table | Key | Value |
 |---|---|---|
 | `__graph:<name>:meta` | `"config"` | settings and state |
-| `__graph:<name>:nodes` | `u64`: level (4 bits), node number (48 bits) | record of the node on this level |
+| `__graph:<name>:nodes` | `u64`: level (from bit 48), node number (47 bits) | record of the node on this level |
 | `__graph:<name>:ids` | `u64`: id of the vector | `u64`: node number |
 | `__graph:<name>:vmeta` | `u64`: id of the vector | metadata, encoded as for the IVF-PQ index |
 
@@ -540,7 +540,8 @@ of the index. All numbers are little-endian.
 * 8 bytes: number of vectors
 * 8 bytes: next node number
 * 8 bytes: node where searches begin, on the highest level
-* 8 bytes: `f64`, sum of the sixth powers of the lengths of all vectors inserted. Only for the dot product
+* 8 bytes: `f64`, mean of the sixth powers of the lengths of the last vectors inserted, about 1024 of them, of which
+  each counts at most 300 times the mean. Only for the dot product
 * 8 bytes: zero
 
 The record of a node:
@@ -549,7 +550,8 @@ The record of a node:
 * 7 bytes: zero
 * 4 bytes per dimension: the vector, `f32`. Normalized for the cosine distance
 * repeating for each link:
-* * 6 bytes: node number
+* * 6 bytes: node number. The highest bit is 1 if the link is kept
+* * 8 bytes: id of the vector it leads to
 * * 4 bytes: `f32`, factor
 * * 4 bytes: `f32`, offset
 * * 1 bit per dimension: signs. At least 128 bits, and a multiple of 64
@@ -563,7 +565,23 @@ Changing it, or how the seed is used, needs a new layout version.
 **Invariants**, which `verify` checks:
 * A link from `a` to `b` exists if and only if one from `b` to `a` does. Removing a node therefore finds all links
   to it.
+* On both sides, it is either kept or not. The kept links of a level are a tree of all its nodes, so there is a way
+  between any two of them.
 * Node numbers are never used again. A new vector for an existing id gets a new node, so no code is ever outdated.
+
+**Every node can be reached.** A node that nothing leads to would never be found, and with only local rules this
+happens: a node with too many links gives one up that was the last one of another node, or a group of nodes is cut off
+as a whole. So one link of each new node is kept, which makes a tree. Only links that are not kept are ever given up.
+If a node is removed, the parts of the tree around it are connected again: by links that exist already, or else by the
+shortest new ones, for which a full node gives up a link that is not kept. If all links of a node are kept already,
+another node of its part has room: following kept links without turning back ends at a node with only one.
+
+**Filters.** A link has the id of the vector it leads to, so a search with a filter reads all vectors near the query
+that match, but of the others only the nearest ones and then one in four, to see where to go on. It compares all that
+match instead as soon as that seems to need fewer reads.
+
+**Changes that fail.** An insert changes several tables. If one of these changes fails, the transaction can no longer
+be committed.
 
 **One record per node.** The vector and the codes of its neighbours share a record, so a step of a search reads one
 record, and gets the exact distance of one node and estimates for all its neighbours. A record that changes is

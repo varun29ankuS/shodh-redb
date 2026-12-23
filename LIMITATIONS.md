@@ -54,17 +54,21 @@
 
 - **Writes**: An insert or removal also rewrites the records of other vectors. With 100,000 vectors of 384 dimensions, an insert in a transaction of its own wrote 165 KB, and in transactions of 1000 inserts 49 KB. This is several times as much as the IVF-PQ index with 48 subvectors. Use `insert_batch` and `remove_batch`, and collect changes into larger transactions, to spare SD cards and flash.
 
-- **Approximate**: Results can be missing. With the same settings, more are missing the more vectors there are: the recall@10 at default settings was 1.0 with 10,000 synthetic vectors, and 0.977 to 0.985 with 100,000. More were not measured. Use `with_ef_search` or `with_ef` to raise it. With a filter that few vectors match, it compares all of them, which reads each. Filters that about 1 in 30 of 100,000 vectors match are the slowest, with thousands of pages read.
+- **Approximate**: Results can be missing. With the same settings, more are missing the more vectors there are: the recall@10 at default settings was 1.0 with 10,000 synthetic vectors, and 0.977 to 0.985 with 100,000. More were not measured. Use `with_ef_search` or `with_ef` to raise it. With a filter that few vectors match, it compares all of them, which reads each. Filters that about 1 in 100 of 100,000 vectors match are the slowest, with thousands of pages read.
 
 - **Filters by metadata or predicate** that few vectors match check every vector. If the ids are known, `search_ids` is faster.
 
 - **Metrics**: Euclidean, cosine and dot product, not Manhattan. The dot product needs more reads for the same recall if the lengths of the vectors differ much.
 
-- **Memory**: A search remembers the nodes it has seen. This does not grow with the number of vectors, but with `ef`, and with a filter it can take 2 to 3 MB. While it walks through the graph, it checks metadata and predicates only after reading the vector.
+- **Memory**: A search remembers the nodes it has seen. This does not grow with the number of vectors, but with `ef`, and with a filter it can take 2 to 3 MB. An insert holds `ef_construction` vectors, and `verify()` needs up to 32 bytes per vector.
 
 - **Reproducible only on the same kind of processor**: The same seed and the same operations give the same graph, but the distances can differ in the last bits with other SIMD instructions.
 
-- **Damage**: If a record is damaged, operations that need it fail. `verify()` checks an index, and `clear()` empties it to be filled again.
+- **Damage**: If a record is damaged, operations that need it fail. `verify()` checks an index, also that every vector can be reached, and `clear()` empties it to be filled again. If the settings are damaged, delete it with `delete_graph_index()`.
+
+- **Failed changes**: If an insert or removal cannot be written completely, for example because the storage is full, or if the iterator given to `insert_batch` or `remove_batch` panics, the transaction can no longer be committed. Use a transaction of its own if other changes must not be lost.
+
+- **Change data capture** does not include the index. To copy it to another database, record the vectors in a table of your own.
 
 ## IVF-PQ Vector Index
 

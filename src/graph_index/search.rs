@@ -23,7 +23,7 @@ pub(super) const STARTS: usize = 4;
 
 /// The most nodes a search with a filter reads during the walk. Bounds its
 /// memory. Beyond it, all matching vectors are compared.
-pub(super) const MAX_FILTERED_READS: usize = 1024;
+pub(super) const MAX_FILTERED_READS: usize = 2048;
 
 /// A search with a filter reads all nodes that match, and of the others, which
 /// it only needs to find more, the nearest ones and then one in this many.

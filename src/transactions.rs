@@ -1416,9 +1416,10 @@ impl WriteTransaction {
             savepoint.get_id(),
             self.transaction_id
         );
-        // Restoring a savepoint that reverted a file format or checksum type change could corrupt
-        // the database
-        assert_eq!(self.mem.get_version(), savepoint.get_version());
+        // The savepoint may be from before the version of the file changed: 0.4 went from version 3
+        // or 4 to 5 when the first blob was stored. That is fine, because the user tree, which is
+        // all that is restored, is the same in all versions for which a savepoint can be read, and
+        // the compression never changes.
         self.dirty.store(true, Ordering::Release);
 
         // Restoring a savepoint needs to accomplish the following:

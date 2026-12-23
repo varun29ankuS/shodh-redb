@@ -51,10 +51,6 @@ impl Savepoint {
         }
     }
 
-    pub(crate) fn get_version(&self) -> u8 {
-        self.version
-    }
-
     pub(crate) fn get_id(&self) -> SavepointId {
         self.id
     }

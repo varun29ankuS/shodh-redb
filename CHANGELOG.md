@@ -31,11 +31,17 @@
     damage later ones. It now makes them durable.
   * Renaming a table after changing it in the same transaction, or restoring a
     savepoint in a transaction that then failed, could damage the database.
+  * Restoring a savepoint that 0.4 made before the first blob was stored
+    panicked.
   * A damaged list of free pages was used without verifying it, so pages in use
     could be overwritten. It is now verified and, if necessary, rebuilt when
     opening a database.
 * **Damaged files** no longer cause panics, stack overflows or endless loops in
   the known cases, and stored vector index settings are verified before use.
+* **Compatibility promise:** every release opens the files of all earlier ones,
+  starting with 0.4.0. See `docs/design.md`.
+* A file in a newer format is refused. Before, a commit in a newer format could
+  be mistaken for a damaged one and be discarded.
 * **Fixes ported from redb**, together with its tests:
   * A transaction in which an operation panicked can no longer be committed. It
     fails with the new `CommitError::TransactionPoisoned`.

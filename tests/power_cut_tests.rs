@@ -314,3 +314,35 @@ fn power_cut_at_every_operation_3() {
 fn power_cut_with_compression() {
     cut_everywhere(true, 0, 4);
 }
+
+// Pages of non-durable commits are neither lost nor used twice, and
+// `check_integrity` makes the commits durable.
+#[test]
+fn check_integrity_keeps_non_durable_commits() {
+    let disk = Disk::new(vec![]);
+    let mut db = open(&disk, false).unwrap();
+    let insert = |db: &Database, keys: std::ops::Range<u64>| {
+        let mut txn = db.begin_write().unwrap();
+        txn.set_durability(Durability::None).unwrap();
+        for key in keys {
+            let mut table = txn.open_table(ITEMS).unwrap();
+            table.insert(key, key.to_le_bytes().as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    };
+    for start in [0, 1000, 2000, 3000] {
+        insert(&db, start..start + 500);
+        insert(&db, start + 500..start + 1000);
+        assert!(db.check_integrity().unwrap());
+        assert!(db.check_integrity().unwrap());
+
+        let disk = Disk::new(disk.after_power_cut(Loss::Everything));
+        for db in [&db, &open(&disk, false).unwrap()] {
+            let content = read(db, &[]).unwrap();
+            assert_eq!(content.items.len() as u64, start + 1000);
+            for (key, value) in content.items {
+                assert_eq!(value, key.to_le_bytes());
+            }
+        }
+    }
+}

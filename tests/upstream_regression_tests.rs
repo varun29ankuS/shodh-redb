@@ -2403,8 +2403,9 @@ mod fork {
         txn.commit().unwrap();
     }
 
-    #[test]
-    fn a_panic_leaks_nothing_and_later_commits_survive() {
+    /// The number of allocated pages after each step. Everything but the panics
+    /// is the same with and without them.
+    fn allocated_pages(with_panics: bool) -> Vec<u64> {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut db = Database::create(file.path()).unwrap();
         insert(&db, 0..1, Durability::Immediate);
@@ -2414,11 +2415,11 @@ mod fork {
             txn.abort().unwrap();
             pages
         };
-        drop(db);
-        db = Database::open(file.path()).unwrap();
-        let before = allocated(&db);
-
         let panic = |db: &Database| {
+            if !with_panics {
+                return;
+            }
+            let before = allocated(db);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let txn = db.begin_write().unwrap();
                 let mut table = txn.open_table(U64_TABLE).unwrap();
@@ -2428,20 +2429,45 @@ mod fork {
                 panic!("in a transaction");
             }))
             .unwrap_err();
+            assert!(allocated(db) > before + 100, "the panic had no effect");
         };
-        panic(&db);
-        assert!(allocated(&db) > before);
-        insert(&db, 1..2, Durability::None);
-        drop(db);
-        db = Database::open(file.path()).unwrap();
-        assert!(allocated(&db) <= before + 2, "{} {before}", allocated(&db));
-        let table = db.begin_read().unwrap().open_table(U64_TABLE).unwrap();
-        assert_eq!(table.len().unwrap(), 2);
-        drop(table);
 
-        panic(&db);
-        db.check_integrity().unwrap();
-        assert!(allocated(&db) <= before + 2);
+        let mut result = vec![];
+        for key in 1..4 {
+            panic(&db);
+            insert(&db, key..key + 1, Durability::None);
+            drop(db);
+            db = Database::open(file.path()).unwrap();
+            result.push(allocated(&db));
+            let table = db.begin_read().unwrap().open_table(U64_TABLE).unwrap();
+            assert_eq!(table.len().unwrap(), key + 1);
+            drop(table);
+
+            panic(&db);
+            db.check_integrity().unwrap();
+            result.push(allocated(&db));
+        }
+        // The state of the allocator is only saved without a panic, and takes
+        // some pages itself. After this it is saved in both cases.
+        for key in 4..7 {
+            insert(&db, key..key + 1, Durability::Immediate);
+            drop(db);
+            db = Database::open(file.path()).unwrap();
+        }
+        result.push(allocated(&db));
+        result
+    }
+
+    #[test]
+    fn a_panic_leaks_nothing_and_later_commits_survive() {
+        let (with, without) = (allocated_pages(true), allocated_pages(false));
+        assert!(
+            with.iter()
+                .zip(&without)
+                .all(|(with, without)| with <= without),
+            "{with:?} {without:?}"
+        );
+        assert_eq!(with.last(), without.last(), "{with:?} {without:?}");
     }
 
     #[test]
@@ -2459,30 +2485,5 @@ mod fork {
         ));
         let table = db.begin_read().unwrap().open_table(U64_TABLE).unwrap();
         assert_eq!(table.get(0).unwrap().unwrap().value(), 0);
-    }
-
-    // The pages of non-durable commits are neither lost nor used twice
-    #[test]
-    fn check_integrity_keeps_non_durable_commits() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut db = Database::create(file.path()).unwrap();
-        insert(&db, 0..1000, Durability::Immediate);
-        for round in 1..5 {
-            let start = round * 1000;
-            insert(&db, start..start + 500, Durability::None);
-            insert(&db, start + 500..start + 1000, Durability::None);
-            assert!(db.check_integrity().unwrap());
-            assert!(db.check_integrity().unwrap());
-        }
-        // Durable now, so it survives without a clean shutdown
-        let copy = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(copy.path(), std::fs::read(file.path()).unwrap()).unwrap();
-        for db in [db, Database::open(copy.path()).unwrap()] {
-            let table = db.begin_read().unwrap().open_table(U64_TABLE).unwrap();
-            assert_eq!(table.len().unwrap(), 5000);
-            for key in 0..5000 {
-                assert_eq!(table.get(key).unwrap().unwrap().value(), key);
-            }
-        }
     }
 }

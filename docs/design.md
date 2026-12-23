@@ -481,6 +481,39 @@ and one for the system tree.
   a savepoint exists
 * Removed the allocator state. Instead, the "quick repair" code path is used.
 
+## v4
+* Added the compression algorithm of the values to the database header
+
+## v5
+* Added the blob store. Its fields are in the commit slots, in space that was unused
+
+Which of the versions 3 to 5 a file has depends on the features that it uses. All of them are
+current.
+
+# Compatibility promise
+**Every release opens the files of all earlier releases, starting with 0.4.0, without losing data.**
+If something has to be converted, this happens when the database is opened for writing, and a power
+cut during the conversion does no harm. `tests/old_version_tests.rs` checks this with files that the
+published releases wrote, with every kind of data in them.
+
+What it does not cover:
+* **Going back.** An older release may be unable to use a file after a newer one has opened it for
+  writing. Make a backup before updating if you may have to go back.
+* Encodings that an application defines itself, by implementing `Key` or `Value`.
+* Data that a bug in an old release has already destroyed.
+
+From 0.7.0 on, a release refuses to open a file in a format that it does not know. Earlier releases
+can mistake a commit in a newer format for one that a power cut has damaged, and go back to the
+commit before it.
+
+Rules for changing the format, which keep this promise:
+* New kinds of data go into new tables, with a version number if their layout may change.
+* Any other change gets a new version number in the commit slot. The size of the slots, and the
+  places of the version and the checksum in them, never change, because older releases have to
+  recognize a newer format.
+* Code that reads an old format is not removed.
+* Each release adds a file that it wrote to `tests/data`, and a test that opens it.
+
 # Assumptions about underlying media
 redb is designed to be safe even in the event of power failure or on poorly behaved media.
 Therefore, we make only a few assumptions about the guarantees provided by the underlying filesystem:

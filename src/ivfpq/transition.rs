@@ -22,6 +22,8 @@ use alloc::vec::Vec;
 use core::ops::ControlFlow;
 use core::time::Duration;
 
+#[cfg_attr(target_has_atomic = "ptr", allow(unused_imports))]
+use crate::observer::DatabaseObserver;
 use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
 use crate::tree_store::hash64_with_seed;
 use crate::{

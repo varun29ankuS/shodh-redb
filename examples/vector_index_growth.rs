@@ -2,15 +2,20 @@
 //! between, to choose `IvfPqIndexDefinition::with_exact_limit` for a device.
 //!
 //! `cargo run --release --example vector_index_growth [dimensions] [clusters] [vectors ...]`
+//!
+//! The environment variable `MAX_STEP_MS` sets
+//! `IvfPqTrainingOptions::with_max_step_time`.
 
 use shodh_redb::{
     Database, DistanceMetric, Error, IvfPqIndexDefinition, IvfPqTrainingOptions,
-    IvfPqTrainingProgress, ReadableDatabase, SearchParams,
+    IvfPqTrainingProgress, ReadableDatabase, SearchParams, TableDefinition,
 };
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const QUERIES: u64 = 50;
+const COUNTER: TableDefinition<u64, u64> = TableDefinition::new("counter");
 
 struct Random(u64);
 
@@ -56,6 +61,48 @@ fn search(
     Ok((start.elapsed() / QUERIES as u32, found))
 }
 
+struct Write {
+    began: Instant,
+    /// For the write lock
+    waited: Duration,
+    /// With the write lock
+    took: Duration,
+}
+
+/// Commits a small change every few milliseconds.
+fn write(db: &Database, done: &AtomicBool) -> Result<Vec<Write>, Error> {
+    let mut writes = vec![];
+    while !done.load(Ordering::Relaxed) {
+        let began = Instant::now();
+        let txn = db.begin_write()?;
+        let waited = began.elapsed();
+        txn.open_table(COUNTER)?.insert(0, writes.len() as u64)?;
+        txn.commit()?;
+        let took = began.elapsed().saturating_sub(waited);
+        writes.push(Write {
+            began,
+            waited,
+            took,
+        });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(writes)
+}
+
+/// The median, the 95th percentile and the maximum
+fn distribution(times: impl Iterator<Item = Duration>) -> String {
+    let mut sorted: Vec<Duration> = times.collect();
+    sorted.sort_unstable();
+    let at = |percent: usize| {
+        let last = sorted.len().saturating_sub(1);
+        sorted
+            .get(last * percent / 100)
+            .copied()
+            .unwrap_or_default()
+    };
+    format!("{:.1?} / {:.1?} / {:.1?}", at(50), at(95), at(100))
+}
+
 fn main() -> Result<(), Error> {
     let mut args = std::env::args()
         .skip(1)
@@ -65,6 +112,11 @@ fn main() -> Result<(), Error> {
     let mut sizes: Vec<u64> = args.collect();
     if sizes.is_empty() {
         sizes = vec![1_000, 5_000, 10_000, 20_000, 50_000, 100_000];
+    }
+    let mut options = IvfPqTrainingOptions::default();
+    if let Ok(limit) = std::env::var("MAX_STEP_MS") {
+        options =
+            options.with_max_step_time(Duration::from_millis(limit.parse().expect("a number")));
     }
     println!("{dim} dimensions, {clusters} clusters");
     for vectors in sizes {
@@ -91,22 +143,25 @@ fn main() -> Result<(), Error> {
 
         let start = Instant::now();
         let mut trained = None;
-        let mut step = Instant::now();
-        let mut slowest = Duration::ZERO;
-        let mut steps = 0;
-        db.train_ivfpq_index(&definition, &IvfPqTrainingOptions::default(), |progress| {
-            if matches!(progress, IvfPqTrainingProgress::Assigning) {
-                trained.get_or_insert_with(|| start.elapsed());
-            }
-            if matches!(progress, IvfPqTrainingProgress::Moved { .. }) {
-                // Includes the pause before it
-                if steps > 0 {
-                    slowest = slowest.max(step.elapsed());
+        let mut stored = Duration::ZERO;
+        let mut steps = vec![];
+        let done = AtomicBool::new(false);
+        let writes = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| write(&db, &done));
+            let result = db.train_ivfpq_index(&definition, &options, |progress| {
+                match progress {
+                    IvfPqTrainingProgress::Stored { held } => {
+                        trained = Some(start.elapsed());
+                        stored = *held;
+                    }
+                    IvfPqTrainingProgress::Moved { held, .. } => steps.push(*held),
+                    _ => {}
                 }
-                steps += 1;
-            }
-            step = Instant::now();
-            ControlFlow::Continue(())
+                ControlFlow::Continue(())
+            });
+            done.store(true, Ordering::Relaxed);
+            let writes = writer.join().expect("the writer does not panic");
+            result.and(writes)
         })?;
         let total = start.elapsed();
         search(&db, &definition, dim)?;
@@ -119,10 +174,30 @@ fn main() -> Result<(), Error> {
         let wanted: usize = truth.iter().map(Vec::len).sum();
         println!(
             "{vectors:>7} vectors: exact {exact:>10.2?}, trained {approximate:>10.2?} \
-             (recall {:.3}); training {:.1?}, then {steps} steps in {:.1?}, slowest {slowest:.1?}",
+             (recall {:.3}); training {:.1?}, then {} steps in {:.1?}",
             hits as f64 / wanted as f64,
             trained.unwrap_or_default(),
+            steps.len(),
             total - trained.unwrap_or_default(),
+        );
+        println!("        median / 95% / longest:");
+        println!(
+            "        write lock held by the steps {}, and for {stored:.1?} to store the model",
+            distribution(steps.iter().copied())
+        );
+        // Those that were waiting or began while the training was writing
+        let writing = start + trained.unwrap_or_default() - stored;
+        let (during, before): (Vec<Write>, Vec<Write>) = writes
+            .into_iter()
+            .partition(|write| write.began + write.waited >= writing);
+        println!(
+            "        another writer waited {}",
+            distribution(during.iter().map(|write| write.waited))
+        );
+        println!(
+            "        its own small transactions took {}, and {} before",
+            distribution(during.iter().map(|write| write.took)),
+            distribution(before.iter().map(|write| write.took))
         );
     }
     Ok(())

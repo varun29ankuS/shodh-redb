@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 const DIM: usize = 8;
 
@@ -38,8 +39,11 @@ fn database() -> Database {
         .unwrap()
 }
 
+/// Without a time limit, so that the steps do not depend on the machine
 fn options() -> IvfPqTrainingOptions {
-    IvfPqTrainingOptions::new().with_max_iterations(4)
+    IvfPqTrainingOptions::new()
+        .with_max_iterations(4)
+        .with_max_step_time(Duration::MAX)
 }
 
 struct Random(u64);
@@ -212,7 +216,9 @@ fn transition_in_use(raw: bool) {
         let trainers: Vec<_> = (0..2)
             .map(|_| {
                 scope.spawn(|| {
-                    let options = options().with_vectors_per_step(10);
+                    let options = options()
+                        .with_vectors_per_step(10)
+                        .with_max_step_time(Duration::from_millis(20));
                     db.train_ivfpq_index(&definition, &options, |_| Continue(()))
                 })
             })
@@ -275,15 +281,16 @@ fn no_write_transaction_is_open_during_the_work() {
         assert!(count(&IvfPqTrainingProgress::Sampling) >= 1);
         assert!(count(&IvfPqTrainingProgress::Training) >= 8 + 4);
         let mut moved = seen.iter().filter_map(|s| match s {
-            IvfPqTrainingProgress::Moved { remaining } => Some(*remaining),
+            IvfPqTrainingProgress::Moved { remaining, .. } => Some(*remaining),
             _ => None,
         });
         assert!(moved.clone().count() > 10);
         assert_eq!(moved.next_back(), Some(0));
-        assert_eq!(
-            count(&IvfPqTrainingProgress::Released { remaining: 0 }),
-            usize::from(!raw)
-        );
+        let released_all = seen
+            .iter()
+            .filter(|s| matches!(s, IvfPqTrainingProgress::Released { remaining: 0, .. }))
+            .count();
+        assert_eq!(released_all, usize::from(!raw));
         assert_eq!(state(&db, &definition), 1);
         check_snapshot(&db, &definition, raw, 0);
     }
@@ -321,9 +328,9 @@ fn not_trained_if_the_vectors_are_removed_meanwhile() {
     check_snapshot(&db, &definition, true, 0);
 }
 
-/// Counts the bytes that are written.
+/// Counts the bytes that are written, and takes some milliseconds for each 4096.
 #[derive(Clone, Debug, Default)]
-struct Counting(Arc<InMemoryBackend>, Arc<AtomicU64>);
+struct Counting(Arc<InMemoryBackend>, Arc<AtomicU64>, Arc<AtomicU64>);
 
 impl StorageBackend for Counting {
     fn len(&self) -> Result<u64, BackendError> {
@@ -344,8 +351,58 @@ impl StorageBackend for Counting {
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.1.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let delay = self.2.load(Ordering::Relaxed);
+        if delay > 0 {
+            let pages = (data.len() as u64).div_ceil(4096);
+            std::thread::sleep(Duration::from_millis(delay * pages));
+        }
         self.0.write(offset, data)
     }
+}
+
+/// The numbers of vectors that the first steps move
+fn first_steps(delay: u64, limit: Duration) -> Vec<u64> {
+    const VECTORS: u64 = 3200;
+    let definition =
+        IvfPqIndexDefinition::new("vectors", DIM as u32, 32, 4, DistanceMetric::EuclideanSq)
+            .with_exact_limit(1);
+    let backend = Counting::default();
+    let db = Builder::new().create_with_backend(backend.clone()).unwrap();
+    fill(&db, &definition, VECTORS);
+    let options = IvfPqTrainingOptions::new()
+        .with_max_iterations(2)
+        .with_max_step_time(limit);
+    let mut before = VECTORS;
+    let mut steps = vec![];
+    let outcome = db.train_ivfpq_index(&definition, &options, |progress| {
+        match progress {
+            IvfPqTrainingProgress::Stored { .. } => backend.2.store(delay, Ordering::Relaxed),
+            IvfPqTrainingProgress::Moved { remaining, .. } => {
+                steps.push(before - remaining);
+                before = *remaining;
+            }
+            _ => {}
+        }
+        if steps.len() < 10 {
+            Continue(())
+        } else {
+            Break(())
+        }
+    });
+    assert_eq!(outcome.unwrap(), IvfPqTrainingOutcome::Stopped);
+    steps
+}
+
+/// How long a step takes is only compared with limits that no machine can meet,
+/// or none can miss: a step writes several pages, for 5 ms each.
+#[test]
+fn steps_adapt_to_the_speed_of_the_storage() {
+    let slow = first_steps(5, Duration::from_millis(5));
+    let fast = first_steps(0, Duration::MAX);
+    println!("steps with slow storage {slow:?}, without a limit {fast:?}");
+    assert_eq!(slow[..2], [16, 8]);
+    assert!(slow.iter().all(|&vectors| (1..=16).contains(&vectors)));
+    assert_eq!(fast[..6], [16, 32, 64, 128, 256, 256]);
 }
 
 /// The write transactions do not become larger with the number of vectors, as
@@ -383,11 +440,11 @@ fn write_transactions_are_bounded() {
                     written = now;
                 }
                 match progress {
-                    IvfPqTrainingProgress::Moved { remaining } => {
+                    IvfPqTrainingProgress::Moved { remaining, .. } => {
                         assert!(before - remaining <= 16);
                         before = if *remaining == 0 { vectors } else { *remaining };
                     }
-                    IvfPqTrainingProgress::Released { remaining } => {
+                    IvfPqTrainingProgress::Released { remaining, .. } => {
                         assert!(before - remaining <= 16);
                         before = *remaining;
                     }
@@ -643,7 +700,8 @@ fn same_as_trained_directly(metric: DistanceMetric) {
         };
         let options = IvfPqTrainingOptions::new()
             .with_max_iterations(3)
-            .with_vectors_per_step(80);
+            .with_vectors_per_step(80)
+            .with_max_step_time(Duration::MAX);
         let mut during = Vec::new();
         grown
             .train_ivfpq_index(&definition, &options, |progress| {
@@ -774,7 +832,8 @@ fn power_cuts(raw: bool) {
     };
     let options = IvfPqTrainingOptions::new()
         .with_max_iterations(1)
-        .with_vectors_per_step(18);
+        .with_vectors_per_step(18)
+        .with_max_step_time(Duration::MAX);
     let disk = Disk::new(vec![]);
     let db = open(&disk).unwrap();
     fill(&db, &definition, 130);

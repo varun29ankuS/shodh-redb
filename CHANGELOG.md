@@ -21,7 +21,8 @@
 * **Vector indexes work without training.** `insert` and `search` no longer fail
   with `IndexNotTrained`: the index compares the query with every vector until it
   is trained. `Database::train_ivfpq_index` changes it to IVF-PQ in small steps
-  while others read and write, and continues after a crash.
+  while others read and write, and continues after a crash. With `std`, it aims
+  to keep other writers waiting for at most 20 ms at a time.
   `Database::ivfpq_training_due` says when that is worth it. Trained indexes and
   their files stay as they are. Versions before 0.7 report an index that is not
   or not completely trained as not trained. Calling `train` there removes its

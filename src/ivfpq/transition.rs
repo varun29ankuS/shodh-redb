@@ -20,6 +20,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
+use core::time::Duration;
 
 use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
 use crate::tree_store::hash64_with_seed;
@@ -53,6 +54,8 @@ pub struct IvfPqTrainingOptions {
     max_iterations: usize,
     memory: usize,
     vectors_per_step: usize,
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    max_step_time: Duration,
 }
 
 impl Default for IvfPqTrainingOptions {
@@ -61,6 +64,7 @@ impl Default for IvfPqTrainingOptions {
             max_iterations: 25,
             memory: 64 * 1024 * 1024,
             vectors_per_step: 256,
+            max_step_time: Duration::from_millis(20),
         }
     }
 }
@@ -93,15 +97,43 @@ impl IvfPqTrainingOptions {
     /// The most vectors that one write transaction moves. The default is 256.
     ///
     /// Such a transaction also writes the clusters of these vectors, usually one
-    /// or two.
+    /// or two. With `std`, [`with_max_step_time`](Self::with_max_step_time)
+    /// usually leads to fewer vectors.
     #[must_use]
     pub fn with_vectors_per_step(mut self, vectors: usize) -> Self {
         self.vectors_per_step = vectors.max(1);
         self
     }
+
+    /// How long one write transaction should keep other writers waiting. The
+    /// default is 20 ms.
+    ///
+    /// This is a target. The number of vectors in a transaction follows from how
+    /// long the ones before took, from the time they got the write lock until
+    /// they were committed. It begins small, and is at least 1 and at most
+    /// [`with_vectors_per_step`](Self::with_vectors_per_step). So a transaction
+    /// can take longer:
+    ///
+    /// - A commit waits for the storage, however little it writes, and a cluster
+    ///   is written as a whole. If that alone takes longer than this, fewer
+    ///   vectors do not help. The number is then not reduced any further, because
+    ///   it would only cause more transactions and more wear.
+    /// - The storage can be slow for a moment.
+    /// - The transaction that stores the centroids and codebooks is not divided.
+    ///
+    /// Without `std` there is no clock, and this has no effect. Only the number of
+    /// vectors is limited then.
+    #[must_use]
+    pub fn with_max_step_time(mut self, time: Duration) -> Self {
+        self.max_step_time = time;
+        self
+    }
 }
 
 /// What [`Database::train_ivfpq_index`] is doing.
+///
+/// `held` is how long a write transaction kept the write lock, including its
+/// commit. It is zero without `std`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IvfPqTrainingProgress {
@@ -109,18 +141,27 @@ pub enum IvfPqTrainingProgress {
     Sampling,
     /// Computing centroids and codebooks. Reported at least once per iteration.
     Training,
+    /// The write transaction for the centroids and codebooks has ended.
+    Stored {
+        /// How long others could not write
+        held: Duration,
+    },
     /// Assigning vectors to clusters.
     Assigning,
     /// A write transaction for moving vectors into the clusters has ended.
     Moved {
         /// Vectors that are not in a cluster yet
         remaining: u64,
+        /// How long others could not write
+        held: Duration,
     },
     /// A write transaction has removed copies of vectors that are not needed
     /// any more.
     Released {
         /// Copies that are left
         remaining: u64,
+        /// How long others could not write
+        held: Duration,
     },
 }
 
@@ -323,18 +364,108 @@ impl<T: StorageWrite> IvfPqIndex<'_, T> {
     }
 }
 
-/// Let other writers have their turn.
-///
-/// The lock is not fair: without a pause, the next transaction usually begins
-/// before a waiting writer has woken up. Without `std` there is no way to wait
-/// here, but the callback can.
+/// Measures how long the write lock is held. Started when a write transaction
+/// has begun, so waiting for the lock does not count.
+struct Held {
+    #[cfg(feature = "std")]
+    since: std::time::Instant,
+}
+
+impl Held {
+    fn start() -> Self {
+        Self {
+            #[cfg(feature = "std")]
+            since: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn time(&self) -> Duration {
+        self.since.elapsed()
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[allow(clippy::unused_self)]
+    fn time(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// Vectors in the first write transaction, when nothing is known about the speed
 #[cfg(feature = "std")]
-fn pause(start: std::time::Instant) {
-    let step = start.elapsed();
-    std::thread::sleep(step.clamp(
-        core::time::Duration::from_millis(1),
-        core::time::Duration::from_secs(1),
-    ));
+const FIRST_STEP: usize = 16;
+
+/// The number of vectors in the next write transaction
+struct StepSize {
+    next: usize,
+    #[cfg(feature = "std")]
+    most: usize,
+    #[cfg(feature = "std")]
+    limit: Duration,
+    /// The time of the step after which `next` was reduced
+    #[cfg(feature = "std")]
+    before_reduction: Option<Duration>,
+}
+
+impl StepSize {
+    #[cfg(feature = "std")]
+    fn new(options: &IvfPqTrainingOptions) -> Self {
+        Self {
+            next: options.vectors_per_step.min(FIRST_STEP),
+            most: options.vectors_per_step,
+            limit: options.max_step_time,
+            before_reduction: None,
+        }
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn new(options: &IvfPqTrainingOptions) -> Self {
+        Self {
+            next: options.vectors_per_step,
+        }
+    }
+
+    /// Adapt to a step with so many vectors, and let other writers have their
+    /// turn, for as long as they had to wait.
+    ///
+    /// The lock is not fair: without a pause, the next transaction usually begins
+    /// before a waiting writer has woken up.
+    #[cfg(feature = "std")]
+    fn after_step(&mut self, vectors: usize, held: Duration) {
+        self.adapt(vectors, held);
+        std::thread::sleep(held.clamp(Duration::from_millis(1), Duration::from_secs(1)));
+    }
+
+    /// There is no way to measure or to wait here, but the callback can.
+    #[cfg(not(feature = "std"))]
+    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
+    fn after_step(&mut self, _vectors: usize, _held: Duration) {}
+
+    #[cfg(feature = "std")]
+    fn adapt(&mut self, vectors: usize, held: Duration) {
+        let before = self.before_reduction.take();
+        if held > self.limit {
+            // If half the vectors took more than 4/5 of the time, most of it does
+            // not depend on them.
+            if before.is_some_and(|before| held / 4 > before / 5) {
+                self.next = self.next.saturating_mul(2).min(self.most);
+            } else if vectors >= self.next && self.next > 1 {
+                self.next /= 2;
+                self.before_reduction = Some(held);
+            }
+        } else if held < self.limit / 2 && vectors >= self.next {
+            self.next = self.next.saturating_mul(2).min(self.most);
+        }
+    }
+}
+
+/// What a write transaction that moves vectors has done
+struct Step {
+    /// Whether any was moved
+    moved: bool,
+    /// Vectors that are not in a cluster yet
+    remaining: u64,
+    held: Duration,
 }
 
 /// Training of one index
@@ -435,6 +566,7 @@ impl Training<'_> {
 
         event(&TrainProgress::Persisting);
         let txn = self.db.begin_write()?;
+        let held = Held::start();
         let mut index = txn.open_ivfpq_index(self.definition)?;
         // Otherwise someone else was faster, or a savepoint has been restored
         let install = index.config.state == STATE_UNTRAINED
@@ -451,8 +583,9 @@ impl Training<'_> {
         } else {
             txn.abort()?;
         }
+        let held = held.time();
         event(&TrainProgress::Done);
-        Ok(true)
+        Ok(!install || reporter.report(&IvfPqTrainingProgress::Stored { held }))
     }
 
     /// Move all vectors into the clusters. Returns whether any was moved, or
@@ -461,31 +594,31 @@ impl Training<'_> {
         let mut moved_any = false;
         let mut model = None;
         let mut after = None;
+        let mut size = StepSize::new(self.options);
         loop {
             let Some(plan) = self.plan(&mut model, after, reporter)? else {
                 return Ok((!reporter.stopped).then_some(moved_any));
             };
-            let mut steps = plan.entries.chunks(self.options.vectors_per_step);
+            let mut rest = plan.entries.as_slice();
             loop {
                 // Also without vectors, to leave the state
-                let entries = steps.next().unwrap_or_default();
-                #[cfg(feature = "std")]
-                let start = std::time::Instant::now();
-                let Some((moved, remaining)) = self.move_step(&plan, entries)? else {
+                let (entries, later) = rest.split_at(size.next.min(rest.len()));
+                rest = later;
+                let Some(step) = self.move_step(&plan, entries)? else {
                     return Ok(Some(moved_any));
                 };
-                moved_any |= moved;
-                if !reporter.report(&IvfPqTrainingProgress::Moved { remaining }) {
+                let (remaining, held) = (step.remaining, step.held);
+                moved_any |= step.moved;
+                if !reporter.report(&IvfPqTrainingProgress::Moved { remaining, held }) {
                     return Ok(None);
                 }
                 if remaining == 0 {
                     return Ok(Some(true));
                 }
-                if steps.len() == 0 {
+                size.after_step(entries.len(), held);
+                if rest.is_empty() {
                     break;
                 }
-                #[cfg(feature = "std")]
-                pause(start);
             }
             if plan.last.is_none() {
                 return Ok(Some(moved_any));
@@ -578,10 +711,10 @@ impl Training<'_> {
         }
     }
 
-    /// One write transaction. Returns whether it has moved vectors, and how many
-    /// are left, or `None` if the index has changed.
-    fn move_step(&self, plan: &Plan, entries: &[Planned]) -> Result<Option<(bool, u64)>, Error> {
+    /// One write transaction. Returns `None` if the index has changed.
+    fn move_step(&self, plan: &Plan, entries: &[Planned]) -> Result<Option<Step>, Error> {
         let txn = self.db.begin_write()?;
+        let held = Held::start();
         let mut index = txn.open_ivfpq_index(self.definition)?;
         if index.config.state != STATE_CONVERTING || index.stored_model_id()? != Some(plan.model_id)
         {
@@ -605,46 +738,50 @@ impl Training<'_> {
         } else {
             txn.abort()?;
         }
-        Ok(Some((moved, remaining)))
+        Ok(Some(Step {
+            moved,
+            remaining,
+            held: held.time(),
+        }))
     }
 
     /// Empty the `vectors` table. Returns whether to go on.
     fn release(&self, reporter: &mut Reporter<'_>) -> Result<bool, Error> {
+        let mut size = StepSize::new(self.options);
         loop {
-            #[cfg(feature = "std")]
-            let start = std::time::Instant::now();
             let txn = self.db.begin_write()?;
+            let held = Held::start();
             let mut index = txn.open_ivfpq_index(self.definition)?;
             if index.config.state != STATE_RELEASING {
                 drop(index);
                 txn.abort()?;
                 return Ok(true);
             }
-            let remaining = {
+            let (released, remaining) = {
                 let vn = vectors_name(self.definition.name());
                 let mut vectors = txn.open_table(vectors_table(&vn))?;
                 let mut ids: Vec<u64> = Vec::new();
-                for row in vectors.iter()?.take(self.options.vectors_per_step) {
+                for row in vectors.iter()?.take(size.next) {
                     ids.push(row?.0.value());
                 }
                 for id in &ids {
                     vectors.remove(id)?;
                 }
-                vectors.len()?
+                (ids.len(), vectors.len()?)
             };
             if remaining == 0 {
                 index.leave_conversion(STATE_TRAINED)?;
             }
             drop(index);
             txn.commit()?;
-            if !reporter.report(&IvfPqTrainingProgress::Released { remaining }) {
+            let held = held.time();
+            if !reporter.report(&IvfPqTrainingProgress::Released { remaining, held }) {
                 return Ok(false);
             }
             if remaining == 0 {
                 return Ok(true);
             }
-            #[cfg(feature = "std")]
-            pause(start);
+            size.after_step(released, held);
         }
     }
 }
@@ -679,11 +816,14 @@ impl Database {
     /// - Readers never wait for it. Every search looks at each vector of its
     ///   snapshot once, wherever it is. Searches become approximate gradually.
     /// - Writers wait for at most one of its write transactions. The first stores
-    ///   the centroids and codebooks, `4 * dim * (clusters + 256)` bytes. Each of
-    ///   the others moves at most
+    ///   the centroids and codebooks, `4 * dim * (clusters + 256)` bytes, and is
+    ///   not divided. Each of the others moves at most
     ///   [`vectors_per_step`](IvfPqTrainingOptions::with_vectors_per_step)
-    ///   vectors. With `std` it pauses after each for as long as that took, so that
-    ///   others can write. Without `std`, the callback has to do so.
+    ///   vectors, and with `std` fewer if it would take longer than
+    ///   [`max_step_time`](IvfPqTrainingOptions::with_max_step_time). It cannot
+    ///   take less than what a commit, one vector and rewriting its cluster take.
+    ///   With `std` this function pauses after each for as long as that took, so
+    ///   that others can write. Without `std`, the callback has to do so.
     /// - After an error, a crash or a power failure the index can be used as
     ///   before, and the next call continues.
     /// - Several callers at the same time do no harm, but they all compute.
@@ -733,5 +873,70 @@ impl Database {
             report: &mut progress,
             stopped: false,
         })
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    /// The number of vectors in each step, if `fixed + vectors * each` is the
+    /// time of one
+    fn sizes(limit: u64, most: usize, fixed: u64, each: u64) -> Vec<usize> {
+        let options = IvfPqTrainingOptions::new()
+            .with_vectors_per_step(most)
+            .with_max_step_time(Duration::from_micros(limit));
+        let mut size = StepSize::new(&options);
+        (0..100)
+            .map(|_| {
+                let vectors = size.next;
+                let time = fixed + each * vectors as u64;
+                size.adapt(vectors, Duration::from_micros(time));
+                vectors
+            })
+            .collect()
+    }
+
+    #[test]
+    fn steps_grow_up_to_the_limits() {
+        assert_eq!(
+            sizes(20_000, 256, 1000, 10)[..6],
+            [16, 32, 64, 128, 256, 256]
+        );
+        assert_eq!(sizes(20_000, 100, 1000, 10)[4..6], [100, 100]);
+        assert_eq!(sizes(20_000, 5, 1000, 10)[..2], [5, 5]);
+        // 1 + 64 * 0.2 = 13.8 ms, and twice as many would take 26.6 ms
+        assert_eq!(sizes(20_000, 256, 1000, 200)[10..], [64; 90]);
+        assert_eq!(sizes(u64::MAX, 256, 1000, 10)[4..], [256; 96]);
+    }
+
+    #[test]
+    fn steps_shrink_if_vectors_take_long() {
+        assert_eq!(sizes(20_000, 256, 1000, 3000)[..4], [16, 8, 4, 4]);
+        assert_eq!(sizes(20_000, 256, 1000, 50_000)[4..], [1; 96]);
+        assert_eq!(sizes(0, 256, 0, 1000)[4..], [1; 96]);
+    }
+
+    #[test]
+    fn steps_do_not_shrink_if_that_does_not_help() {
+        let sizes = sizes(20_000, 256, 50_000, 10);
+        assert!(sizes.iter().all(|&vectors| vectors >= 8), "{sizes:?}");
+    }
+
+    #[test]
+    fn steps_recover_from_a_slow_moment() {
+        let mut size = StepSize::new(&IvfPqTrainingOptions::new());
+        for _ in 0..10 {
+            size.adapt(size.next, Duration::from_millis(5));
+        }
+        assert_eq!(size.next, 256);
+        size.adapt(256, Duration::from_millis(300));
+        assert_eq!(size.next, 128);
+        size.adapt(128, Duration::from_millis(5));
+        assert_eq!(size.next, 256);
+        // A step with few vectors says nothing about more of them
+        size.adapt(256, Duration::from_millis(100));
+        size.adapt(3, Duration::from_millis(1));
+        assert_eq!(size.next, 128);
     }
 }

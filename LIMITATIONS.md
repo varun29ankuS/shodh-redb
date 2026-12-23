@@ -42,7 +42,7 @@
 
 - **An index is trained once**: Centroids and codebooks are not adapted when the data changes later. `train()` computes new ones, but removes all vectors, and does all its work in one write transaction.
 
-- **Bounded steps depend on the clusters**: A write transaction of the training moves a limited number of vectors, but writes the clusters they go to as a whole, as every insert does. If most vectors are in one cluster, such as many copies of the same vector, these transactions become larger.
+- **Training can keep a writer waiting for longer than its time limit**: With `std`, `Database::train_ivfpq_index()` moves as many vectors per write transaction as fit into `IvfPqTrainingOptions::with_max_step_time()` (20 ms). This is a target: a commit waits for the storage, and the clusters that vectors go to are written as a whole. If that alone takes longer, for example on a slow SD card or with most vectors in one cluster, so does each transaction. Centroids and codebooks (`4 * dim * (clusters + 256)` bytes) are stored in one transaction. Readers never wait. Without `std` there is no time limit, only `with_vectors_per_step()`.
 
 - **Distances for cosine**: Results that are not re-ranked have the negative cosine as their distance, others one minus the cosine. This depends on the index and on `SearchParams::rerank`, not on whether the index is trained.
 

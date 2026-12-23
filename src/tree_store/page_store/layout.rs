@@ -212,6 +212,21 @@ impl DatabaseLayout {
         })
     }
 
+    /// The most usable bytes a layout can have that is at most `max_len` long.
+    pub(super) fn max_usable_bytes(
+        max_len: u64,
+        page_capacity: u32,
+        region_header_pages: u32,
+        page_size: u32,
+    ) -> u64 {
+        let page = u64::from(page_size);
+        // The database header takes one page
+        let pages = (max_len / page).saturating_sub(1);
+        let region_pages = u64::from(page_capacity) + u64::from(region_header_pages);
+        let trailing = (pages % region_pages).saturating_sub(u64::from(region_header_pages));
+        (pages / region_pages * u64::from(page_capacity) + trailing) * page
+    }
+
     pub(super) fn calculate(
         desired_usable_bytes: u64,
         page_capacity: u32,
@@ -403,5 +418,27 @@ mod recalculate_test {
     #[test]
     fn a_full_region_with_no_data_pages_is_rejected() {
         assert!(DatabaseLayout::recalculate(1 << 20, 0, 0, PAGE).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DatabaseLayout;
+
+    #[test]
+    fn max_usable_bytes() {
+        for header_pages in [0, 2] {
+            for max_pages in 1..60u64 {
+                let max_len = max_pages * 4096 + 77;
+                let usable = DatabaseLayout::max_usable_bytes(max_len, 16, header_pages, 4096);
+                if usable > 0 {
+                    let layout = DatabaseLayout::calculate(usable, 16, header_pages, 4096);
+                    assert!(layout.len() <= max_len);
+                    assert_eq!(layout.usable_bytes(), usable);
+                }
+                let larger = DatabaseLayout::calculate(usable + 4096, 16, header_pages, 4096);
+                assert!(larger.len() > max_len);
+            }
+        }
     }
 }

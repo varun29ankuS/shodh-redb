@@ -24,6 +24,7 @@ pub(crate) use base::{
     MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageHint, PageNumber, PageTrackerPolicy,
 };
 pub use compression::CompressionConfig;
+pub(crate) use compression::{decompress_value, store_uncompressed};
 pub(crate) use header::PAGE_SIZE;
 pub(crate) use page_manager::{
     FILE_FORMAT_VERSION3, ShrinkPolicy, TransactionalMemory, xxh3_checksum,

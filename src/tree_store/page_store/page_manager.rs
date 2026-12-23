@@ -7,7 +7,7 @@ use crate::transaction_tracker::TransactionId;
 use crate::transactions::{AllocatorStateKey, AllocatorStateTree, AllocatorStateTreeMut};
 use crate::tree_store::btree_base::{BtreeHeader, Checksum};
 use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, PageHint};
-use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
+use crate::tree_store::page_store::buddy_allocator::{BuddyAllocator, calculate_usable_order};
 use crate::tree_store::page_store::cached_file::PagedCachedFile;
 use crate::tree_store::page_store::compression::CompressionConfig;
 use crate::tree_store::page_store::fast_hash::PageNumberHashSet;
@@ -42,7 +42,18 @@ const MAX_USABLE_REGION_SPACE: u64 = 4 * 1024 * 1024 * 1024;
 // Retained as an upper bound for page order validation.
 pub(crate) const MAX_MAX_PAGE_ORDER: u8 = 20;
 pub(super) const MIN_USABLE_PAGES: u32 = 10;
+// The smallest storage of fixed capacity on which transactions can commit.
+const MIN_FIXED_CAPACITY_PAGES: u32 = 8;
 const MIN_DESIRED_USABLE_BYTES: u64 = 1024 * 1024;
+
+// Limits for the share of a storage with fixed capacity that inserts leave free.
+const MIN_RESERVED_PAGES: u64 = 16;
+const MAX_RESERVED_PAGES: u64 = 256;
+// The pages from the root to a leaf, in the table and in the trees that record
+// tables and freed pages, with some margin for splits.
+const PAGES_PER_INSERT: u64 = 8;
+// Copies of the roots of the system tables, with some margin.
+const PAGES_PER_EMPTY_COMMIT: u64 = 4;
 
 pub(super) const INITIAL_REGIONS: u32 = 1000; // Enough for a 4TiB database
 
@@ -152,6 +163,13 @@ pub(crate) struct TransactionalMemory {
     // Design: lightweight guard retained independent of CheckedBackend, which
     // may not be enabled in all configurations.
     needs_recovery: AtomicBool,
+    // An allocation failed for lack of space. The operation that needed it may
+    // have been half done, so the transaction can only be aborted.
+    out_of_space: AtomicBool,
+    // An insert was refused for lack of space
+    reclaim_wanted: AtomicBool,
+    // Set once space was reclaimed, until the next other commit
+    reclaim_attempted: AtomicBool,
     /// Set when a commit slot failed its checksum on open and the other slot
     /// was used instead. Carries `(discarded_transaction_id,
     /// recovered_transaction_id)`. Written once during construction.
@@ -199,6 +217,44 @@ pub(crate) struct TransactionalMemory {
 }
 
 impl TransactionalMemory {
+    /// Whether a file without a magic number is what a crash during the
+    /// initialization below leaves behind.
+    ///
+    /// Initialization extends the file, which fills it with zeros, and then
+    /// writes the header. So until it completes, every byte is either zero or
+    /// already the byte the header has there. A file that differs anywhere holds
+    /// somebody's data and must not be overwritten.
+    fn is_interrupted_initialization(
+        storage: &PagedCachedFile,
+        file_len: u64,
+        initialized_len: u64,
+        header: &[u8],
+    ) -> Result<bool> {
+        const CHUNK: u64 = 4096;
+        if file_len > initialized_len {
+            return Ok(false);
+        }
+        let mut offset = 0;
+        while offset < file_len {
+            #[allow(clippy::cast_possible_truncation)]
+            let len = min(CHUNK, file_len - offset) as usize;
+            let chunk = storage.read_direct(offset, len)?;
+            let expected = usize::try_from(offset)
+                .ok()
+                .and_then(|start| header.get(start..))
+                .unwrap_or(&[]);
+            let consistent = chunk
+                .iter()
+                .zip(expected.iter().chain(core::iter::repeat(&0)))
+                .all(|(actual, expected)| *actual == 0 || actual == expected);
+            if !consistent {
+                return Ok(false);
+            }
+            offset += len as u64;
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         file: Box<dyn StorageBackend>,
@@ -222,13 +278,19 @@ impl TransactionalMemory {
         }
 
         let region_size = requested_region_size.unwrap_or(MAX_USABLE_REGION_SPACE);
+        // Checked before clamping, so that an invalid size is reported rather
+        // than silently replaced by the maximum. A region smaller than a page
+        // has no pages, which `RegionLayout::new` rightly asserts against.
+        if !region_size.is_power_of_two() || region_size < page_size as u64 {
+            return Err(StorageError::invalid_config(
+                "region_size must be a power of two and at least one page",
+            )
+            .into());
+        }
         let region_size = min(
             region_size,
             (u64::from(MAX_PAGE_INDEX) + 1) * page_size as u64,
         );
-        if !region_size.is_power_of_two() {
-            return Err(StorageError::invalid_config("region_size must be a power of two").into());
-        }
 
         let storage = PagedCachedFile::new(
             file,
@@ -254,16 +316,11 @@ impl TransactionalMemory {
                 [0; MAGICNUMBER.len()]
             };
 
-        if initial_storage_len > 0 {
-            // File already exists check that the magic number matches
-            if magic_number != MAGICNUMBER {
-                return Err(StorageError::format_error("Invalid database file").into());
-            }
-        } else {
-            // File is empty, check that we're allowed to initialize a new database (i.e. the caller is Database::create() and not open())
-            if !allow_initialize {
-                return Err(StorageError::format_error("Invalid database file").into());
-            }
+        // Only Database::create() may initialize a new database, open() may not. A
+        // file that is not empty is checked further below, once it is known what
+        // initializing it would write.
+        if magic_number != MAGICNUMBER && !allow_initialize {
+            return Err(StorageError::format_error("Invalid database file").into());
         }
 
         if magic_number != MAGICNUMBER {
@@ -279,13 +336,27 @@ impl TransactionalMemory {
             );
             let tracker_space =
                 (page_size * region_tracker_required_bytes.div_ceil(page_size)) as u64;
-            let starting_size = size + tracker_space;
+            let mut starting_size = size + tracker_space;
 
             let page_size_u64 = u64::try_from(page_size)
                 .map_err(|_| StorageError::invalid_config("page_size exceeds u64 range"))?;
             let page_capacity = (region_size / page_size_u64)
                 .try_into()
                 .map_err(|_| StorageError::invalid_config("page_capacity exceeds u32 range"))?;
+            if let Some(capacity) = storage.capacity() {
+                let available = DatabaseLayout::max_usable_bytes(
+                    capacity.saturating_sub(DB_HEADER_SIZE as u64),
+                    page_capacity,
+                    NO_HEADER,
+                    page_size.try_into().map_err(|_| {
+                        StorageError::invalid_config("page_size exceeds target integer range")
+                    })?,
+                );
+                if available < page_size_u64 * u64::from(MIN_FIXED_CAPACITY_PAGES) {
+                    return Err(StorageError::OutOfSpace.into());
+                }
+                starting_size = min(starting_size, available);
+            }
             let layout = DatabaseLayout::calculate(
                 starting_size,
                 page_capacity,
@@ -295,18 +366,26 @@ impl TransactionalMemory {
                 })?,
             );
 
-            {
-                let file_len = storage.raw_file_len()?;
-
-                if file_len < layout.len() {
-                    storage.resize(layout.len())?;
-                }
-            }
-
             let mut header = DatabaseHeader::new(layout, TransactionId::new(0), compression);
 
             header.recovery_required = false;
             header.two_phase_commit = true;
+
+            if initial_storage_len > 0
+                && !Self::is_interrupted_initialization(
+                    &storage,
+                    initial_storage_len,
+                    layout.len(),
+                    &header.to_bytes(true),
+                )?
+            {
+                return Err(StorageError::format_error("Invalid database file").into());
+            }
+
+            if initial_storage_len < layout.len() {
+                storage.resize(layout.len())?;
+            }
+
             storage
                 .write(0, DB_HEADER_SIZE, true)?
                 .mem_mut()?
@@ -393,8 +472,13 @@ impl TransactionalMemory {
         // blob_region_offset marks where the B-tree region ends and blobs begin.
         // Exclude the EOF mirror (if present) from the B-tree file length.
         let blob_region_offset = header.primary_slot().blob_region_offset;
-        let btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
-        if btree_file_len < header.layout().len() {
+        let mut btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
+        // The commit slots share one layout. If growing before a legacy blob
+        // region was interrupted, that is already the new layout, while the
+        // region of the last commit is where the old one ends. Recovery
+        // calculates the layout from there.
+        let growth_interrupted = header.recovery_required && blob_region_offset > 0;
+        if btree_file_len < header.layout().len() && !growth_interrupted {
             return Err(StorageError::format_error(
                 "B-tree file length is less than the database layout length",
             )
@@ -405,16 +489,22 @@ impl TransactionalMemory {
             if read_only {
                 return Err(DatabaseError::RepairAborted);
             }
-            let layout = header.layout();
-            let region_max_pages = layout.full_region_layout().num_pages();
-            let region_header_pages = layout.full_region_layout().get_header_pages();
-            header.set_layout(DatabaseLayout::recalculate(
-                btree_file_len,
-                region_header_pages,
-                region_max_pages,
-                page_size.try_into().unwrap(),
-            )?);
+            // The layout has to be that of the commit which is used
             header.pick_primary_for_repair(repair_info)?;
+            btree_file_len = Self::recalculate_layout(&storage, &mut header)?;
+            // A trailing fragment shorter than a page holds no database page.
+            // It is what a crash leaves behind while `write_mirror_header` is
+            // appending the EOF mirror: the file has been extended, but the
+            // mirror's magic number has not reached the disk, so the fragment
+            // cannot be recognised as one. The recalculated layout already
+            // excludes it, and the next commit overwrites it with a mirror.
+            let recovered_len = header.layout().len();
+            if btree_file_len
+                .checked_sub(recovered_len)
+                .is_some_and(|fragment| fragment < page_size as u64)
+            {
+                btree_file_len = recovered_len;
+            }
             if repair_info.invalid_magic_number {
                 return Err(
                     StorageError::format_error("Invalid magic number during recovery").into(),
@@ -457,6 +547,9 @@ impl TransactionalMemory {
             allocated_since_commit: Mutex::new(Default::default()),
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
+            out_of_space: AtomicBool::new(false),
+            reclaim_wanted: AtomicBool::new(false),
+            reclaim_attempted: AtomicBool::new(false),
             commit_slot_rollback,
             storage,
             state: Mutex::new(state),
@@ -538,16 +631,6 @@ impl TransactionalMemory {
         let needs_recovery =
             header.recovery_required || header.layout().len() != effective_file_len;
         if needs_recovery {
-            // Recalculate layout in memory -- never write to the file
-            let layout = header.layout();
-            let region_max_pages = layout.full_region_layout().num_pages();
-            let region_header_pages = layout.full_region_layout().get_header_pages();
-            header.set_layout(DatabaseLayout::recalculate(
-                effective_file_len,
-                region_header_pages,
-                region_max_pages,
-                page_size.try_into().unwrap(),
-            )?);
             // pick_primary_for_repair can return Err for both-slots-corrupted
             match header.pick_primary_for_repair(repair_info) {
                 Ok(primary_was_valid) => {
@@ -555,6 +638,8 @@ impl TransactionalMemory {
                 }
                 Err(e) => return Err(e.into()),
             }
+            // Recalculate layout in memory -- never write to the file
+            Self::recalculate_layout(&storage, &mut header)?;
         }
 
         let layout = header.layout();
@@ -574,6 +659,9 @@ impl TransactionalMemory {
             allocated_since_commit: Mutex::new(Default::default()),
             unpersisted: Mutex::new(Default::default()),
             needs_recovery: AtomicBool::new(needs_recovery),
+            out_of_space: AtomicBool::new(false),
+            reclaim_wanted: AtomicBool::new(false),
+            reclaim_attempted: AtomicBool::new(false),
             commit_slot_rollback: None,
             storage,
             state: Mutex::new(state),
@@ -670,25 +758,6 @@ impl TransactionalMemory {
         }
     }
 
-    /// Set pending blob state to be committed in the next transaction.
-    #[allow(dead_code)]
-    pub(crate) fn set_pending_blob_state(&self, state: BlobCommitState) {
-        *self.pending_blob_state.lock() = state;
-    }
-
-    /// Write blob data directly to the file (bypasses page cache).
-    #[allow(dead_code)]
-    pub(crate) fn blob_write(&self, file_offset: u64, data: &[u8]) -> Result {
-        self.storage.ensure_len(file_offset + data.len() as u64)?;
-        self.storage.write_direct(file_offset, data)
-    }
-
-    /// Read blob data directly from the file (bypasses page cache).
-    #[allow(dead_code)]
-    pub(crate) fn blob_read(&self, file_offset: u64, length: usize) -> Result<Vec<u8>> {
-        self.storage.read_direct(file_offset, length)
-    }
-
     /// Get the current data-end file length, excluding the EOF mirror header.
     /// Used for initializing the blob region offset.
     #[allow(dead_code)]
@@ -696,18 +765,6 @@ impl TransactionalMemory {
         let raw = self.storage.raw_file_len()?;
         let mirror = self.eof_mirror_size.load(Ordering::Acquire);
         Ok(raw.saturating_sub(mirror))
-    }
-
-    /// Truncate the file to the given length.
-    ///
-    /// Used by blob compaction to reclaim space after the blob region shrinks.
-    /// The caller must ensure `len` is at least `layout().len()` (the B-tree
-    /// region size) and covers the committed blob region.
-    #[allow(dead_code)]
-    pub(crate) fn truncate_to(&self, len: u64) -> Result {
-        // Truncation destroys the EOF mirror; the next commit will rewrite it.
-        self.eof_mirror_size.store(0, Ordering::Release);
-        self.storage.resize(len)
     }
 
     pub(crate) fn cache_stats(&self) -> CacheStats {
@@ -831,11 +888,11 @@ impl TransactionalMemory {
         self.needs_recovery.load(Ordering::Acquire)
     }
 
-    /// Mark the database as needing recovery. Called when an I/O error occurs
+    /// Mark the database as needing recovery. Called when an error occurs
     /// during a critical operation (commit, rollback, resize) and the on-disk
-    /// state may be inconsistent. Once set, all subsequent write transactions
+    /// or allocator state may be inconsistent. Once set, all subsequent write transactions
     /// will fail with `RecoveryRequired` until the database is repaired.
-    fn mark_needs_recovery(&self) {
+    pub(crate) fn mark_needs_recovery(&self) {
         self.needs_recovery.store(true, Ordering::Release);
     }
 
@@ -845,9 +902,35 @@ impl TransactionalMemory {
         self.commit_slot_rollback
     }
 
-    pub(crate) fn repair_primary_corrupted(&self) {
+    /// Use the commit before the last one, which did not reach the disk completely.
+    pub(crate) fn repair_primary_corrupted(&self) -> Result {
         let mut state = self.state.lock();
         state.header.swap_primary_slot();
+        // The last commit may have removed the legacy blob region, or moved it.
+        // Then the layout includes the space where this commit has it, and new
+        // pages would overwrite the blobs.
+        if state.header.primary_slot().blob_region_offset > 0 {
+            Self::recalculate_layout(&self.storage, &mut state.header)?;
+        }
+        Ok(())
+    }
+
+    /// Set the layout to what the file has room for before the legacy blob
+    /// region of the primary commit, if there is one. Returns the length of that
+    /// part of the file.
+    fn recalculate_layout(storage: &PagedCachedFile, header: &mut DatabaseHeader) -> Result<u64> {
+        let blob_region_offset = header.primary_slot().blob_region_offset;
+        let file_len = Self::effective_btree_file_len(storage, blob_region_offset)?;
+        let old_layout = header.layout();
+        let full_region = old_layout.full_region_layout();
+        let layout = DatabaseLayout::recalculate(
+            file_len,
+            full_region.get_header_pages(),
+            full_region.num_pages(),
+            header.page_size(),
+        )?;
+        header.set_layout(layout);
+        Ok(file_len)
     }
 
     pub(crate) fn begin_repair(&self) -> Result<()> {
@@ -868,6 +951,11 @@ impl TransactionalMemory {
         // Idempotent: corrupted on-disk data may reference the same page twice.
         self.allocated_pages.lock().insert(page_number);
         Ok(())
+    }
+
+    /// An upper bound for the number of pages in use.
+    pub(crate) fn max_page_count(&self) -> u64 {
+        self.state.lock().header.layout().len() / u64::from(self.page_size)
     }
 
     fn write_header(&self, header: &DatabaseHeader) -> Result {
@@ -1311,7 +1399,9 @@ impl TransactionalMemory {
 
         let mut state = self.state.lock();
         // Trim surplus file space, before finalizing the commit
-        let shrunk = if !matches!(shrink_policy, ShrinkPolicy::Never) {
+        // The previous commit must stay usable, including its legacy blob region
+        let has_legacy_blobs = Self::has_legacy_blob_region(&state.header);
+        let shrunk = if !has_legacy_blobs && !matches!(shrink_policy, ShrinkPolicy::Never) {
             Self::try_shrink(&mut state, matches!(shrink_policy, ShrinkPolicy::Maximum))?
         } else {
             false
@@ -1352,10 +1442,16 @@ impl TransactionalMemory {
 
         // Compute the data region end for the mirror and shrink logic
         let btree_len = header.layout().len();
-        let blob_end = blob_state
-            .region_offset
-            .saturating_add(blob_state.region_length);
-        let data_end = btree_len.max(blob_end);
+        // The commit before this one is still needed if this one does not become
+        // durable, so the mirror must not overwrite its blob region either.
+        let data_end = [header.primary_slot(), header.secondary_slot()]
+            .iter()
+            .filter(|slot| slot.blob_region_offset > 0)
+            .map(|slot| {
+                slot.blob_region_offset
+                    .saturating_add(slot.blob_region_length)
+            })
+            .fold(btree_len, max);
 
         // Write the new header to disk
         self.write_header(&header)?;
@@ -1773,6 +1869,273 @@ impl TransactionalMemory {
         self.unpersisted.lock().contains(&page)
     }
 
+    /// Reject a pair that could make a B-tree node larger than a region.
+    ///
+    /// Callers must check this before they start changing a tree. An insert
+    /// allocates several pages and frees the ones they replace along the way,
+    /// so discovering part way through that a page cannot be allocated leaks
+    /// pages at best, and at worst leaves the root pointing at freed ones.
+    ///
+    /// * A leaf holds one oversized pair plus, at most, what already fitted in
+    ///   a page. The second page of headroom covers the per-pair overhead.
+    /// * Keys are also copied into branches, which cannot be split below two
+    ///   keys, so a branch may hold two oversized keys and briefly gain a
+    ///   third. Limiting a key to a quarter of a region covers that.
+    pub(crate) fn check_pair_fits_region(&self, key_len: usize, value_len: usize) -> Result {
+        let pages = self
+            .state
+            .lock()
+            .header
+            .layout()
+            .full_region_layout()
+            .num_pages();
+        let page_size = u64::from(self.page_size);
+        // Allocations are rounded up to a power of two pages.
+        let largest = page_size << calculate_usable_order(pages);
+        let headroom = 2 * page_size;
+        let key_len_u64 = key_len as u64;
+        let pair_len = key_len_u64 + value_len as u64;
+        if pair_len > page_size && pair_len + headroom > largest {
+            return Err(StorageError::ValueTooLarge(key_len + value_len));
+        }
+        if key_len_u64 > page_size && 4 * key_len_u64 + headroom > largest {
+            return Err(StorageError::ValueTooLarge(key_len));
+        }
+        Ok(())
+    }
+
+    /// The usable bytes the B-tree part of the file can have at most, if the
+    /// storage has a fixed capacity. The blobs and the header mirror follow it.
+    fn max_usable_bytes(&self, layout: DatabaseLayout, blob_len: u64) -> Option<u64> {
+        let capacity = self.storage.capacity()?;
+        Some(DatabaseLayout::max_usable_bytes(
+            capacity
+                .saturating_sub(DB_HEADER_SIZE as u64)
+                .saturating_sub(blob_len),
+            layout.full_region_layout().num_pages(),
+            layout.full_region_layout().get_header_pages(),
+            self.page_size,
+        ))
+    }
+
+    /// Offset and length of the blob region, including changes of the current
+    /// transaction. The offset is zero if there is none.
+    fn effective_blob_region(&self, state: &InMemoryState) -> (u64, u64) {
+        let pending = self.pending_blob_state.lock();
+        if pending.region_offset > 0 {
+            return (pending.region_offset, pending.region_length);
+        }
+        let slot = if self.read_from_secondary.load(Ordering::Acquire) {
+            state.header.secondary_slot()
+        } else {
+            state.header.primary_slot()
+        };
+        (slot.blob_region_offset, slot.blob_region_length)
+    }
+
+    /// The total number of pages the B-tree part can have and how many of them
+    /// are available, if the storage has a fixed capacity.
+    fn total_and_available_pages(&self) -> Result<Option<(u64, u64)>> {
+        if self.storage.capacity().is_none() {
+            return Ok(None);
+        }
+        let state = self.state.lock();
+        let layout = state.header.layout();
+        let (_, blob_len) = self.effective_blob_region(&state);
+        let Some(max_usable) = self.max_usable_bytes(layout, blob_len) else {
+            return Ok(None);
+        };
+        let page_size = u64::from(self.page_size);
+        let mut available = max_usable.saturating_sub(layout.usable_bytes()) / page_size;
+        for region in 0..layout.num_regions() {
+            available += u64::from(state.get_region(region)?.count_free_pages());
+        }
+        Ok(Some((max_usable / page_size, available)))
+    }
+
+    /// Where a database that was written by version 0.4 stores its blobs, which
+    /// is behind the pages. Later versions store them in a table.
+    pub(crate) fn legacy_blob_region(&self) -> Option<BlobCommitState> {
+        Some(self.get_committed_blob_state()).filter(|region| region.region_offset > 0)
+    }
+
+    /// Whether the last commit or the one before it has a legacy blob region.
+    fn has_legacy_blob_region(header: &DatabaseHeader) -> bool {
+        header.primary_slot().blob_region_offset > 0
+            || header.secondary_slot().blob_region_offset > 0
+    }
+
+    /// Read a part of the legacy blob region.
+    pub(crate) fn read_legacy_blob(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let region = self.get_committed_blob_state();
+        let end = offset.checked_add(len as u64);
+        if region.region_offset == 0 || end.is_none_or(|end| end > region.region_length) {
+            return Err(StorageError::Corrupted(alloc::format!(
+                "blob data at {offset} with length {len} is outside of the blob region"
+            )));
+        }
+        self.storage.read_direct(region.region_offset + offset, len)
+    }
+
+    /// Add pages for `additional` bytes and move the legacy blob region behind
+    /// them, to where it does not overlap its current place.
+    ///
+    /// The next commit makes this durable. Until then the current region must
+    /// stay intact, so no page may be allocated before it.
+    pub(crate) fn make_room_before_legacy_blobs(&self, additional: u64) -> Result {
+        const COPY_SIZE: u64 = 1024 * 1024;
+
+        // An earlier attempt may have been interrupted after making room
+        if self.count_free_pages()? * u64::from(self.page_size) >= additional {
+            return Ok(());
+        }
+        let region = self.get_committed_blob_state();
+        let mut state = self.state.lock();
+        let layout = state.header.layout();
+        let old_end = region
+            .region_offset
+            .checked_add(region.region_length)
+            .ok_or_else(|| StorageError::Corrupted("blob region overflows".into()))?;
+        let desired = old_end
+            .saturating_sub(layout.len())
+            .checked_add(additional)
+            .and_then(|size| size.checked_add(layout.usable_bytes()))
+            .ok_or(StorageError::OutOfSpace)?;
+        let new_layout = DatabaseLayout::calculate(
+            desired,
+            layout.full_region_layout().num_pages(),
+            layout.full_region_layout().get_header_pages(),
+            self.page_size,
+        );
+        let new_offset = new_layout.len();
+        if new_offset < old_end || new_offset < layout.len() {
+            return Err(StorageError::Internal(
+                "blob region was not moved far enough".into(),
+            ));
+        }
+        let new_end = new_offset + region.region_length;
+        if self
+            .storage
+            .capacity()
+            .is_some_and(|capacity| new_end + DB_HEADER_SIZE as u64 > capacity)
+        {
+            return Err(StorageError::OutOfSpace);
+        }
+
+        self.eof_mirror_size.store(0, Ordering::Release);
+        self.storage.resize(new_end)?;
+        let mut copied = 0;
+        while copied < region.region_length {
+            let len = COPY_SIZE.min(region.region_length - copied);
+            #[allow(clippy::cast_possible_truncation)]
+            let data = self
+                .storage
+                .read_direct(region.region_offset + copied, len as usize)?;
+            self.storage.write_direct(new_offset + copied, &data)?;
+            copied += len;
+        }
+        // The region has no checksum that recovery verifies, so it must be on
+        // the disk before a commit slot that refers to it.
+        self.storage.flush()?;
+
+        state.allocators.resize_to(new_layout)?;
+        state.header.set_layout(new_layout);
+        drop(state);
+        *self.pending_blob_state.lock() = BlobCommitState {
+            region_offset: new_offset,
+            ..region
+        };
+        Ok(())
+    }
+
+    /// Let the current transaction remove the legacy blob region.
+    pub(crate) fn remove_legacy_blob_region(&self) {
+        let region = self.get_committed_blob_state();
+        *self.pending_blob_state.lock() = BlobCommitState {
+            region_offset: 0,
+            region_length: 0,
+            // Not zero, which would mean that nothing is pending
+            next_sequence: region.next_sequence.max(1),
+            hlc_state: region.hlc_state,
+        };
+    }
+
+    /// Cut off what follows the pages, once there is no legacy blob region.
+    pub(crate) fn truncate_after_pages(&self) -> Result {
+        let state = self.state.lock();
+        if Self::has_legacy_blob_region(&state.header) {
+            return Err(StorageError::Internal(
+                "the blob region is still in use".into(),
+            ));
+        }
+        let len = state.header.layout().len();
+        drop(state);
+        // The next commit writes the mirror again
+        self.eof_mirror_size.store(0, Ordering::Release);
+        self.storage.resize(len)
+    }
+
+    /// Whether to make an empty commit before the next write transaction.
+    ///
+    /// The pages that a transaction frees can only be used again after the next
+    /// commit, since the previous state must survive a crash. Without this, a
+    /// full storage would refuse an insert even though enough was deleted.
+    /// True at most once for each commit that is not itself such a commit.
+    pub(crate) fn should_reclaim_space(&self) -> Result<bool> {
+        let Some((total, available)) = self.total_and_available_pages()? else {
+            return Ok(false);
+        };
+        let wanted = self.reclaim_wanted.swap(false, Ordering::AcqRel);
+        if !wanted && available >= total / 4 + PAGES_PER_INSERT {
+            return Ok(false);
+        }
+        // A commit that runs out of space half way requires a recovery
+        if available < PAGES_PER_EMPTY_COMMIT {
+            return Ok(false);
+        }
+        Ok(!self.reclaim_attempted.swap(true, Ordering::AcqRel))
+    }
+
+    /// Called after each commit that was not made to reclaim space.
+    pub(crate) fn allow_reclaiming_space(&self) {
+        self.reclaim_attempted.store(false, Ordering::Release);
+    }
+
+    /// Fails if storing `len` more bytes would use up the space that is kept
+    /// for deleting and committing. Both need free pages, since nothing is
+    /// overwritten in place, so without a reserve a full database would stay
+    /// full.
+    pub(crate) fn check_space_for(&self, len: usize) -> Result {
+        let Some((total, available)) = self.total_and_available_pages()? else {
+            return Ok(());
+        };
+        let page_size = u64::from(self.page_size);
+        // On a tiny device the usual amounts would leave no room for any data
+        let reserve = (total / 8)
+            .clamp(MIN_RESERVED_PAGES, MAX_RESERVED_PAGES)
+            .min(total / 4);
+        let overhead = PAGES_PER_INSERT.min(total / 4);
+        // Allocations are rounded up to a power of two pages, and the pages on
+        // the path to the entry are copied.
+        let needed = (len as u64).div_ceil(page_size).next_power_of_two() + overhead;
+        if available < reserve + needed {
+            self.reclaim_wanted.store(true, Ordering::Release);
+            return Err(StorageError::OutOfSpace);
+        }
+        Ok(())
+    }
+
+    /// Whether the current transaction can no longer be committed, because an
+    /// allocation failed.
+    pub(crate) fn is_out_of_space(&self) -> bool {
+        self.out_of_space.load(Ordering::Acquire)
+    }
+
+    /// To be called when a transaction begins or is about to be rolled back.
+    pub(crate) fn clear_out_of_space(&self) {
+        self.out_of_space.store(false, Ordering::Release);
+    }
+
     pub(crate) fn allocate_helper(
         &self,
         allocation_size: usize,
@@ -1782,14 +2145,33 @@ impl TransactionalMemory {
         let required_pages = allocation_size.div_ceil(self.get_page_size());
         let required_order = ceil_log2(required_pages);
 
+        if self.out_of_space.load(Ordering::Acquire) {
+            return Err(StorageError::OutOfSpace);
+        }
+
         let mut state = self.state.lock();
+
+        // An allocation never spans regions, so one larger than a full region
+        // cannot be satisfied however far the file grows. Reject it up front:
+        // `grow` would extend the file for nothing, and the failed retry would
+        // then report a healthy database as corrupted. `check_pair_fits_region`
+        // rejects oversized user data before it gets here; this is the backstop.
+        let region_pages = state.header.layout().full_region_layout().num_pages();
+        if required_order > calculate_usable_order(region_pages) {
+            return Err(StorageError::ValueTooLarge(allocation_size));
+        }
 
         let page_number = if let Some(page_number) =
             Self::allocate_helper_retry(&mut state, required_order, lowest)?
         {
             page_number
         } else {
-            self.grow(&mut state, required_order)?;
+            if let Err(error) = self.grow(&mut state, required_order) {
+                if matches!(error, StorageError::OutOfSpace) {
+                    self.out_of_space.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
             // `grow` is expected to make room, and on a healthy file it does.
             // It extends a layout that was read off disk though, so a corrupt
             // one can leave the retry with nothing to hand back, and unwrapping
@@ -1799,7 +2181,12 @@ impl TransactionalMemory {
             //
             // An allocation that cannot be satisfied is a storage condition,
             // not a logic bug, so report it. Found by `fuzz_db_image`.
+            // With a fixed capacity, the last step may have been a short one.
             Self::allocate_helper_retry(&mut state, required_order, lowest)?.ok_or_else(|| {
+                if self.storage.capacity().is_some() {
+                    self.out_of_space.store(true, Ordering::Release);
+                    return StorageError::OutOfSpace;
+                }
                 StorageError::Corrupted(alloc::format!(
                     "failed to allocate {allocation_size} bytes (order {required_order}) after growing the file"
                 ))
@@ -1808,7 +2195,10 @@ impl TransactionalMemory {
 
         #[cfg(all(debug_assertions, not(fuzzing)))]
         {
-            debug_assert!(self.allocated_pages.lock().insert(page_number));
+            debug_assert!(
+                self.allocated_pages.lock().insert(page_number),
+                "Allocated a page that is already allocated! {page_number:?}"
+            );
             debug_assert!(
                 !self.read_page_ref_counts.lock().contains_key(&page_number),
                 "Allocated a page that is still referenced! {page_number:?}"
@@ -1937,7 +2327,7 @@ impl TransactionalMemory {
             2u64.pow(required_order_allocation.into()) * u64::from(state.header.page_size());
         let max_region_size = u64::from(state.header.layout().full_region_layout().num_pages())
             * u64::from(state.header.page_size());
-        let next_desired_size = if layout.num_full_regions() > 0 {
+        let mut next_desired_size = if layout.num_full_regions() > 0 {
             if let Some(trailing) = layout.trailing_region_layout() {
                 if 2 * required_growth < max_region_size - trailing.usable_bytes() {
                     // Fill out the trailing region
@@ -1956,6 +2346,13 @@ impl TransactionalMemory {
                 layout.usable_bytes() + required_growth * 2,
             )
         };
+        let (_, blob_len) = self.effective_blob_region(state);
+        if let Some(max_usable) = self.max_usable_bytes(layout, blob_len) {
+            next_desired_size = min(next_desired_size, max_usable);
+            if next_desired_size <= layout.usable_bytes() {
+                return Err(StorageError::OutOfSpace);
+            }
+        }
 
         let new_layout = DatabaseLayout::calculate(
             next_desired_size,
@@ -1973,60 +2370,14 @@ impl TransactionalMemory {
             )));
         }
 
-        // Determine the effective blob boundary. The pending state (current
-        // transaction) takes priority; if empty, fall back to the committed
-        // header. We must not grow the B-tree layout into either.
-        let mut pending_blob = self.pending_blob_state.lock();
-        let (blob_offset, blob_len) = if pending_blob.region_offset > 0 {
-            (pending_blob.region_offset, pending_blob.region_length)
-        } else {
-            let slot = if self.read_from_secondary.load(Ordering::Acquire) {
-                state.header.secondary_slot()
-            } else {
-                state.header.primary_slot()
-            };
-            (slot.blob_region_offset, slot.blob_region_length)
-        };
-
-        // If the new B-tree layout would overlap the blob region, relocate
-        // the blob data past the new layout boundary.
-        if blob_offset > 0 && new_layout.len() > blob_offset {
-            let new_blob_offset = new_layout.len();
-            if blob_len > 0 {
-                #[allow(clippy::cast_possible_truncation)]
-                let old_data = self.storage.read_direct(blob_offset, blob_len as usize)?;
-                self.storage.ensure_len(new_blob_offset + blob_len)?;
-                self.storage.write_direct(new_blob_offset, &old_data)?;
-            }
-            // Update pending state so commit_inner writes the new offset.
-            // Carry forward all other fields from the effective state.
-            if pending_blob.region_offset > 0 {
-                pending_blob.region_offset = new_blob_offset;
-            } else {
-                let slot = if self.read_from_secondary.load(Ordering::Acquire) {
-                    state.header.secondary_slot()
-                } else {
-                    state.header.primary_slot()
-                };
-                *pending_blob = BlobCommitState {
-                    region_offset: new_blob_offset,
-                    region_length: slot.blob_region_length,
-                    next_sequence: slot.blob_next_sequence,
-                    hlc_state: slot.blob_hlc_state,
-                };
-            }
+        // Blobs written by version 0.4 follow the pages. New pages there would
+        // overwrite them before the commit that no longer needs them, so a
+        // crash would lose them. Opening a database moves them out of the way,
+        // see `make_room_before_legacy_blobs`.
+        if self.effective_blob_region(state).0 > 0 {
+            return Err(StorageError::OutOfSpace);
         }
-        let file_target = if pending_blob.region_offset > 0 {
-            new_layout
-                .len()
-                .max(pending_blob.region_offset + pending_blob.region_length)
-        } else if blob_offset > 0 {
-            // Committed blob not relocated (layout fits before it)
-            new_layout.len().max(blob_offset + blob_len)
-        } else {
-            new_layout.len()
-        };
-        drop(pending_blob);
+        let file_target = new_layout.len();
 
         // Growing the file overwrites the EOF mirror; the next commit will rewrite it.
         self.eof_mirror_size.store(0, Ordering::Release);

@@ -3,12 +3,14 @@ use crate::compat::Mutex;
 use crate::tree_store::btree::MAX_TREE_DEPTH;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchBuilder, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor,
-    LeafBuilder, LeafMutator,
+    LeafBuilder, LeafMutator, validate_tree_page,
 };
 use crate::tree_store::btree_mutator::DeletionResult::{
     DeletedBranch, DeletedLeaf, PartialBranch, PartialLeaf, Subtree,
 };
-use crate::tree_store::page_store::compression::{CompressionConfig, compress_value};
+use crate::tree_store::page_store::compression::{
+    CompressionConfig, UNCOMPRESSED_ENVELOPE_SIZE, compress_value, store_uncompressed,
+};
 use crate::tree_store::page_store::{Page, PageImpl, PageMut};
 use crate::tree_store::{
     AccessGuardMutInPlace, BtreeHeader, PageNumber, PageTrackerPolicy, RawLeafBuilder,
@@ -294,8 +296,35 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
         // Shorter values -> more fit per leaf -> fewer pages -> smaller files.
         let raw_value_bytes = V::as_bytes(value);
         let compressed_value = compress_value(raw_value_bytes.as_ref(), self.compression);
-        let value_bytes_ref = compressed_value.as_slice();
+        self.insert_stored(key, &compressed_value)
+    }
 
+    /// Insert a value that the caller fills in through the returned guard.
+    ///
+    /// It is never compressed: the bytes the caller will write are not known
+    /// yet, and the guard has to cover all of them in place.
+    pub(crate) fn insert_reserved(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> Result<AccessGuardMutInPlace<'a, V>> {
+        let bytes = V::as_bytes(value);
+        let bytes = bytes.as_ref();
+        if !self.compression.is_enabled() || bytes.is_empty() {
+            return Ok(self.insert_stored(key, bytes)?.1);
+        }
+        let (_, mut guard) = self.insert_stored(key, &store_uncompressed(bytes))?;
+        guard.skip_prefix(UNCOMPRESSED_ENVELOPE_SIZE);
+        Ok(guard)
+    }
+
+    /// Insert a value in the form in which it is stored in the leaf.
+    #[allow(clippy::type_complexity)]
+    fn insert_stored(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value_bytes_ref: &[u8],
+    ) -> Result<(Option<AccessGuard<'a, V>>, AccessGuardMutInPlace<'a, V>)> {
         let (new_root, old_value, guard) = if let Some(BtreeHeader {
             root: p,
             checksum,
@@ -313,7 +342,9 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
             let new_length = if result.old_value.is_some() {
                 length
             } else {
-                length + 1
+                length.checked_add(1).ok_or_else(|| {
+                    StorageError::Corrupted("btree length is out of range".to_string())
+                })?
             };
 
             let new_root = if let Some((key, page2, page2_checksum)) = result.additional_sibling {
@@ -378,6 +409,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH} while inserting"
             )));
         }
+        validate_tree_page(&page, K::fixed_width(), self.value_width())?;
         let node_mem = page.memory();
         Ok(match node_mem[0] {
             LEAF => {
@@ -944,6 +976,18 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
         Ok(Box::new((result, guard)))
     }
 
+    /// Checks a page that is about to be merged with a neighbour of this type.
+    fn validate_sibling(&self, page: &PageImpl, page_type: u8) -> Result {
+        let found = page.memory()[0];
+        if found != page_type {
+            return Err(StorageError::invalid_page_type(
+                page.get_page_number(),
+                found,
+            ));
+        }
+        validate_tree_page(page, K::fixed_width(), self.value_width())
+    }
+
     fn finalize_branch_builder(
         builder: BranchBuilder<'_, '_>,
         page_size: usize,
@@ -1079,6 +1123,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 let merge_with_page = self
                     .mem
                     .get_page(accessor.child_page(merge_with).unwrap())?;
+                self.validate_sibling(&merge_with_page, LEAF)?;
                 let merge_with_accessor = LeafAccessor::new(
                     merge_with_page.memory(),
                     K::fixed_width(),
@@ -1172,6 +1217,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 let merge_with_page = self
                     .mem
                     .get_page(accessor.child_page(merge_with).unwrap())?;
+                self.validate_sibling(&merge_with_page, BRANCH)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width())?;
                 debug_assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1234,6 +1280,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 let merge_with_page = self
                     .mem
                     .get_page(accessor.child_page(merge_with).unwrap())?;
+                self.validate_sibling(&merge_with_page, BRANCH)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width())?;
                 debug_assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1316,6 +1363,7 @@ impl<'a, 'b, K: Key, V: Value> MutateHelper<'a, 'b, K, V> {
                 "B-tree depth {depth} exceeds maximum {MAX_TREE_DEPTH} while deleting"
             )));
         }
+        validate_tree_page(&page, K::fixed_width(), self.value_width())?;
         let page_type = page.memory()[0];
         match page_type {
             LEAF => self.delete_leaf_helper(page, checksum, target),

@@ -24,12 +24,14 @@ pub use btree_iters::{RawEntryGuard, RawEntryIter};
 pub(crate) use page_store::ReadOnlyBackend;
 #[cfg(feature = "std")]
 pub use page_store::file_backend;
+#[cfg(feature = "embedded-storage")]
+pub use page_store::flash_backend::NorFlashRange;
 pub use page_store::flash_backend::{FlashBackend, FlashGeometry, FlashHardware, FlashWearStats};
 pub use page_store::{CompressionConfig, InMemoryBackend, Savepoint};
 pub(crate) use page_store::{
     FILE_FORMAT_VERSION3, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PAGE_SIZE, Page, PageHint, PageNumber,
     PageTrackerPolicy, SerializedSavepoint, ShrinkPolicy, TransactionalMemory, Xxh3StreamHasher,
-    hash64_with_seed, hash128_with_seed,
+    decompress_value, hash64_with_seed, hash128_with_seed, store_uncompressed,
 };
 pub(crate) use table_tree::{PageListMut, TableTree, TableTreeMut};
 pub(crate) use table_tree_base::{InternalTableDefinition, TableType};

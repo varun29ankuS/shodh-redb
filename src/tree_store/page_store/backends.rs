@@ -30,6 +30,10 @@ impl StorageBackend for ReadOnlyBackend {
         self.inner.read(offset, out)
     }
 
+    fn capacity(&self) -> Option<u64> {
+        self.inner.capacity()
+    }
+
     fn set_len(&self, _len: u64) -> Result<(), BackendError> {
         #[cfg(feature = "std")]
         {

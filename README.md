@@ -6,27 +6,28 @@
 [![CI](https://github.com/varun29ankuS/shodh-redb/actions/workflows/ci.yml/badge.svg)](https://github.com/varun29ankuS/shodh-redb/actions)
 [![no_std](https://img.shields.io/badge/no__std-compatible-green)](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute)
 
-**Embedded multi-modal database engine for edge AI.** Key-value, vector search (IVF-PQ), blob storage, TTL, merge operators, CDC, composite queries -- all in one ACID-transactional file with a `no_std` core.
+**Embedded multi-modal database engine for edge AI, from microcontrollers to servers.** Key-value, vector search (IVF-PQ), blob storage, TTL, merge operators, CDC, composite queries -- all in one ACID-transactional file, or directly on raw flash without an operating system.
 
-95% recall@1 at 1,000+ QPS on SIFT1M. 1.6--3x faster writes than LMDB, 2--3x faster reads than RocksDB. Single-threaded. 8 GB RAM. No GPU.
+95% recall@1 at 1,000+ QPS on SIFT1M. 1.6--3x faster writes than LMDB, 2.9x faster random reads than RocksDB. Single-threaded. 8 GB RAM. No GPU.
 
 ### vs. alternatives
 
 | | shodh-redb | SQLite + sqlite-vec | LMDB | RocksDB | Qdrant |
 |---|:---:|:---:|:---:|:---:|:---:|
-| KV transactions | ACID | ACID | ACID | -- | -- |
-| Vector search | IVF-PQ | flat scan | -- | -- | HNSW |
-| Blob storage | built-in | external | -- | -- | -- |
+| KV transactions | ACID | ACID | ACID | ACID (`TransactionDB`) | -- |
+| Vector search | IVF-PQ | flat scan; ANN in alpha | -- | -- | HNSW |
+| Blob storage | built-in | BLOB columns | -- | BlobDB | -- |
 | TTL / expiration | per-key | manual | -- | TTL CF | -- |
 | CDC | built-in | triggers | -- | -- | -- |
 | Merge operators | built-in | -- | -- | built-in | -- |
-| `no_std` / wasm | core lib | -- | -- | -- | -- |
-| Deployment | embed | embed | embed | embed | server |
-| File format | single file | single file | single file | LSM dir | server |
+| Rust `no_std` | core lib | -- | -- | -- | -- |
+| Raw flash, no OS | built-in | -- | -- | -- | -- |
+| Deployment | embed | embed | embed | embed | server, or embedded (Qdrant Edge) |
+| Storage | single file or flash | single file | single file | LSM dir | directory |
 
 ```toml
 [dependencies]
-shodh-redb = "0.4"
+shodh-redb = "0.6"
 ```
 
 ---
@@ -49,22 +50,22 @@ shodh-redb occupies a specific niche: **embedded Rust applications that need KV 
 - **You need a query language** (SQL, Cypher). shodh-redb is a programmatic API.
 - **You require Jepsen-grade crash-safety evidence**. The B-tree engine inherits redb's COW + checksum design, but no formal linearizability tests have been published.
 
-The published benchmark numbers (1.6–3× writes vs LMDB, 2–3× reads vs RocksDB) are at single-host, single-thread, 5M-key scale on the workloads in `crates/redb-bench`. They are real, reproducible micro-benchmarks -- not extrapolations to RocksDB's strong regime (large-scale, write-heavy, concurrent).
+The published benchmark numbers (1.6–3× writes vs LMDB, 2.9× random reads vs RocksDB) are at single-host, single-thread, 5M-key scale on the workloads in `crates/redb-bench`. They are real, reproducible micro-benchmarks -- not extrapolations to RocksDB's strong regime (large-scale, write-heavy, concurrent).
 
 ---
 
 ## Why shodh-redb?
 
-Every edge vector database (sqlite-vec, LanceDB, Qdrant) bolts vector search onto a storage engine that wasn't designed for it. shodh-redb builds both from the same B-tree:
+Key-value data, vectors and blobs share one B-tree engine, so a single transaction covers all of them, and the same code runs on a server and on a microcontroller:
 
 - **Vector search** -- IVF-PQ with integer ADC, SIMD distance, and ACID-transactional index updates
-- **Blob storage** -- content-addressed dedup, chunked writes, causal lineage graph
+- **Blob storage** -- optional content-addressed dedup, chunked writes, causal lineage graph
 - **TTL tables** -- per-key expiration for sessions, caches, and ephemeral agent state
 - **CDC** -- row-level change capture for replication and reactive pipelines
 - **Composite queries** -- ranked fusion across semantic, temporal, and causal signals
-- **Runs anywhere** -- `no_std` core compiles to wasm32, ARM Cortex, RISC-V. No allocator, no filesystem required
+- **Runs anywhere** -- `no_std` core compiles to wasm32, ARM Cortex, RISC-V. Needs a heap, but no operating system or filesystem. See [`embedded`](embedded/README.md) for running it on a board
 
-One binary. One file. ACID crash-safe.
+One binary. One file. ACID crash-safe: tests cut the power at every write.
 
 > **Single-process recommended.** shodh-redb uses `try_lock`/`try_lock_shared` to prevent the
 > same process from opening a database twice (returns `DatabaseAlreadyOpen`). However, on
@@ -75,7 +76,7 @@ One binary. One file. ACID crash-safe.
 
 ## Benchmarks (SIFT1M)
 
-1M vectors, 128 dimensions, Euclidean distance. Single-threaded on Intel i7-1355U, 8 GB RAM.
+1M vectors, 128 dimensions, Euclidean distance. Single-threaded on Intel i7-1355U, 8 GB RAM. Measured in April 2026.
 
 | Mode | nprobe | recall@1 | recall@10 | QPS | p50 latency |
 |---|---|---|---|---|---|
@@ -138,13 +139,35 @@ Three quantization levels:
 
 For datasets beyond brute-force range, use the **IVF-PQ index** -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors.
 
+```rust
+use shodh_redb::{DistanceMetric, IvfPqIndexDefinition, SearchParams};
+
+// 384 dimensions, 256 clusters, 48 bytes per vector
+const INDEX: IvfPqIndexDefinition =
+    IvfPqIndexDefinition::new("embeddings", 384, 256, 48, DistanceMetric::EuclideanSq)
+        .with_raw_vectors(); // for reranking
+
+let wtxn = db.begin_write()?;
+{
+    let mut index = wtxn.open_ivfpq_index(&INDEX)?;
+    index.train(samples.into_iter(), 25)?; // (id, vector) pairs
+    index.insert(1, &embedding)?;
+}
+wtxn.commit()?;
+
+let rtxn = db.begin_read()?;
+let index = rtxn.open_ivfpq_index(&INDEX)?;
+let nearest = index.search(&rtxn, &query, &SearchParams::top_k(10))?;
+```
+
 ### Blob store
 
-Content-addressed storage with SHA-256 dedup, chunked streaming writes, and causal lineage tracking.
+Chunked streaming writes, causal lineage tracking, and optional SHA-256 dedup (`Builder::set_blob_dedup`).
 
 ```rust
-let blob_id = wtxn.store_blob(data, ContentType::ImagePng, "screenshot", &opts)?;
-let reader = rtxn.blob_reader(blob_id)?;
+let blob_id = wtxn.store_blob(data, ContentType::ImagePng, "screenshot", StoreOptions::default())?;
+// after the commit
+let reader = rtxn.blob_reader(&blob_id)?;
 ```
 
 Per-blob tags, namespaces, temporal indexing, and causal graph with BFS traversal.
@@ -154,8 +177,10 @@ Per-blob tags, namespaces, temporal indexing, and causal graph with BFS traversa
 Per-key expiration. Lazy filtering on read, bulk purge on demand.
 
 ```rust
-let mut table = wtxn.open_table(CACHE)?;
-table.insert_with_ttl(&"result_abc", data, Duration::from_secs(1800))?;
+const CACHE: TtlTableDefinition<&str, &[u8]> = TtlTableDefinition::new("cache");
+
+let mut table = wtxn.open_ttl_table(CACHE)?;
+table.insert_with_ttl("result_abc", data, Duration::from_secs(1800))?;
 table.purge_expired()?;
 ```
 
@@ -164,7 +189,7 @@ table.purge_expired()?;
 Atomic read-modify-write without manual locking.
 
 ```rust
-table.merge(&"tool_calls", &1u64.to_le_bytes(), &NumericAdd)?;
+table.merge("tool_calls", &1u64.to_le_bytes(), &NumericAdd)?;
 ```
 
 Built-in: `NumericAdd`, `SaturatingAdd`, `FloatAdd`, `NumericMax`, `NumericMin`, `BitwiseOr`, `BytesAppend`. Implement `MergeOperator` for custom logic.
@@ -240,11 +265,17 @@ On little-endian targets (x86, ARM LE, RISC-V LE), `FixedVec` and `DynVec` use b
 
 ---
 
-## `no_std` support
+## Microcontrollers and `no_std`
 
 The core library compiles with `#![no_std]` (disable the `std` feature). Vector types, distance functions, quantization, IVF-PQ indexing, and the B-tree engine all work without the standard library. Targets: wasm32, ARM Cortex-M, RISC-V bare metal.
 
-The `std` feature adds file backends, TTL tables, group commit, and runtime SIMD dispatch. A flash translation layer (FTL) backend supports raw NOR/NAND flash on embedded targets without a filesystem.
+The `std` feature adds file backends, TTL tables, group commit, and runtime SIMD dispatch.
+
+**On raw flash**, `FlashBackend` takes the place of a filesystem: it spreads wear, replaces bad blocks and survives power cuts. With the `embedded-storage` feature, `NorFlashRange` uses a part of any NOR flash that has an [`embedded-storage`](https://crates.io/crates/embedded-storage) driver. For other flash, implement `FlashHardware`.
+
+**What it needs:** a heap and at least 96 KB of flash. The [device check](embedded/README.md), which has a table and a small vector index, stays below 120 KB of heap. `Builder::set_cache_size` and `Builder::set_region_size` control memory use.
+
+**Running it on a board:** [`embedded`](embedded/README.md) has firmware for the ESP32, S3, C3, C6 and H2, and explains how to add other boards. CI runs the same check on simulated flash with power cuts; it has not been confirmed on a real board yet.
 
 ---
 
@@ -260,7 +291,7 @@ Value-level compression is built in via two algorithms, off by default and selec
 
 ```toml
 [dependencies]
-shodh-redb = { version = "0.4", features = ["compression_lz4"] }
+shodh-redb = { version = "0.6", features = ["compression_lz4"] }
 # or: features = ["compression_zstd"]
 # or: features = ["compression"]    # both
 ```
@@ -270,7 +301,7 @@ shodh-redb = { version = "0.4", features = ["compression_lz4"] }
 - Adds CPU on every value insert and read; not always a win
 - Smaller default dependency tree, faster compile, smaller attack surface
 
-Compression operates at the value level: each value is compressed *before* entering the B-tree, with a self-describing 5-byte envelope (1-byte flags + 4-byte original size). Values that don't shrink are stored raw with zero envelope overhead. The chosen algorithm is recorded in the database header and validated on open -- a database written with `compression_zstd` will refuse to open without that feature.
+Compression operates at the value level: each value is compressed *before* entering the B-tree. A compressed value carries a self-describing 5-byte envelope (1-byte flags + 4-byte original size). A value that does not shrink -- or that falls below the 64-byte minimum compression size -- is stored raw behind a 1-byte flags byte of `0x00`. When compression is enabled, every non-empty value carries that flags byte; it is what lets a reader distinguish the two cases without ambiguity, so it is stripped on read rather than being absent. The chosen algorithm is recorded in the database header and validated on open -- a database written with `compression_zstd` will refuse to open without that feature.
 
 ---
 
@@ -281,9 +312,11 @@ Compression operates at the value level: each value is compressed *before* enter
 | `std` | Yes | File backends, group commit, TTL, SIMD dispatch |
 | `logging` | No | `log` crate integration |
 | `cache_metrics` | No | Cache hit/miss counters |
+| `metrics` | No | Database-wide metrics (transaction counts, write amplification); implies `cache_metrics` |
 | `compression_lz4` | No | LZ4 value compression (see [Compression](#compression)) |
 | `compression_zstd` | No | Zstandard value compression (see [Compression](#compression)) |
 | `compression` | No | Enable both LZ4 and zstd |
+| `embedded-storage` | No | Run on any NOR flash with an `embedded-storage` driver |
 
 ---
 

@@ -16,7 +16,7 @@
 
 - **Manual compaction**: There is no background auto-compaction. Call `compact()` or `start_compaction()` explicitly. Compaction requires exclusive access (no active readers, no persistent savepoints).
 
-- **File size growth**: Deleted data is not reclaimed until compaction. Write-heavy workloads will grow the file monotonically until `compact()` is called.
+- **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller when `compact()` is called.
 
 ## TTL
 
@@ -42,7 +42,7 @@
 
 - **Spin-lock with timeout**: The `no_std` build uses a spin-lock with a configurable timeout instead of OS mutexes. Under high contention this can busy-wait.
 
-- **No file I/O**: The `no_std` build requires a user-provided `StorageBackend` implementation. There is no built-in file backend.
+- **No file I/O**: There is no file backend without `std`. Use `FlashBackend` for raw flash, or implement `StorageBackend`.
 
 - **No TTL**: System clock is unavailable.
 

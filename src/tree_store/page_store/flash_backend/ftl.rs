@@ -1,7 +1,5 @@
 use crate::compat::RwLock;
 use crate::error::BackendError;
-#[cfg(not(feature = "std"))]
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -9,9 +7,19 @@ use super::bad_block::BadBlockTable;
 use super::hardware::{FlashGeometry, FlashHardware};
 use super::journal::FtlJournal;
 use super::wear_leveling::EraseCountTable;
+use super::{invalid_data, invalid_input, other_error};
 
 /// Sentinel value indicating an unmapped logical block.
 const UNMAPPED: u32 = 0xFFFF_FFFF;
+
+/// Set in the block map length field when the map is stored as
+/// physical-to-logical. Versions that only know the logical-to-physical layout
+/// see an impossible length and refuse the device rather than format it.
+const REVERSE_MAP_FLAG: u32 = 1 << 31;
+
+/// How many blocks to try before reporting an erase or program failure. Two
+/// failures in a row point at the device or its bus, not at a worn block.
+const PROGRAM_ATTEMPTS: u32 = 2;
 
 /// Trigger static wear leveling check every 256 erase operations.
 ///
@@ -20,7 +28,7 @@ const UNMAPPED: u32 = 0xFFFF_FFFF;
 /// small-to-medium flash geometries (<=4 GiB).
 const STATIC_WL_INTERVAL: u32 = 256;
 
-/// Swap hot/cold blocks when the max-min erase count delta exceeds 100 cycles.
+/// Move cold data when its block is 100 erase cycles behind the free blocks.
 ///
 /// Prevents erase concentration on heavily-used blocks while avoiding
 /// unnecessary block moves for small variations. Typical NAND endurance is
@@ -29,82 +37,51 @@ const STATIC_WL_INTERVAL: u32 = 256;
 const STATIC_WL_THRESHOLD: u32 = 100;
 
 /// Logical-to-physical block mapping table.
+///
+/// Every usable physical block is in exactly one of three places: mapped (in
+/// `forward` and `reverse`), free, or quarantined.
 struct BlockMap {
-    /// `forward[logical] = physical`. `UNMAPPED` if not allocated.
+    /// `forward[logical] = physical`. `UNMAPPED`, or past the end, if not allocated.
     forward: Vec<u32>,
-    /// `reverse[physical] = logical`. `UNMAPPED` if free.
+    /// `reverse[physical] = logical`. `UNMAPPED` if not mapped.
     reverse: Vec<u32>,
-    /// Physical blocks not assigned to any logical block.
+    /// Physical blocks that can be erased and reused.
     free_list: Vec<u32>,
+    /// Blocks no longer mapped in memory, but which the journal on flash still
+    /// refers to. Erasing one before the next journal commit would destroy the
+    /// state that a power loss falls back to.
+    quarantine: Vec<u32>,
 }
 
 impl BlockMap {
-    fn new(logical_blocks: u32, physical_blocks: u32) -> Self {
-        Self {
-            forward: vec![UNMAPPED; logical_blocks as usize],
-            reverse: vec![UNMAPPED; physical_blocks as usize],
+    /// Build the table from `reverse`. Fails if two physical blocks claim the
+    /// same logical block, or one lies outside the first `logical_blocks`.
+    fn from_reverse(
+        reverse: Vec<u32>,
+        logical_blocks: u32,
+        is_bad: impl Fn(u32) -> bool,
+    ) -> core::result::Result<Self, BackendError> {
+        let mut map = Self {
+            forward: Vec::new(),
+            reverse,
             free_list: Vec::new(),
-        }
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    fn from_bytes(data: &[u8], physical_blocks: u32) -> core::result::Result<Self, &'static str> {
-        if data.len() % 4 != 0 {
-            return Err("block map length not a multiple of 4");
-        }
-        let logical_count = data.len() / 4;
-        let mut forward = Vec::with_capacity(logical_count);
-        for i in 0..logical_count {
-            let off = i * 4;
-            forward.push(u32::from_le_bytes([
-                data[off],
-                data[off + 1],
-                data[off + 2],
-                data[off + 3],
-            ]));
-        }
-
-        // Rebuild reverse map and free list, detecting duplicates
-        let mut reverse = vec![UNMAPPED; physical_blocks as usize];
-        for (logical, &physical) in forward.iter().enumerate() {
-            if physical == UNMAPPED {
+            quarantine: Vec::new(),
+        };
+        for (physical, index) in (0u32..).zip(0..map.reverse.len()) {
+            let logical = map.reverse[index];
+            if logical == UNMAPPED {
+                if !is_bad(physical) {
+                    map.free_list.push(physical);
+                }
                 continue;
             }
-            if (physical as usize) >= reverse.len() {
-                return Err("physical block index out of range");
+            if logical >= logical_blocks || map.get(logical).is_some() {
+                return Err(corrupted_metadata());
             }
-            if reverse[physical as usize] != UNMAPPED {
-                return Err("duplicate physical block mapping");
-            }
-            reverse[physical as usize] = logical as u32;
+            map.reserve_logical(logical)?;
+            map.forward[logical as usize] = physical;
         }
-
-        let mut free_list = Vec::new();
-        for phys in 0..physical_blocks {
-            if reverse[phys as usize] == UNMAPPED {
-                free_list.push(phys);
-            }
-        }
-
-        // Integrity check: mapped + free == total physical blocks
-        let mapped = reverse.iter().filter(|&&r| r != UNMAPPED).count() as u32;
-        if mapped + free_list.len() as u32 != physical_blocks {
-            return Err("block map integrity check failed: mapped + free != total");
-        }
-
-        Ok(Self {
-            forward,
-            reverse,
-            free_list,
-        })
-    }
-
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.forward.len() * 4);
-        for &p in &self.forward {
-            out.extend_from_slice(&p.to_le_bytes());
-        }
-        out
+        Ok(map)
     }
 
     #[inline]
@@ -114,43 +91,43 @@ impl BlockMap {
             .and_then(|&p| if p == UNMAPPED { None } else { Some(p) })
     }
 
+    /// Make room for `logical_block` in the forward table.
+    fn reserve_logical(&mut self, logical_block: u32) -> core::result::Result<(), BackendError> {
+        let needed = logical_block as usize + 1;
+        if needed > self.forward.len() {
+            self.forward
+                .try_reserve(needed - self.forward.len())
+                .map_err(|_| other_error("out of memory growing the flash block map"))?;
+            self.forward.resize(needed, UNMAPPED);
+        }
+        Ok(())
+    }
+
+    /// Point `logical_block` at `physical_block` and quarantine the block it
+    /// used before. The caller has reserved `logical_block` and taken
+    /// `physical_block` off the free list.
     fn assign(&mut self, logical_block: u32, physical_block: u32) {
-        if let Some(old_phys) = self.forward.get(logical_block as usize).copied()
-            && old_phys != UNMAPPED
-            && let Some(r) = self.reverse.get_mut(old_phys as usize)
-        {
-            *r = UNMAPPED;
-        }
-
-        if let Some(f) = self.forward.get_mut(logical_block as usize) {
-            *f = physical_block;
-        }
-        if let Some(r) = self.reverse.get_mut(physical_block as usize) {
-            *r = logical_block;
-        }
-
-        // NOTE: No free_list removal here. Callers (allocate_block,
-        // try_static_wear_level) already manage free_list membership before
-        // calling assign(), so an O(n) scan here would be redundant.
+        self.release(logical_block);
+        self.forward[logical_block as usize] = physical_block;
+        self.reverse[physical_block as usize] = logical_block;
     }
 
     fn release(&mut self, logical_block: u32) {
-        if let Some(&physical) = self.forward.get(logical_block as usize)
-            && physical != UNMAPPED
-        {
-            if let Some(r) = self.reverse.get_mut(physical as usize) {
-                *r = UNMAPPED;
-            }
-            self.free_list.push(physical);
-        }
-        if let Some(f) = self.forward.get_mut(logical_block as usize) {
-            *f = UNMAPPED;
+        if let Some(physical) = self.get(logical_block) {
+            self.forward[logical_block as usize] = UNMAPPED;
+            self.reverse[physical as usize] = UNMAPPED;
+            self.quarantine.push(physical);
         }
     }
 
-    fn free_blocks(&self) -> &[u32] {
-        &self.free_list
+    /// Blocks that hold no current data, including those awaiting a journal commit.
+    fn unmapped_blocks(&self) -> usize {
+        self.free_list.len() + self.quarantine.len()
     }
+}
+
+fn corrupted_metadata() -> BackendError {
+    invalid_data("corrupted FTL metadata")
 }
 
 /// Internal mutable state of the FTL, protected by a `RwLock`.
@@ -165,6 +142,8 @@ struct FtlState<H: FlashHardware> {
     logical_len: u64,
     /// First physical block index used for data (after reserved region).
     data_region_start: u32,
+    /// Whether anything changed since the journal was last committed.
+    dirty: bool,
     /// Erase operations since last static wear-level check.
     ops_since_static_wl: u32,
     /// Configurable wear-leveling threshold (default: `STATIC_WL_THRESHOLD`).
@@ -175,43 +154,35 @@ struct FtlState<H: FlashHardware> {
 
 /// Flash Translation Layer providing logical-to-physical block mapping, wear
 /// leveling, bad block management, and power-loss-safe metadata journaling.
+///
+/// Writes and length changes take effect on flash together, at the next
+/// [`sync`](Self::sync). Until then a power loss returns to the state of the
+/// last sync, because the blocks that state uses are never erased before a new
+/// journal entry has replaced it.
 pub(super) struct FlashTranslationLayer<H: FlashHardware> {
     state: RwLock<FtlState<H>>,
 }
 
-#[allow(clippy::cast_possible_truncation)]
 impl<H: FlashHardware> FlashTranslationLayer<H> {
     /// Validate that flash geometry has no zero-valued fields that would cause
     /// division-by-zero or infinite loops.
     fn validate_geometry(geo: &FlashGeometry) -> core::result::Result<(), BackendError> {
-        let err = |msg: &str| -> BackendError {
-            #[cfg(feature = "std")]
-            {
-                BackendError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    alloc::format!("invalid flash geometry: {msg}"),
-                ))
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                BackendError::Message(alloc::format!("invalid flash geometry: {msg}"))
-            }
-        };
-
         if geo.write_page_size == 0 || geo.erase_block_size == 0 || geo.total_blocks == 0 {
-            return Err(err("zero-valued field"));
+            return Err(invalid_input("invalid flash geometry: zero-valued field"));
         }
         if !geo.erase_block_size.is_power_of_two() {
-            return Err(err("erase_block_size must be a power of two"));
+            return Err(invalid_input(
+                "invalid flash geometry: erase_block_size must be a power of two",
+            ));
         }
         if geo.erase_block_size % geo.write_page_size != 0 {
-            return Err(err(
-                "erase_block_size must be a multiple of write_page_size",
+            return Err(invalid_input(
+                "invalid flash geometry: erase_block_size must be a multiple of write_page_size",
             ));
         }
         if geo.logical_block_count() == 0 {
-            return Err(err(
-                "total_blocks too small for reserved + COW headroom + data",
+            return Err(invalid_input(
+                "invalid flash geometry: total_blocks too small for reserved + COW headroom + data",
             ));
         }
         Ok(())
@@ -219,128 +190,123 @@ impl<H: FlashHardware> FlashTranslationLayer<H> {
 
     /// Mount an existing FTL from flash, recovering state from the journal.
     ///
-    /// If no valid journal is found, formats the device fresh.
+    /// A device without a valid journal is formatted only if it is blank, or
+    /// holds nothing but a first format that was cut short.
     pub fn mount(hw: H) -> core::result::Result<Self, BackendError> {
         let geo = hw.geometry();
         Self::validate_geometry(&geo)?;
-        let reserved = geo.reserved_blocks();
-        let journal_blocks_per_slot = (reserved.saturating_sub(2)) / 2;
+        let (journal, payload) = FtlJournal::mount(&hw, 0, geo.journal_blocks_per_slot())?;
 
-        if journal_blocks_per_slot == 0 || geo.total_blocks <= reserved {
-            return Self::format(hw);
-        }
-
-        let slot_a_start = 0u32;
-
-        let (journal, payload) = FtlJournal::mount(&hw, slot_a_start, journal_blocks_per_slot)?;
-
-        let data_region_start = reserved;
-        let data_physical_blocks = geo.total_blocks - data_region_start;
-
-        match payload {
-            Some(data) => {
-                let (block_map, erase_counts, bad_blocks, logical_len) =
-                    Self::deserialize_metadata(&data, data_physical_blocks, geo.total_blocks)?;
-
-                Ok(Self {
-                    state: RwLock::new(FtlState {
-                        hw,
-                        geometry: geo,
-                        block_map,
-                        erase_counts,
-                        bad_blocks,
-                        journal,
-                        logical_len,
-                        data_region_start,
-                        ops_since_static_wl: 0,
-                        wl_threshold: STATIC_WL_THRESHOLD,
-                        wl_interval: STATIC_WL_INTERVAL,
-                    }),
-                })
-            }
-            None => Self::format_with_journal(hw, geo, journal, reserved),
-        }
+        let mut state = if let Some(data) = payload {
+            Self::deserialize_state(hw, geo, journal, &data)?
+        } else {
+            let mut state = Self::empty_state(hw, geo, journal)?;
+            let metadata = Self::serialize_metadata(&state)?;
+            let first_entry = FtlJournal::first_entry(&metadata);
+            let erase = !Self::check_unformatted(&state, &first_entry)?;
+            state.journal.commit(&state.hw, &metadata, erase)?;
+            state
+        };
+        state.dirty = false;
+        Ok(Self {
+            state: RwLock::new(state),
+        })
     }
 
     /// Format the flash device, erasing FTL metadata and creating a fresh mapping.
     pub fn format(hw: H) -> core::result::Result<Self, BackendError> {
         let geo = hw.geometry();
         Self::validate_geometry(&geo)?;
-        let reserved = geo.reserved_blocks();
-        let journal_blocks_per_slot = (reserved.saturating_sub(2)) / 2;
-
-        if journal_blocks_per_slot == 0 {
-            #[cfg(feature = "std")]
-            return Err(BackendError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "flash device too small for FTL",
-            )));
-            #[cfg(not(feature = "std"))]
-            return Err(BackendError::Message(String::from(
-                "flash device too small for FTL",
-            )));
+        let blocks_per_slot = geo.journal_blocks_per_slot();
+        for block in 0..blocks_per_slot * 2 {
+            hw.erase_block(block)?;
         }
-
-        // Erase journal slots
-        for i in 0..(journal_blocks_per_slot * 2) {
-            hw.erase_block(i)?;
+        let (journal, _) = FtlJournal::mount(&hw, 0, blocks_per_slot)?;
+        let mut state = Self::empty_state(hw, geo, journal)?;
+        for block in 0..blocks_per_slot * 2 {
+            state.erase_counts.increment(block);
         }
-
-        let slot_a_start = 0u32;
-        let (journal, _) = FtlJournal::mount(&hw, slot_a_start, journal_blocks_per_slot)?;
-
-        Self::format_with_journal(hw, geo, journal, reserved)
+        let metadata = Self::serialize_metadata(&state)?;
+        state.journal.commit(&state.hw, &metadata, false)?;
+        Ok(Self {
+            state: RwLock::new(state),
+        })
     }
 
-    fn format_with_journal(
+    /// The state of a device that holds no data yet.
+    fn empty_state(
         hw: H,
         geo: FlashGeometry,
         journal: FtlJournal,
-        reserved: u32,
-    ) -> core::result::Result<Self, BackendError> {
-        let data_region_start = reserved;
-        let data_physical_blocks = geo.total_blocks - data_region_start;
-
+    ) -> core::result::Result<FtlState<H>, BackendError> {
+        let data_region_start = geo.reserved_blocks();
+        let data_blocks = (geo.total_blocks - data_region_start) as usize;
         let bad_blocks = BadBlockTable::scan(&hw)?;
-
-        // Build free list from data region, excluding bad blocks
-        let logical_block_count = geo.logical_block_count();
-        let mut block_map = BlockMap::new(logical_block_count, data_physical_blocks);
-        for phys in 0..data_physical_blocks {
-            let global_phys = data_region_start + phys;
-            if !bad_blocks.is_bad(global_phys) {
-                block_map.free_list.push(phys);
-            }
-        }
-
-        let erase_counts = EraseCountTable::new(geo.total_blocks);
-
-        let mut state = FtlState {
+        let block_map = BlockMap::from_reverse(vec![UNMAPPED; data_blocks], 0, |block| {
+            bad_blocks.is_bad(data_region_start + block)
+        })?;
+        Ok(FtlState {
             hw,
             geometry: geo,
             block_map,
-            erase_counts,
+            erase_counts: EraseCountTable::new(geo.total_blocks),
             bad_blocks,
             journal,
             logical_len: 0,
             data_region_start,
+            dirty: false,
             ops_since_static_wl: 0,
             wl_threshold: STATIC_WL_THRESHOLD,
             wl_interval: STATIC_WL_INTERVAL,
-        };
-
-        // Persist initial metadata
-        let metadata = Self::serialize_metadata_inner(&state);
-        let FtlState {
-            ref hw,
-            ref mut journal,
-            ..
-        } = state;
-        journal.commit(hw, &metadata)?;
-
-        Ok(Self {
-            state: RwLock::new(state),
         })
+    }
+
+    /// Check that a device without a valid journal holds nothing worth keeping.
+    ///
+    /// Formatting is the first thing ever written to a blank device, and its
+    /// journal entry is known in advance. Programming only clears bits, so an
+    /// interrupted attempt still has every bit set that the finished entry has.
+    /// Anything else on the device was put there by somebody.
+    ///
+    /// Returns whether the slot the format writes to is still erased.
+    fn check_unformatted(
+        state: &FtlState<H>,
+        first_entry: &[u8],
+    ) -> core::result::Result<bool, BackendError> {
+        let ebs = state.geometry.erase_block_size as usize;
+        let slot = state.journal.next_slot();
+        let mut buf = vec![0u8; ebs];
+        let mut slot_erased = true;
+        for block in 0..state.geometry.total_blocks {
+            let in_slot = slot.contains(&block);
+            if !in_slot && state.bad_blocks.is_bad(block) {
+                // Factory-marked blocks are not required to read as erased.
+                continue;
+            }
+            state.hw.read(
+                u64::from(block) * u64::from(state.geometry.erase_block_size),
+                &mut buf,
+            )?;
+            let erased = buf.iter().all(|&b| b == 0xFF);
+            if erased {
+                continue;
+            }
+            let interrupted_format = in_slot && {
+                let written = (block - slot.start) as usize * ebs;
+                let expected = first_entry.iter().skip(written);
+                buf.iter()
+                    .zip(expected.copied().chain(core::iter::repeat(0xFF)))
+                    .all(|(&actual, expected)| actual & expected == expected)
+            };
+            if !interrupted_format {
+                return Err(invalid_data(
+                    "flash device is not blank and has no readable FTL journal; \
+                     erase it with FlashBackend::format to use it",
+                ));
+            }
+            slot_erased = false;
+        }
+        Ok(slot_erased)
     }
 
     /// Read `buf.len()` bytes starting at logical offset.
@@ -349,36 +315,23 @@ impl<H: FlashHardware> FlashTranslationLayer<H> {
     /// Only writes acquire the exclusive write lock.
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), BackendError> {
         let state = self.state.read();
-        let ebs = u64::from(state.geometry.erase_block_size);
-        debug_assert!(ebs > 0, "erase_block_size validated at construction");
+        let ebs = state.geometry.erase_block_size as usize;
 
-        let mut remaining = buf.len();
-        let mut buf_offset = 0usize;
         let mut current_offset = offset;
-
-        while remaining > 0 {
-            let logical_block = u32::try_from(current_offset / ebs).unwrap_or(u32::MAX);
-            let offset_in_block = (current_offset % ebs) as usize;
-            let chunk_len = remaining.min(ebs as usize - offset_in_block);
-
-            match state.block_map.get(logical_block) {
-                Some(phys_block) => {
-                    let phys_offset = (u64::from(state.data_region_start) + u64::from(phys_block))
-                        * ebs
-                        + offset_in_block as u64;
-                    state
-                        .hw
-                        .read(phys_offset, &mut buf[buf_offset..buf_offset + chunk_len])?;
-                }
-                None => {
-                    // Unmapped logical block reads as zeros
-                    buf[buf_offset..buf_offset + chunk_len].fill(0);
-                }
+        let mut remaining = buf;
+        while !remaining.is_empty() {
+            let (logical_block, offset_in_block) = state.locate(current_offset);
+            let chunk_len = remaining.len().min(ebs - offset_in_block);
+            let (chunk, rest) = remaining.split_at_mut(chunk_len);
+            match logical_block.and_then(|block| state.block_map.get(block)) {
+                Some(physical) => state
+                    .hw
+                    .read(state.data_offset(physical) + offset_in_block as u64, chunk)?,
+                // Unmapped logical block reads as zeros
+                None => chunk.fill(0),
             }
-
-            buf_offset += chunk_len;
             current_offset += chunk_len as u64;
-            remaining -= chunk_len;
+            remaining = rest;
         }
 
         Ok(())
@@ -386,214 +339,88 @@ impl<H: FlashHardware> FlashTranslationLayer<H> {
 
     /// Write `data` starting at logical offset.
     ///
-    /// Uses copy-on-write: for each affected logical block, reads old data into
-    /// a buffer, overlays the new data, allocates a fresh physical block, writes
-    /// the combined data, and releases the old block.
+    /// Uses copy-on-write: each affected logical block is combined with the new
+    /// data and written to a fresh physical block. The result is durable after
+    /// the next [`sync`](Self::sync).
     pub fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendError> {
         let mut state = self.state.write();
-        let ebs = state.geometry.erase_block_size;
-        let ebs_u64 = u64::from(ebs);
-        let wps = state.geometry.write_page_size as usize;
-        debug_assert!(ebs > 0 && wps > 0, "geometry validated at construction");
-
-        let mut remaining = data.len();
-        let mut data_offset = 0usize;
-        let mut current_offset = offset;
-
-        // Collect old physical blocks to defer freeing until after the entire
-        // write loop completes. This prevents a block freed in iteration N from
-        // being reallocated as new_phys in iteration N+1 (double-free risk).
-        let mut deferred_free: Vec<u32> = Vec::new();
-
-        while remaining > 0 {
-            let logical_block = u32::try_from(current_offset / ebs_u64).unwrap_or(u32::MAX);
-            let offset_in_block = (current_offset % ebs_u64) as usize;
-            let chunk_len = remaining.min(ebs as usize - offset_in_block);
-
-            // Prepare the full block buffer
-            let mut block_buf = vec![0u8; ebs as usize];
-
-            let old_phys = state.block_map.get(logical_block);
-
-            // Read existing data if block is mapped
-            if let Some(phys_block) = old_phys {
-                let phys_offset =
-                    (u64::from(state.data_region_start) + u64::from(phys_block)) * ebs_u64;
-                state.hw.read(phys_offset, &mut block_buf)?;
-            }
-
-            // Overlay new data
-            block_buf[offset_in_block..offset_in_block + chunk_len]
-                .copy_from_slice(&data[data_offset..data_offset + chunk_len]);
-
-            // Allocate fresh physical block (lowest erase count)
-            let new_phys = Self::allocate_block(&mut state)?;
-
-            // Erase and write the new block, retrying with a fresh block if the
-            // hardware reports a failure (runtime bad-block detection for NAND).
-            let global_new = u64::from(state.data_region_start) + u64::from(new_phys);
-            let global_new_u32 = u32::try_from(global_new).map_err(|_| {
-                #[cfg(feature = "std")]
-                {
-                    BackendError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "block index exceeds u32 range",
-                    ))
-                }
-                #[cfg(not(feature = "std"))]
-                {
-                    BackendError::Message(String::from("block index exceeds u32 range"))
-                }
-            })?;
-
-            if let Err(erase_err) = state.hw.erase_block(global_new_u32) {
-                // Mark the block as bad in both the software table and hardware.
-                state.bad_blocks.mark_bad(global_new_u32);
-                let _ = state.hw.mark_bad_block(global_new_u32);
-                // Do NOT return block to free list -- it is now permanently bad.
-                // Allocate a replacement and retry from the erase step.
-                let replacement = Self::allocate_block(&mut state)?;
-                let repl_global = u64::from(state.data_region_start) + u64::from(replacement);
-                let repl_global_u32 = u32::try_from(repl_global).map_err(|_| {
-                    #[cfg(feature = "std")]
-                    {
-                        BackendError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "block index exceeds u32 range",
-                        ))
-                    }
-                    #[cfg(not(feature = "std"))]
-                    {
-                        BackendError::Message(String::from("block index exceeds u32 range"))
-                    }
-                })?;
-                // If the replacement also fails, propagate the error -- two
-                // consecutive bad blocks likely indicates a hardware problem.
-                if state.hw.erase_block(repl_global_u32).is_err() {
-                    state.bad_blocks.mark_bad(repl_global_u32);
-                    let _ = state.hw.mark_bad_block(repl_global_u32);
-                    return Err(erase_err);
-                }
-                state.erase_counts.increment(repl_global_u32);
-                state.ops_since_static_wl += 1;
-                Self::write_block_pages(&state, repl_global, &block_buf, wps, ebs as usize)?;
-                state.block_map.assign(logical_block, replacement);
-                if let Some(old) = old_phys {
-                    deferred_free.push(old);
-                }
-            } else {
-                state.erase_counts.increment(global_new_u32);
-                state.ops_since_static_wl += 1;
-
-                // Write the full block in write-page-sized chunks. On write
-                // failure, mark the block bad and retry with a replacement.
-                if let Err(write_err) =
-                    Self::write_block_pages(&state, global_new, &block_buf, wps, ebs as usize)
-                {
-                    state.bad_blocks.mark_bad(global_new_u32);
-                    let _ = state.hw.mark_bad_block(global_new_u32);
-                    let replacement = Self::allocate_block(&mut state)?;
-                    let repl_global = u64::from(state.data_region_start) + u64::from(replacement);
-                    let repl_global_u32 = u32::try_from(repl_global).map_err(|_| {
-                        #[cfg(feature = "std")]
-                        {
-                            BackendError::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "block index exceeds u32 range",
-                            ))
-                        }
-                        #[cfg(not(feature = "std"))]
-                        {
-                            BackendError::Message(String::from("block index exceeds u32 range"))
-                        }
-                    })?;
-                    state.hw.erase_block(repl_global_u32)?;
-                    state.erase_counts.increment(repl_global_u32);
-                    if Self::write_block_pages(&state, repl_global, &block_buf, wps, ebs as usize)
-                        .is_err()
-                    {
-                        state.bad_blocks.mark_bad(repl_global_u32);
-                        let _ = state.hw.mark_bad_block(repl_global_u32);
-                        return Err(write_err);
-                    }
-                    state.block_map.assign(logical_block, replacement);
-                    if let Some(old) = old_phys {
-                        deferred_free.push(old);
-                    }
-                } else {
-                    // Successful erase + write: update mapping normally.
-                    state.block_map.assign(logical_block, new_phys);
-                    if let Some(old) = old_phys {
-                        deferred_free.push(old);
-                    }
-                }
-            }
-
-            // Check for static wear leveling
-            if state.ops_since_static_wl >= state.wl_interval {
-                Self::try_static_wear_level(&mut state)?;
-                state.ops_since_static_wl = 0;
-            }
-
-            data_offset += chunk_len;
-            current_offset += chunk_len as u64;
-            remaining -= chunk_len;
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > state.logical_len)
+        {
+            return Err(invalid_input("write past the end of the storage"));
         }
 
-        // Return all old physical blocks to the free list now that no iteration
-        // can accidentally reallocate them.
-        state.block_map.free_list.extend(deferred_free);
+        let ebs = state.geometry.erase_block_size as usize;
+        let mut block_buf = vec![0u8; ebs];
+        let mut current_offset = offset;
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let (logical_block, offset_in_block) = state.locate(current_offset);
+            let logical_block =
+                logical_block.ok_or_else(|| invalid_input("flash offset out of range"))?;
+            let chunk_len = remaining.len().min(ebs - offset_in_block);
+            let (chunk, rest) = remaining.split_at(chunk_len);
 
-        // Persist the updated block map to the journal so the mapping survives
-        // power loss. Without this, a crash after write() but before sync()
-        // would lose the logical-to-physical mapping changes.
-        let metadata = Self::serialize_metadata_inner(&state);
-        let FtlState {
-            ref hw,
-            ref mut journal,
-            ..
-        } = *state;
-        journal.commit(hw, &metadata)?;
+            match state.block_map.get(logical_block) {
+                Some(_) if chunk_len == ebs => {}
+                Some(physical) => {
+                    let physical_offset = state.data_offset(physical);
+                    state.hw.read(physical_offset, &mut block_buf)?;
+                }
+                None => block_buf.fill(0),
+            }
+            block_buf[offset_in_block..offset_in_block + chunk_len].copy_from_slice(chunk);
+            state.replace_block(logical_block, &block_buf)?;
 
+            current_offset += chunk_len as u64;
+            remaining = rest;
+        }
         Ok(())
     }
 
-    /// Set the logical length of the storage.
+    /// Set the logical length of the storage. Durable after the next [`sync`](Self::sync).
     pub fn set_len(&self, len: u64) -> core::result::Result<(), BackendError> {
         let mut state = self.state.write();
         let ebs = u64::from(state.geometry.erase_block_size);
-        debug_assert!(ebs > 0, "erase_block_size validated at construction");
-        let old_blocks = u32::try_from(state.logical_len.div_ceil(ebs)).unwrap_or(u32::MAX);
-        let new_blocks = u32::try_from(len.div_ceil(ebs)).unwrap_or(u32::MAX);
-
-        // If shrinking, release blocks beyond the new length
-        if new_blocks < old_blocks {
-            for logical in new_blocks..old_blocks {
-                state.block_map.release(logical);
-            }
+        let blocks = u32::try_from(len.div_ceil(ebs))
+            .ok()
+            .filter(|&blocks| blocks != UNMAPPED)
+            .ok_or_else(|| invalid_input("storage length exceeds the flash block index range"))?;
+        if len == state.logical_len {
+            return Ok(());
         }
 
-        // Extend the forward map if needed
-        if new_blocks as usize > state.block_map.forward.len() {
-            state
-                .block_map
-                .forward
-                .resize(new_blocks as usize, UNMAPPED);
+        if len < state.logical_len {
+            // The rest of a partly truncated block must read as zeros if the
+            // storage grows over it again.
+            let (last_block, kept) = state.locate(len);
+            if kept != 0
+                && let Some(last_block) = last_block
+                && let Some(physical) = state.block_map.get(last_block)
+            {
+                let mut block_buf = vec![0u8; state.geometry.erase_block_size as usize];
+                let physical_offset = state.data_offset(physical);
+                state.hw.read(physical_offset, &mut block_buf)?;
+                if block_buf[kept..].iter().any(|&b| b != 0) {
+                    block_buf[kept..].fill(0);
+                    state.replace_block(last_block, &block_buf)?;
+                }
+            }
+            for logical in (blocks..).take(
+                state
+                    .block_map
+                    .forward
+                    .len()
+                    .saturating_sub(blocks as usize),
+            ) {
+                state.block_map.release(logical);
+            }
+            state.block_map.forward.truncate(blocks as usize);
         }
 
         state.logical_len = len;
-
-        // Persist the updated block map and logical length to the journal so
-        // the truncation survives power loss. Without this, a crash after
-        // set_len() would restore the old mapping on mount.
-        let metadata = Self::serialize_metadata_inner(&state);
-        let FtlState {
-            ref hw,
-            ref mut journal,
-            ..
-        } = *state;
-        journal.commit(hw, &metadata)?;
-
+        state.dirty = true;
         Ok(())
     }
 
@@ -602,17 +429,24 @@ impl<H: FlashHardware> FlashTranslationLayer<H> {
         Ok(self.state.read().logical_len)
     }
 
-    /// Flush: persist current FTL metadata to journal and sync hardware.
+    /// The longest storage of which every block can be written.
+    ///
+    /// Besides the blocks that copy-on-write needs, one in 50 is set aside, so
+    /// that a few of them can go bad before a full storage is affected.
+    pub fn capacity(&self) -> u64 {
+        let state = self.state.read();
+        let bad = state.erase_counts.len() - state.bad_blocks.usable_block_count();
+        let blocks = state
+            .geometry
+            .logical_block_count()
+            .saturating_sub(bad)
+            .saturating_sub(state.geometry.total_blocks / 50);
+        u64::from(blocks) * u64::from(state.geometry.erase_block_size)
+    }
+
+    /// Make every write and length change so far durable.
     pub fn sync(&self) -> core::result::Result<(), BackendError> {
-        let mut state = self.state.write();
-        let metadata = Self::serialize_metadata_inner(&state);
-        let FtlState {
-            ref hw,
-            ref mut journal,
-            ..
-        } = *state;
-        journal.commit(hw, &metadata)?;
-        hw.sync()
+        self.state.write().commit_journal()
     }
 
     pub fn set_wl_threshold(&self, threshold: u32) {
@@ -643,340 +477,457 @@ impl<H: FlashHardware> FlashTranslationLayer<H> {
         self.sync()
     }
 
-    /// Write an entire block buffer to flash in write-page-sized chunks.
+    /// Serialize all FTL metadata into a single byte buffer for journal persistence.
     ///
-    /// `global_block` is the global (not data-region-relative) block index,
-    /// expressed as u64 to avoid overflow during address arithmetic.
-    fn write_block_pages(
-        state: &FtlState<H>,
-        global_block: u64,
-        block_buf: &[u8],
-        wps: usize,
-        ebs: usize,
+    /// The map is stored by physical block, so its size depends on the device
+    /// and not on the length of the storage. A map by logical block outgrows
+    /// the journal slot once the storage is longer than the device, which is
+    /// legitimate because blocks that were never written take no space.
+    fn serialize_metadata(state: &FtlState<H>) -> core::result::Result<Vec<u8>, BackendError> {
+        let map_len = state.block_map.reverse.len() * 4;
+        let map_len_field = u32::try_from(map_len)
+            .ok()
+            .filter(|len| len & REVERSE_MAP_FLAG == 0)
+            .ok_or_else(|| invalid_input("flash device has too many blocks"))?;
+        let erase_bytes = state.erase_counts.to_bytes();
+        let bbt_bytes = state.bad_blocks.to_bytes();
+        let section_len = |bytes: &[u8]| {
+            u32::try_from(bytes.len())
+                .map(u32::to_le_bytes)
+                .map_err(|_| invalid_input("flash device has too many blocks"))
+        };
+
+        let total = 8 + 4 + map_len + 4 + erase_bytes.len() + 4 + bbt_bytes.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&state.logical_len.to_le_bytes());
+        out.extend_from_slice(&(map_len_field | REVERSE_MAP_FLAG).to_le_bytes());
+        for logical in &state.block_map.reverse {
+            out.extend_from_slice(&logical.to_le_bytes());
+        }
+        out.extend_from_slice(&section_len(&erase_bytes)?);
+        out.extend_from_slice(&erase_bytes);
+        out.extend_from_slice(&section_len(&bbt_bytes)?);
+        out.extend_from_slice(&bbt_bytes);
+        Ok(out)
+    }
+
+    /// Rebuild the FTL state from a journal payload.
+    fn deserialize_state(
+        hw: H,
+        geo: FlashGeometry,
+        journal: FtlJournal,
+        data: &[u8],
+    ) -> core::result::Result<FtlState<H>, BackendError> {
+        let data_region_start = geo.reserved_blocks();
+        let data_blocks = (geo.total_blocks - data_region_start) as usize;
+
+        let (logical_len, rest) = data
+            .split_first_chunk::<8>()
+            .ok_or_else(corrupted_metadata)?;
+        let logical_len = u64::from_le_bytes(*logical_len);
+        let logical_blocks = u32::try_from(logical_len.div_ceil(u64::from(geo.erase_block_size)))
+            .map_err(|_| corrupted_metadata())?;
+
+        let (map_len, rest) = read_u32(rest)?;
+        let (map, rest) = split_section(rest, map_len & !REVERSE_MAP_FLAG)?;
+        if map.len() % 4 != 0 {
+            return Err(corrupted_metadata());
+        }
+        let entries = map
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let reverse = if map_len & REVERSE_MAP_FLAG != 0 {
+            entries.collect()
+        } else {
+            Self::invert_forward_map(entries, logical_blocks, data_blocks)?
+        };
+        if reverse.len() != data_blocks {
+            return Err(corrupted_metadata());
+        }
+
+        let (erase_len, rest) = read_u32(rest)?;
+        let (erase_bytes, rest) = split_section(rest, erase_len)?;
+        if erase_bytes.len() % 4 != 0 || erase_bytes.len() / 4 != geo.total_blocks as usize {
+            return Err(corrupted_metadata());
+        }
+        let (bbt_len, rest) = read_u32(rest)?;
+        let (bbt_bytes, _) = split_section(rest, bbt_len)?;
+        let bad_blocks = BadBlockTable::from_bytes(bbt_bytes, geo.total_blocks)?;
+
+        let block_map = BlockMap::from_reverse(reverse, logical_blocks, |block| {
+            bad_blocks.is_bad(data_region_start + block)
+        })?;
+        Ok(FtlState {
+            hw,
+            geometry: geo,
+            block_map,
+            erase_counts: EraseCountTable::from_bytes(erase_bytes),
+            bad_blocks,
+            journal,
+            logical_len,
+            data_region_start,
+            dirty: false,
+            ops_since_static_wl: 0,
+            wl_threshold: STATIC_WL_THRESHOLD,
+            wl_interval: STATIC_WL_INTERVAL,
+        })
+    }
+
+    /// Convert the map written by versions up to 0.6.0, which is indexed by
+    /// logical block. Those versions could map blocks past the end of the
+    /// storage. Nothing can read them, so they become free.
+    fn invert_forward_map(
+        forward: impl Iterator<Item = u32>,
+        logical_blocks: u32,
+        data_blocks: usize,
+    ) -> core::result::Result<Vec<u32>, BackendError> {
+        let mut reverse = vec![UNMAPPED; data_blocks];
+        for (logical, physical) in (0..logical_blocks).zip(forward) {
+            if physical == UNMAPPED {
+                continue;
+            }
+            match reverse.get_mut(physical as usize) {
+                Some(slot) if *slot == UNMAPPED => *slot = logical,
+                _ => return Err(corrupted_metadata()),
+            }
+        }
+        Ok(reverse)
+    }
+}
+
+fn read_u32(data: &[u8]) -> core::result::Result<(u32, &[u8]), BackendError> {
+    let (value, rest) = data
+        .split_first_chunk::<4>()
+        .ok_or_else(corrupted_metadata)?;
+    Ok((u32::from_le_bytes(*value), rest))
+}
+
+fn split_section(data: &[u8], len: u32) -> core::result::Result<(&[u8], &[u8]), BackendError> {
+    data.split_at_checked(len as usize)
+        .ok_or_else(corrupted_metadata)
+}
+
+impl<H: FlashHardware> FtlState<H> {
+    /// Split a logical offset into a block, if it is within the range of block
+    /// indices, and the offset inside that block.
+    fn locate(&self, offset: u64) -> (Option<u32>, usize) {
+        let ebs = self.geometry.erase_block_size;
+        let block = u32::try_from(offset / u64::from(ebs)).ok();
+        // The mask keeps the value below `erase_block_size`, a power of two.
+        let in_block = usize::try_from(offset & u64::from(ebs - 1)).unwrap_or(0);
+        (block, in_block)
+    }
+
+    /// Byte offset on the device of a block in the data region.
+    fn data_offset(&self, physical: u32) -> u64 {
+        (u64::from(self.data_region_start) + u64::from(physical))
+            * u64::from(self.geometry.erase_block_size)
+    }
+
+    fn erase_count(&self, physical: u32) -> u32 {
+        self.erase_counts.get(self.data_region_start + physical)
+    }
+
+    fn is_worn_out(&self, physical: u32) -> bool {
+        let max_cycles = self.geometry.max_erase_cycles;
+        max_cycles > 0 && self.erase_count(physical) >= max_cycles
+    }
+
+    /// Write the current metadata to the journal, if it changed.
+    ///
+    /// Afterwards nothing on flash refers to the quarantined blocks any more,
+    /// so they become free.
+    fn commit_journal(&mut self) -> core::result::Result<(), BackendError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        for block in self.journal.next_slot() {
+            self.erase_counts.increment(block);
+        }
+        let metadata = FlashTranslationLayer::serialize_metadata(self)?;
+        self.journal.commit(&self.hw, &metadata, true)?;
+        self.dirty = false;
+        self.block_map
+            .free_list
+            .append(&mut self.block_map.quarantine);
+        Ok(())
+    }
+
+    /// Store new contents for a logical block in a fresh physical block.
+    fn replace_block(
+        &mut self,
+        logical: u32,
+        contents: &[u8],
     ) -> core::result::Result<(), BackendError> {
-        let ebs_u64 = u64::from(state.geometry.erase_block_size);
-        let phys_base = global_block * ebs_u64;
-        let mut page_offset = 0usize;
-        while page_offset < ebs {
-            let write_len = wps.min(ebs - page_offset);
-            state.hw.write_page(
-                phys_base + page_offset as u64,
-                &block_buf[page_offset..page_offset + write_len],
-            )?;
-            page_offset += wps;
+        // Overwriting needs a spare block for a moment. If new data could use
+        // up the last ones, a full device could never be written again, not
+        // even to delete something.
+        if self.block_map.get(logical).is_none()
+            && self.block_map.unmapped_blocks() <= FlashGeometry::COW_HEADROOM_BLOCKS as usize
+        {
+            return Err(other_error("flash device full: no free blocks"));
+        }
+        self.block_map.reserve_logical(logical)?;
+
+        let physical = self.program_fresh_block(contents)?;
+        self.block_map.assign(logical, physical);
+        self.dirty = true;
+
+        if self.ops_since_static_wl >= self.wl_interval {
+            self.ops_since_static_wl = 0;
+            self.move_cold_data()?;
         }
         Ok(())
     }
 
-    /// Allocate a free physical block with the lowest erase count.
-    fn allocate_block(state: &mut FtlState<H>) -> core::result::Result<u32, BackendError> {
-        let free = state.block_map.free_blocks();
-        if free.is_empty() {
-            #[cfg(feature = "std")]
-            return Err(BackendError::Io(std::io::Error::other(
-                "flash device full: no free blocks",
-            )));
-            #[cfg(not(feature = "std"))]
-            return Err(BackendError::Message(String::from(
-                "flash device full: no free blocks",
-            )));
+    /// Write `contents` to a newly allocated block, replacing blocks that turn
+    /// out to be bad.
+    fn program_fresh_block(&mut self, contents: &[u8]) -> core::result::Result<u32, BackendError> {
+        let mut attempt = 1;
+        loop {
+            let physical = self.allocate_block()?;
+            match self.program_block(physical, contents) {
+                Ok(()) => return Ok(physical),
+                Err(err) if attempt == PROGRAM_ATTEMPTS => return Err(err),
+                Err(_) => attempt += 1,
+            }
         }
-
-        // Free list contains data-region-relative indices; translate to global
-        // physical indices for erase count lookup, then translate the winner back.
-        let drs = state.data_region_start;
-        let global_free: Vec<u32> = free.iter().map(|&b| drs + b).collect();
-        let best_global = state
-            .erase_counts
-            .pick_lowest(&global_free)
-            .unwrap_or(global_free[0]);
-
-        // Reject blocks that have exceeded the device's rated erase cycle limit.
-        let max_cycles = state.geometry.max_erase_cycles;
-        if max_cycles > 0 && state.erase_counts.get(best_global) >= max_cycles {
-            #[cfg(feature = "std")]
-            return Err(BackendError::Io(std::io::Error::other(
-                "flash device worn out: all free blocks exceed max erase cycles",
-            )));
-            #[cfg(not(feature = "std"))]
-            return Err(BackendError::Message(String::from(
-                "flash device worn out: all free blocks exceed max erase cycles",
-            )));
-        }
-
-        let best = best_global - drs;
-
-        // Remove from free list via swap_remove for O(1) instead of O(n) retain
-        if let Some(pos) = state.block_map.free_list.iter().position(|&b| b == best) {
-            state.block_map.free_list.swap_remove(pos);
-        }
-        Ok(best)
     }
 
-    /// Attempt a static wear-leveling swap: move cold (rarely-written) data off
-    /// a low-wear in-use block onto a high-wear free block, freeing the low-wear
-    /// block for future writes and distributing erase cycles evenly.
+    /// Erase and program a block that is on no list. If the hardware reports a
+    /// failure the block is marked bad, which retires it for good.
+    fn program_block(
+        &mut self,
+        physical: u32,
+        contents: &[u8],
+    ) -> core::result::Result<(), BackendError> {
+        let block = self.data_region_start + physical;
+        self.dirty = true;
+        self.erase_counts.increment(block);
+        self.ops_since_static_wl = self.ops_since_static_wl.saturating_add(1);
+
+        let mut offset = self.data_offset(physical);
+        let mut result = self.hw.erase_block(block);
+        for page in contents.chunks(self.geometry.write_page_size as usize) {
+            if result.is_err() {
+                break;
+            }
+            result = self.hw.write_page(offset, page);
+            offset += page.len() as u64;
+        }
+        if result.is_err() {
+            self.bad_blocks.mark_bad(block);
+            // The table above is what retires the block. The hardware marker is
+            // an extra that not every chip supports.
+            let _ = self.hw.mark_bad_block(block);
+        }
+        result
+    }
+
+    /// Take the least worn free block, committing the journal early if the only
+    /// candidates are still quarantined.
+    fn allocate_block(&mut self) -> core::result::Result<u32, BackendError> {
+        if let Some(physical) = self.take_least_worn() {
+            return Ok(physical);
+        }
+        if !self.block_map.quarantine.is_empty() {
+            self.commit_journal()?;
+            if let Some(physical) = self.take_least_worn() {
+                return Ok(physical);
+            }
+        }
+        Err(other_error(if self.block_map.free_list.is_empty() {
+            "flash device full: no free blocks"
+        } else {
+            "flash device worn out: all free blocks exceed max erase cycles"
+        }))
+    }
+
+    fn take_least_worn(&mut self) -> Option<u32> {
+        let (index, _) = self
+            .block_map
+            .free_list
+            .iter()
+            .enumerate()
+            .filter(|&(_, &block)| !self.is_worn_out(block))
+            .min_by_key(|&(_, &block)| self.erase_count(block))?;
+        Some(self.block_map.free_list.swap_remove(index))
+    }
+
+    /// Static wear leveling: if the least worn block in use lags far behind the
+    /// free blocks, move its data to the most worn free block.
     ///
-    /// The swap is journaled immediately so that a crash mid-swap cannot lose
-    /// the logical-to-physical mapping update.
-    fn try_static_wear_level(state: &mut FtlState<H>) -> core::result::Result<(), BackendError> {
-        let ebs = state.geometry.erase_block_size;
-        let ebs_u64 = u64::from(ebs);
-        let wps = state.geometry.write_page_size as usize;
-        debug_assert!(ebs > 0 && wps > 0, "geometry validated at construction");
-
-        let drs = state.data_region_start;
-
-        // Collect in-use physical blocks as global indices for correct erase
-        // count lookup (EraseCountTable is indexed by global physical block).
-        let in_use_global: Vec<u32> = state
+    /// Data that is never rewritten otherwise pins a fresh block forever, while
+    /// everything else wears out in the blocks that remain.
+    fn move_cold_data(&mut self) -> core::result::Result<(), BackendError> {
+        let cold = self
             .block_map
             .forward
             .iter()
-            .filter_map(|&p| if p != UNMAPPED { Some(drs + p) } else { None })
-            .collect();
-
-        let free_global: Vec<u32> = state
+            .copied()
+            .filter(|&physical| physical != UNMAPPED)
+            .min_by_key(|&physical| self.erase_count(physical));
+        let worn = self
             .block_map
-            .free_blocks()
+            .free_list
             .iter()
-            .map(|&b| drs + b)
-            .collect();
-
-        let swap =
-            state
-                .erase_counts
-                .check_static_swap(state.wl_threshold, &in_use_global, &free_global);
-
-        if swap.is_some() {
-            // check_static_swap confirmed the erase count delta exceeds the
-            // threshold. For static wear leveling we move cold data (least-worn
-            // in-use block) onto a high-wear free block, freeing the low-wear
-            // block for future hot writes and evening out erase distribution.
-            let cold_data_global = in_use_global
-                .iter()
-                .copied()
-                .min_by_key(|&b| state.erase_counts.get(b));
-            let hot_free_global = free_global
-                .iter()
-                .copied()
-                .max_by_key(|&b| state.erase_counts.get(b));
-
-            if let (Some(src_global), Some(dst_global)) = (cold_data_global, hot_free_global) {
-                // Convert back to data-region-relative indices
-                let src_rel = src_global - drs;
-                let dst_rel = dst_global - drs;
-
-                // dst_global is already u32 from the erase count table, but
-                // validate it has not overflowed during arithmetic above.
-                let dst_global_u32 = u32::try_from(u64::from(dst_global)).map_err(|_| {
-                    #[cfg(feature = "std")]
-                    {
-                        BackendError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "block index exceeds u32 range",
-                        ))
-                    }
-                    #[cfg(not(feature = "std"))]
-                    {
-                        BackendError::Message(String::from("block index exceeds u32 range"))
-                    }
-                })?;
-
-                // Read cold data from the low-wear in-use block
-                let mut buf = vec![0u8; ebs as usize];
-                state.hw.read(u64::from(src_global) * ebs_u64, &mut buf)?;
-
-                // Erase the high-wear free block and write cold data there.
-                // On erase/write failure, mark the block bad and abort the
-                // swap -- wear leveling is best-effort and will retry on the
-                // next interval.
-                if state.hw.erase_block(dst_global_u32).is_err() {
-                    state.bad_blocks.mark_bad(dst_global_u32);
-                    let _ = state.hw.mark_bad_block(dst_global_u32);
-                    // Remove from free list since this block is now bad.
-                    if let Some(pos) = state.block_map.free_list.iter().position(|&b| b == dst_rel)
-                    {
-                        state.block_map.free_list.swap_remove(pos);
-                    }
-                    return Ok(());
-                }
-                state.erase_counts.increment(dst_global_u32);
-
-                if Self::write_block_pages(state, u64::from(dst_global), &buf, wps, ebs as usize)
-                    .is_err()
-                {
-                    state.bad_blocks.mark_bad(dst_global_u32);
-                    let _ = state.hw.mark_bad_block(dst_global_u32);
-                    if let Some(pos) = state.block_map.free_list.iter().position(|&b| b == dst_rel)
-                    {
-                        state.block_map.free_list.swap_remove(pos);
-                    }
-                    return Ok(());
-                }
-
-                // Update the block map: remap logical block from src to dst.
-                // Remove dst_rel from the free list BEFORE assign, otherwise
-                // it remains free-listed while mapped to a live logical block,
-                // causing double-allocation on the next allocate_block() call.
-                if let Some(pos) = state.block_map.free_list.iter().position(|&b| b == dst_rel) {
-                    state.block_map.free_list.swap_remove(pos);
-                }
-                let logical = state
-                    .block_map
-                    .reverse
-                    .get(src_rel as usize)
-                    .copied()
-                    .filter(|&l| l != UNMAPPED);
-                if let Some(logical) = logical {
-                    state.block_map.assign(logical, dst_rel);
-                    state.block_map.free_list.push(src_rel);
-                }
-
-                // Journal-commit immediately so the mapping update survives a
-                // crash. Without this, recovery would replay the old mapping
-                // while the physical data has already moved, causing silent
-                // data corruption.
-                //
-                // If the journal commit fails, rollback the in-memory block map
-                // to match the on-disk state. Without rollback, the in-memory
-                // map would be ahead of the persistent journal, and a subsequent
-                // power loss would cause silent data corruption.
-                let metadata = Self::serialize_metadata_inner(state);
-                let FtlState {
-                    ref hw,
-                    ref mut journal,
-                    ..
-                } = *state;
-                if let Err(e) = journal.commit(hw, &metadata) {
-                    // Rollback: undo the block map changes
-                    if let Some(logical) = logical {
-                        state.block_map.assign(logical, src_rel);
-                        if let Some(pos) =
-                            state.block_map.free_list.iter().position(|&b| b == src_rel)
-                        {
-                            state.block_map.free_list.swap_remove(pos);
-                        }
-                    }
-                    state.block_map.free_list.push(dst_rel);
-                    return Err(e);
-                }
-            }
+            .copied()
+            .enumerate()
+            .filter(|&(_, physical)| !self.is_worn_out(physical))
+            .max_by_key(|&(_, physical)| self.erase_count(physical));
+        let (Some(cold), Some((worn_index, worn))) = (cold, worn) else {
+            return Ok(());
+        };
+        let lag = self
+            .erase_count(worn)
+            .saturating_sub(self.erase_count(cold));
+        if lag < self.wl_threshold {
+            return Ok(());
         }
 
+        let mut contents = vec![0u8; self.geometry.erase_block_size as usize];
+        self.hw.read(self.data_offset(cold), &mut contents)?;
+        self.block_map.free_list.swap_remove(worn_index);
+        // Leveling is best effort. A failure retires the target block and
+        // leaves the data where it was.
+        if self.program_block(worn, &contents).is_ok() {
+            let logical = self.block_map.reverse[cold as usize];
+            self.block_map.assign(logical, worn);
+        }
         Ok(())
     }
+}
 
-    /// Serialize all FTL metadata into a single byte buffer for journal persistence.
-    fn serialize_metadata_inner(state: &FtlState<H>) -> Vec<u8> {
-        let map_bytes = state.block_map.to_bytes();
-        let erase_bytes = state.erase_counts.to_bytes();
-        let bbt_bytes = state.bad_blocks.to_bytes();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::{Arc, Mutex};
 
-        let total = 8 + 4 + map_bytes.len() + 4 + erase_bytes.len() + 4 + bbt_bytes.len();
-        let mut out = Vec::with_capacity(total);
+    const EBS: u32 = 4096;
+    const BLOCKS: u32 = 32;
 
-        out.extend_from_slice(&state.logical_len.to_le_bytes());
+    #[derive(Debug, Clone)]
+    struct Ram(Arc<Mutex<Vec<u8>>>);
 
-        out.extend_from_slice(&(map_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&map_bytes);
-
-        out.extend_from_slice(&(erase_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&erase_bytes);
-
-        out.extend_from_slice(&(bbt_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&bbt_bytes);
-
-        out
+    impl Ram {
+        fn blank() -> Self {
+            Self(Arc::new(Mutex::new(vec![0xFF; (EBS * BLOCKS) as usize])))
+        }
     }
 
-    /// Deserialize FTL metadata from journal payload bytes.
-    fn deserialize_metadata(
-        data: &[u8],
-        data_physical_blocks: u32,
-        total_blocks: u32,
-    ) -> core::result::Result<(BlockMap, EraseCountTable, BadBlockTable, u64), BackendError> {
-        let err = || -> BackendError {
-            #[cfg(feature = "std")]
-            {
-                BackendError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "corrupted FTL metadata",
-                ))
+    impl FlashHardware for Ram {
+        fn read(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), BackendError> {
+            let start = usize::try_from(offset).unwrap();
+            buf.copy_from_slice(&self.0.lock()[start..start + buf.len()]);
+            Ok(())
+        }
+
+        fn write_page(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendError> {
+            let start = usize::try_from(offset).unwrap();
+            for (cell, byte) in self.0.lock()[start..].iter_mut().zip(data) {
+                *cell &= byte;
             }
-            #[cfg(not(feature = "std"))]
-            {
-                BackendError::Message(String::from("corrupted FTL metadata"))
+            Ok(())
+        }
+
+        fn erase_block(&self, block: u32) -> core::result::Result<(), BackendError> {
+            let start = (block * EBS) as usize;
+            self.0.lock()[start..start + EBS as usize].fill(0xFF);
+            Ok(())
+        }
+
+        fn is_bad_block(&self, _block: u32) -> core::result::Result<bool, BackendError> {
+            Ok(false)
+        }
+
+        fn mark_bad_block(&self, _block: u32) -> core::result::Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn geometry(&self) -> FlashGeometry {
+            FlashGeometry {
+                erase_block_size: EBS,
+                write_page_size: 256,
+                total_blocks: BLOCKS,
+                max_erase_cycles: 100_000,
             }
-        };
-
-        if data.len() < 8 {
-            return Err(err());
         }
 
-        let mut cursor = 0usize;
+        fn sync(&self) -> core::result::Result<(), BackendError> {
+            Ok(())
+        }
+    }
 
-        // logical_len
-        let logical_len =
-            u64::from_le_bytes(data[cursor..cursor + 8].try_into().map_err(|_| err())?);
-        cursor += 8;
+    /// Write a device the way 0.6.0 does, with the map indexed by logical block.
+    fn device_with_forward_map(logical_len: u64, forward: &[u32]) -> Ram {
+        let hw = Ram::blank();
+        let geo = hw.geometry();
+        for &physical in forward.iter().filter(|&&p| p < BLOCKS) {
+            let base = u64::from(geo.reserved_blocks() + physical) * u64::from(EBS);
+            let fill = u8::try_from(physical).unwrap();
+            hw.write_page(base, &vec![fill; EBS as usize]).unwrap();
+        }
+        let mut payload = logical_len.to_le_bytes().to_vec();
+        payload.extend_from_slice(&u32::try_from(forward.len() * 4).unwrap().to_le_bytes());
+        for physical in forward {
+            payload.extend_from_slice(&physical.to_le_bytes());
+        }
+        payload.extend_from_slice(&(BLOCKS * 4).to_le_bytes());
+        for block in 0..BLOCKS {
+            payload.extend_from_slice(&block.to_le_bytes());
+        }
+        payload.extend_from_slice(&BLOCKS.div_ceil(8).to_le_bytes());
+        // Physical block 9 of the data region is bad.
+        let bad = geo.reserved_blocks() + 9;
+        let mut bad_blocks = vec![0u8; BLOCKS.div_ceil(8) as usize];
+        bad_blocks[(bad / 8) as usize] |= 1 << (bad % 8);
+        payload.extend_from_slice(&bad_blocks);
+        let (mut journal, _) = FtlJournal::mount(&hw, 0, geo.journal_blocks_per_slot()).unwrap();
+        journal.commit(&hw, &payload, false).unwrap();
+        hw
+    }
 
-        // block map
-        if cursor + 4 > data.len() {
-            return Err(err());
+    #[test]
+    fn mounts_a_device_written_by_0_6_0() {
+        // Logical block 3 is past the end; 0.6.0 could map such blocks.
+        let hw = device_with_forward_map(3 * u64::from(EBS), &[5, UNMAPPED, 2, 7, UNMAPPED]);
+        for round in 0..2 {
+            let ftl = FlashTranslationLayer::mount(hw.clone()).unwrap();
+            assert_eq!(ftl.len().unwrap(), 3 * u64::from(EBS));
+            for (block, fill) in [(0u64, 5u8), (1, 0), (2, 2)] {
+                let mut buf = vec![0xAA; EBS as usize];
+                ftl.read(block * u64::from(EBS), &mut buf).unwrap();
+                assert!(buf.iter().all(|&b| b == fill), "block {block}");
+            }
+            {
+                let state = ftl.state.read();
+                assert!(!state.block_map.free_list.contains(&9), "bad block is free");
+                assert!(state.block_map.get(3).is_none());
+                assert!(state.erase_count(2) >= state.data_region_start + 2);
+            }
+            // The second round reads the converted, current layout.
+            ftl.write(0, &[5; 16]).unwrap();
+            ftl.sync().unwrap();
+            assert_eq!(round == 0, ftl.state.read().journal.next_slot().start == 1);
         }
-        let map_len =
-            u32::from_le_bytes(data[cursor..cursor + 4].try_into().map_err(|_| err())?) as usize;
-        cursor += 4;
-        if cursor
-            .checked_add(map_len)
-            .is_none_or(|end| end > data.len())
-        {
-            return Err(err());
-        }
-        if map_len % 4 != 0 {
-            return Err(err());
-        }
-        let block_map = BlockMap::from_bytes(&data[cursor..cursor + map_len], data_physical_blocks)
-            .map_err(|_| err())?;
-        cursor += map_len;
+    }
 
-        // erase counts
-        if cursor + 4 > data.len() {
-            return Err(err());
+    #[test]
+    fn rejects_an_inconsistent_map() {
+        for forward in [[4, 4, UNMAPPED], [BLOCKS, 1, 2]] {
+            let hw = device_with_forward_map(3 * u64::from(EBS), &forward);
+            assert!(FlashTranslationLayer::mount(hw).is_err());
         }
-        let erase_len =
-            u32::from_le_bytes(data[cursor..cursor + 4].try_into().map_err(|_| err())?) as usize;
-        cursor += 4;
-        if cursor
-            .checked_add(erase_len)
-            .is_none_or(|end| end > data.len())
-        {
-            return Err(err());
-        }
-        // Each erase count is a packed u32 (4 bytes). Reject unaligned lengths
-        // and mismatched counts before deserialization.
-        if erase_len % 4 != 0 || erase_len / 4 != total_blocks as usize {
-            return Err(err());
-        }
-        let erase_counts = EraseCountTable::from_bytes(&data[cursor..cursor + erase_len]);
-        cursor += erase_len;
+    }
 
-        // bad block table
-        if cursor + 4 > data.len() {
-            return Err(err());
-        }
-        let bbt_len =
-            u32::from_le_bytes(data[cursor..cursor + 4].try_into().map_err(|_| err())?) as usize;
-        cursor += 4;
-        if cursor
-            .checked_add(bbt_len)
-            .is_none_or(|end| end > data.len())
-        {
-            return Err(err());
-        }
-        let bad_blocks = BadBlockTable::from_bytes(&data[cursor..cursor + bbt_len], total_blocks)?;
-
-        Ok((block_map, erase_counts, bad_blocks, logical_len))
+    #[test]
+    fn an_entry_that_does_not_fit_its_slot_is_refused_before_erasing() {
+        let hw = device_with_forward_map(u64::from(EBS), &[1]);
+        let before = hw.0.lock().clone();
+        let slot_blocks = hw.geometry().journal_blocks_per_slot();
+        let (mut journal, _) = FtlJournal::mount(&hw, 0, slot_blocks).unwrap();
+        let too_large = vec![0; (slot_blocks * EBS) as usize];
+        assert!(journal.commit(&hw, &too_large, true).is_err());
+        assert!(*hw.0.lock() == before);
     }
 }

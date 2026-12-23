@@ -1,0 +1,33 @@
+[package]
+name = "esp32-check"
+description = "Checks on an ESP32 of any kind that shodh-redb works"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+device-check = { path = "../device-check" }
+shodh-redb = { path = "../..", default-features = false, features = ["embedded-storage"] }
+esp-alloc = { version = "0.11", features = ["internal-heap-stats"] }
+esp-backtrace = { version = "0.20", features = ["panic-handler", "println"] }
+esp-bootloader-esp-idf = "0.6"
+esp-hal = { version = "1.2.3", features = ["unstable"] }
+esp-println = "0.18"
+esp-storage = { version = "0.10", features = ["embedded-storage"] }
+
+[features]
+esp32 = ["esp-alloc/esp32", "esp-backtrace/esp32", "esp-bootloader-esp-idf/esp32", "esp-hal/esp32", "esp-println/esp32", "esp-storage/esp32"]
+esp32c3 = ["esp-alloc/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-hal/esp32c3", "esp-println/esp32c3", "esp-storage/esp32c3"]
+esp32c6 = ["esp-alloc/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-hal/esp32c6", "esp-println/esp32c6", "esp-storage/esp32c6"]
+esp32h2 = ["esp-alloc/esp32h2", "esp-backtrace/esp32h2", "esp-bootloader-esp-idf/esp32h2", "esp-hal/esp32h2", "esp-println/esp32h2", "esp-storage/esp32h2"]
+esp32s3 = ["esp-alloc/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-hal/esp32s3", "esp-println/esp32s3", "esp-storage/esp32s3"]
+
+[profile.release]
+debug = 2
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
+[workspace]

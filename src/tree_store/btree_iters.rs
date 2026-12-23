@@ -1,5 +1,6 @@
 use crate::compat::Arc;
 use crate::compat::Mutex;
+use crate::tree_store::btree::check_tree_depth;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, Checksum, DEFERRED, LEAF, LeafAccessor, branch_checksum, leaf_checksum,
 };
@@ -626,6 +627,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Excluded(k) => find_iter_left::<K, V>(
                     manager.get_page(root)?,
@@ -635,6 +637,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Unbounded => {
                     let state = find_iter_unbounded::<K, V>(
@@ -644,6 +647,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                         fixed_value_size,
                         &manager,
                         root_checksum,
+                        0,
                     )?;
                     (true, state)
                 }
@@ -657,6 +661,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Excluded(k) => find_iter_right::<K, V>(
                     manager.get_page(root)?,
@@ -666,6 +671,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                     fixed_value_size,
                     &manager,
                     root_checksum,
+                    0,
                 )?,
                 Unbounded => {
                     let state = find_iter_unbounded::<K, V>(
@@ -675,6 +681,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeRangeIter<K, V> {
                         fixed_value_size,
                         &manager,
                         root_checksum,
+                        0,
                     )?;
                     (true, state)
                 }
@@ -879,7 +886,9 @@ fn find_iter_unbounded<K: Key, V: Value>(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<Option<RangeIterState>> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -942,6 +951,7 @@ fn find_iter_unbounded<K: Key, V: Value>(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -950,6 +960,7 @@ fn find_iter_unbounded<K: Key, V: Value>(
 
 // Returns a bool indicating whether the first entry pointed to by the state is included in the
 // queried range
+#[allow(clippy::too_many_arguments)]
 fn find_iter_left<K: Key, V: Value>(
     page: PageImpl,
     mut parent: Option<Box<RangeIterState>>,
@@ -958,7 +969,9 @@ fn find_iter_left<K: Key, V: Value>(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<(bool, Option<RangeIterState>)> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -1013,12 +1026,14 @@ fn find_iter_left<K: Key, V: Value>(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_iter_right<K: Key, V: Value>(
     page: PageImpl,
     mut parent: Option<Box<RangeIterState>>,
@@ -1027,7 +1042,9 @@ fn find_iter_right<K: Key, V: Value>(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<(bool, Option<RangeIterState>)> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -1082,6 +1099,7 @@ fn find_iter_right<K: Key, V: Value>(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1099,7 +1117,9 @@ fn find_iter_unbounded_raw(
     fixed_value_size: Option<usize>,
     manager: &TransactionalMemory,
     expected_checksum: Option<Checksum>,
+    depth: u32,
 ) -> Result<Option<RangeIterState>> {
+    check_tree_depth(depth)?;
     maybe_verify_iter_page(
         &page,
         expected_checksum,
@@ -1139,6 +1159,7 @@ fn find_iter_unbounded_raw(
                 fixed_value_size,
                 manager,
                 child_checksum,
+                depth + 1,
             )
         }
         x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
@@ -1148,19 +1169,57 @@ fn find_iter_unbounded_raw(
 /// Entry from raw (untyped) table iteration, holding references to key and value bytes.
 pub struct RawEntryGuard {
     page: PageImpl,
+    // Both ranges are within `page`.
     key_range: Range<usize>,
     value_range: Range<usize>,
+    decompressed_value: Option<Vec<u8>>,
 }
 
 impl RawEntryGuard {
+    /// `value_range` covers the value as it is stored in the leaf, which in a
+    /// compressed database is not the value that was inserted.
+    fn new(
+        page: PageImpl,
+        key_range: Range<usize>,
+        mut value_range: Range<usize>,
+        compressed_database: bool,
+    ) -> Result<Self> {
+        let memory = page.memory();
+        let (Some(_), Some(stored)) = (
+            memory.get(key_range.clone()),
+            memory.get(value_range.clone()),
+        ) else {
+            return Err(StorageError::Corrupted(format!(
+                "entry in page {:?} lies outside the page",
+                page.get_page_number()
+            )));
+        };
+        let mut decompressed_value = None;
+        if compressed_database {
+            match decompress_value(stored)? {
+                Cow::Borrowed(value) => value_range.start = value_range.end - value.len(),
+                Cow::Owned(value) => decompressed_value = Some(value),
+            }
+        }
+        Ok(Self {
+            page,
+            key_range,
+            value_range,
+            decompressed_value,
+        })
+    }
+
     /// Raw key bytes as stored in the database.
     pub fn key(&self) -> &[u8] {
         &self.page.memory()[self.key_range.clone()]
     }
 
-    /// Raw value bytes as stored in the database.
+    /// Raw value bytes, after decompression if the database is compressed.
     pub fn value(&self) -> &[u8] {
-        &self.page.memory()[self.value_range.clone()]
+        match &self.decompressed_value {
+            Some(value) => value,
+            None => &self.page.memory()[self.value_range.clone()],
+        }
     }
 }
 
@@ -1181,7 +1240,15 @@ impl RawEntryIter {
     ) -> Result<Self> {
         let state = if let Some(root_page) = root {
             let page = manager.get_page(root_page)?;
-            find_iter_unbounded_raw(page, None, fixed_key_size, fixed_value_size, &manager, None)?
+            find_iter_unbounded_raw(
+                page,
+                None,
+                fixed_key_size,
+                fixed_value_size,
+                &manager,
+                None,
+                0,
+            )?
         } else {
             None
         };
@@ -1224,11 +1291,12 @@ impl Iterator for RawEntryIter {
                         Err(e) => return Some(Err(e)),
                     };
                     if let Some((key_range, value_range)) = accessor.entry_ranges(*entry) {
-                        return Some(Ok(RawEntryGuard {
-                            page: page.clone(),
+                        return Some(RawEntryGuard::new(
+                            page.clone(),
                             key_range,
                             value_range,
-                        }));
+                            self.manager.compression().is_enabled(),
+                        ));
                     }
                 }
                 Internal { .. } => {}

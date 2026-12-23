@@ -9,18 +9,21 @@ name: Fuzz Regressions
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   replay:
     name: Replay known fuzz inputs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-fuzz@0.13.1
 

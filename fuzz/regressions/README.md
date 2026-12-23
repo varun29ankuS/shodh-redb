@@ -32,3 +32,5 @@ libFuzzer prints in the log.
 |---|---|---|
 | `fuzz_redb` | `timeout-310af3f4...` (2 bytes, `f5 f5`) | **OPEN** -- hangs indefinitely, 1201s observed |
 | `fuzz_db_image` | `crash-0e68d370...` (4 bytes, `ff 09 e1 0e`) | fixed -- reversed slice range in `LeafMutator::insert` |
+| `fuzz_db_image` | `crash-9debcd71...` (25 bytes) | fixed -- a damaged list of free pages was used without verifying it, so pages in use were allocated again |
+| `fuzz_db_image` | `crash-102977c9...`, `crash-f7be22ec...` | fixed -- `PageList::len` read the count from a value shorter than two bytes |

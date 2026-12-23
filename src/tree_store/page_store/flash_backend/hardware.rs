@@ -41,26 +41,29 @@ impl FlashGeometry {
     ///
     /// This covers two journal slots (double-buffered) plus 2 spare blocks
     /// for garbage collection during block replacement.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn reserved_blocks(&self) -> u32 {
         if self.erase_block_size == 0 {
             return 0;
         }
+        let journal_blocks = self.journal_blocks_per_slot() * 2; // two slots (A and B)
+        let spare_blocks = 2u32; // for copy-on-write block replacement
+        journal_blocks + spare_blocks
+    }
+
+    /// Number of blocks in each of the two journal slots.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn journal_blocks_per_slot(&self) -> u32 {
         let metadata_size = 4u64 * u64::from(self.total_blocks) // block map
             + 4u64 * u64::from(self.total_blocks)               // erase counts
             + u64::from(self.total_blocks.div_ceil(8))           // bad block bitmap
             + 64; // journal headers + checksums
-        let ebs = u64::from(self.erase_block_size);
-        let blocks_per_slot = metadata_size.div_ceil(ebs) as u32;
-        let journal_blocks = blocks_per_slot * 2; // two slots (A and B)
-        let spare_blocks = 2u32; // for copy-on-write block replacement
-        journal_blocks + spare_blocks
+        metadata_size.div_ceil(u64::from(self.erase_block_size)) as u32
     }
 
     /// Minimum number of spare data-region blocks reserved for copy-on-write
     /// headroom. Without these, a fully-allocated device has no room to write
     /// a new physical block before releasing the old one.
-    const COW_HEADROOM_BLOCKS: u32 = 2;
+    pub(super) const COW_HEADROOM_BLOCKS: u32 = 2;
 
     /// Number of logical blocks available for data storage after reserving
     /// FTL overhead and COW headroom.

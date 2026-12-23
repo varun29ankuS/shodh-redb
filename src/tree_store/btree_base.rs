@@ -165,6 +165,20 @@ pub struct AccessGuard<'a, V: Value + 'static> {
     _lifetime: PhantomData<&'a ()>,
 }
 
+/// The bytes of a stored value, whose range was read from the page itself.
+///
+/// An empty value is stored without the flags byte every other value has.
+fn stored_value<'a>(page: &'a [u8], range: &Range<usize>) -> Result<&'a [u8]> {
+    page.get(range.clone()).ok_or_else(|| {
+        StorageError::Corrupted(format!(
+            "value range {}..{} is outside its {}-byte page",
+            range.start,
+            range.end,
+            page.len()
+        ))
+    })
+}
+
 impl<V: Value + 'static> AccessGuard<'_, V> {
     pub(crate) fn with_page(page: PageImpl, range: Range<usize>) -> Self {
         Self {
@@ -181,11 +195,11 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
     /// Construct an `AccessGuard` for a value, decompressing if needed.
     /// Only call for values from compressed databases.
     pub(crate) fn with_page_decompress(page: PageImpl, range: Range<usize>) -> Result<Self> {
-        let raw = &page.memory()[range.clone()];
-        match decompress_value(raw)? {
-            Cow::Borrowed(_) => {
-                // Uncompressed passthrough -- flags byte stripped, data starts at offset+1
-                Ok(Self::with_page(page, (range.start + 1)..range.end))
+        match decompress_value(stored_value(page.memory(), &range)?)? {
+            // Uncompressed passthrough -- the value is the end of the stored bytes
+            Cow::Borrowed(value) => {
+                let start = range.end - value.len();
+                Ok(Self::with_page(page, start..range.end))
             }
             Cow::Owned(decompressed) => Ok(Self::with_owned_value(decompressed)),
         }
@@ -205,11 +219,11 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
 
     /// Construct an `AccessGuard` for a value from an Arc page, decompressing if needed.
     pub(crate) fn with_arc_page_decompress(page: Arc<[u8]>, range: Range<usize>) -> Result<Self> {
-        let raw = &page[range.clone()];
-        match decompress_value(raw)? {
-            Cow::Borrowed(_) => {
-                // Uncompressed -- flags byte stripped, skip 1 byte
-                Ok(Self::with_arc_page(page, (range.start + 1)..range.end))
+        match decompress_value(stored_value(&page, &range)?)? {
+            // Uncompressed passthrough -- the value is the end of the stored bytes
+            Cow::Borrowed(value) => {
+                let start = range.end - value.len();
+                Ok(Self::with_arc_page(page, start..range.end))
             }
             Cow::Owned(decompressed) => Ok(Self::with_owned_value(decompressed)),
         }
@@ -231,10 +245,7 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
     /// Construct an `AccessGuard` with an owned value, decompressing if needed.
     pub(crate) fn with_owned_value_decompress(value: Vec<u8>) -> Result<Self> {
         match decompress_value(&value)? {
-            Cow::Borrowed(_) => {
-                // Not compressed envelope -- strip flags byte
-                Ok(Self::with_owned_value(value[1..].to_vec()))
-            }
+            Cow::Borrowed(value) => Ok(Self::with_owned_value(value.to_vec())),
             Cow::Owned(decompressed) => Ok(Self::with_owned_value(decompressed)),
         }
     }
@@ -280,10 +291,7 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
         }
         let raw = &page.memory()[offset..end];
         let decompressed_value = match decompress_value(raw)? {
-            Cow::Borrowed(_) => {
-                // Uncompressed -- strip flags byte
-                Some(raw[1..].to_vec().into_boxed_slice())
-            }
+            Cow::Borrowed(value) => Some(value.to_vec().into_boxed_slice()),
             Cow::Owned(decompressed) => Some(decompressed.into_boxed_slice()),
         };
         Ok(Self {
@@ -607,6 +615,13 @@ impl<V: Value + 'static> AccessGuardMutInPlace<'_, V> {
             _lifetime: Default::default(),
         }
     }
+
+    /// Exclude the first `prefix` bytes, which belong to the storage format.
+    pub(crate) fn skip_prefix(&mut self, prefix: usize) {
+        debug_assert!(prefix <= self.len);
+        self.offset += prefix;
+        self.len -= prefix;
+    }
 }
 
 impl<V: MutInPlaceValue + 'static> AsMut<V::BaseRefType> for AccessGuardMutInPlace<'_, V> {
@@ -875,6 +890,29 @@ impl<'a> LeafAccessor<'a> {
         let key = self.key_start(n)?..self.key_end(n)?;
         let value = self.value_start(n)?..self.value_end(n)?;
         Some((key, value))
+    }
+
+    /// Checks the offsets of all entries, so that every accessor for an index
+    /// below `num_pairs()` succeeds afterwards.
+    ///
+    /// Code that modifies a leaf relies on that, and has to call this for a
+    /// leaf that may come from the file.
+    pub(crate) fn validate(&self) -> Result {
+        let mut table = 4;
+        let mut end = self.key_section_start();
+        for fixed_size in [self.fixed_key_size, self.fixed_value_size] {
+            end = check_offsets(self.page, table, self.num_pairs, fixed_size, end).ok_or_else(
+                || StorageError::Corrupted("Leaf page: entry offsets are invalid".into()),
+            )?;
+            if fixed_size.is_none() {
+                table += size_of::<u32>() * self.num_pairs;
+            }
+        }
+        // An empty tree has no leaf
+        if self.num_pairs == 0 {
+            return Err(StorageError::Corrupted("Leaf page: no entries".into()));
+        }
+        Ok(())
     }
 
     pub(super) fn last_entry(&self) -> Option<EntryAccessor<'a>> {
@@ -1697,11 +1735,11 @@ impl<'a: 'b, 'b, T: Page + 'a> BranchAccessor<'a, 'b, T> {
         }
     }
 
-    fn key_offset(&self, n: usize) -> usize {
+    fn key_offset(&self, n: usize) -> Option<usize> {
         if n == 0 {
-            self.key_section_start()
+            Some(self.key_section_start())
         } else {
-            self.key_end(n - 1).unwrap()
+            self.key_end(n - 1)
         }
     }
 
@@ -1725,13 +1763,31 @@ impl<'a: 'b, 'b, T: Page + 'a> BranchAccessor<'a, 'b, T> {
         if n >= self.num_keys() {
             return None;
         }
-        let offset = self.key_offset(n);
+        let offset = self.key_offset(n)?;
         let end = self.key_end(n)?;
         // Both bounds come from on-disk offsets, so the range can be reversed
         // or past the page: "range start index 1728053248 out of range for
         // slice of length 4096". This already returns Option, so `get` reports
         // it the same way an absent key is reported.
         self.page.memory().get(offset..end)
+    }
+
+    /// Like `LeafAccessor::validate()`, for the keys and children of a branch.
+    pub(super) fn validate(&self) -> Result {
+        if self.num_keys == 0 {
+            return Err(StorageError::Corrupted("Branch page: no keys".into()));
+        }
+        let table =
+            8 + (PageNumber::serialized_size() + size_of::<Checksum>()) * self.count_children();
+        check_offsets(
+            self.page.memory(),
+            table,
+            self.num_keys,
+            self.fixed_key_size,
+            self.key_section_start(),
+        )
+        .ok_or_else(|| StorageError::Corrupted("Branch page: key offsets are invalid".into()))?;
+        Ok(())
     }
 
     pub(crate) fn count_children(&self) -> usize {
@@ -1771,6 +1827,51 @@ impl<'a: 'b, 'b, T: Page + 'a> BranchAccessor<'a, 'b, T> {
 
     fn num_keys(&self) -> usize {
         self.num_keys
+    }
+}
+
+/// Checks that `count` items, the first of which begins at `start`, follow each
+/// other within the page. Returns the end of the last one.
+///
+/// The ends of variable-width items are in a table at offset `table`. This runs
+/// for every page on the path of every write, hence the loop without branches.
+fn check_offsets(
+    page: &[u8],
+    table: usize,
+    count: usize,
+    fixed_size: Option<usize>,
+    start: usize,
+) -> Option<usize> {
+    let end = if let Some(size) = fixed_size {
+        size.checked_mul(count)?.checked_add(start)?
+    } else {
+        let ends = page.get(table..table.checked_add(size_of::<u32>().checked_mul(count)?)?)?;
+        let mut previous = u32::try_from(start).ok()?;
+        let mut ordered = true;
+        for end in ends.chunks_exact(size_of::<u32>()) {
+            let end = u32::from_le_bytes([end[0], end[1], end[2], end[3]]);
+            ordered &= previous <= end;
+            previous = end;
+        }
+        if !ordered {
+            return None;
+        }
+        previous as usize
+    };
+    (end <= page.len()).then_some(end)
+}
+
+/// Checks the structure of a page that is about to be modified. The code that
+/// does so relies on it, but the page may come from a damaged or crafted file.
+pub(super) fn validate_tree_page<T: Page>(
+    page: &T,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+) -> Result {
+    match page.memory()[0] {
+        LEAF => LeafAccessor::new(page.memory(), fixed_key_size, fixed_value_size)?.validate(),
+        BRANCH => BranchAccessor::new(page, fixed_key_size)?.validate(),
+        x => Err(StorageError::invalid_page_type(page.get_page_number(), x)),
     }
 }
 

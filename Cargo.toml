@@ -11,6 +11,7 @@ exclude = [
     "AUDIT_PLAYBOOK.md",
     ".claude/",
     "Dockerfile.bench",
+    "embedded/",
 ]
 edition.workspace = true
 rust-version.workspace = true
@@ -23,6 +24,7 @@ categories = ["database-implementations", "data-structures", "no-std"]
 
 [workspace]
 members = [".", "crates/redb-bench", "crates/redb-cli", "crates/redb-derive", "crates/redb-python"]
+exclude = ["embedded"]
 default-members = [".", "crates/redb-derive"]
 
 [workspace.package]
@@ -38,8 +40,9 @@ log = { version = "0.4.17", optional = true }
 chrono_v0_4 = { package = "chrono", version= "0.4.41", optional = true }
 uuid = { version= "1.17.0", optional = true }
 lz4_flex = { version = "0.11.5", optional = true }
+embedded-storage = { version = "0.3.1", optional = true }
 sha2 = { version = "0.10", default-features = false }
-zstd = { version = "0.13.3", optional = true, default-features = false }
+zstd = { version = "0.13.4", optional = true, default-features = false }
 hashbrown = "0.15"
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "portable-atomic"] }
@@ -48,20 +51,18 @@ spin = { version = "0.10", default-features = false, features = ["mutex", "spin_
 # including the RP2040) cannot use `alloc::sync::Arc`. portable-atomic-util
 # provides a CAS-free Arc, and portable-atomic needs a CAS strategy.
 #
-# `critical-section` is enabled HERE rather than as a crate feature on purpose:
-# it makes portable-atomic take a critical section for *every* atomic
-# operation, which would be a severe regression on targets that have native
-# atomics. Scoping it to this target table means `--all-features` cannot
-# accidentally turn it on for x86_64/aarch64.
-#
-# The final binary must supply a critical-section implementation (e.g. the
-# `cortex-m` crate's `critical-section-single-core` feature, or `embassy-rp`
-# on RP2040). Single-core targets that can guarantee it may instead build with
-# RUSTFLAGS="--cfg portable_atomic_unsafe_assume_single_core", which is faster
-# because loads and stores then avoid disabling interrupts.
+# That strategy is the choice of the firmware, because it depends on the
+# hardware, and because portable-atomic rejects two at the same time. Many HALs
+# have already made it: esp-hal selects `unsafe-assume-single-core` for the
+# ESP32-C2 and C3. Otherwise, add one of these to the firmware's Cargo.toml:
+#   portable-atomic = { version = "1", features = ["critical-section"] }
+#   portable-atomic = { version = "1", features = ["unsafe-assume-single-core"] }
+# The first also needs an implementation, such as the `cortex-m` crate's
+# `critical-section-single-core` or `embassy-rp`, and is the one for the
+# dual-core RP2040. `require-cas` makes a missing choice a clear build error.
 [target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
-portable-atomic = { version = "1", default-features = false, features = ["fallback", "critical-section"] }
+portable-atomic = { version = "1", default-features = false, features = ["fallback", "require-cas"] }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 libc = "0.2.174"
@@ -125,6 +126,8 @@ compression_lz4 = ["dep:lz4_flex"]
 compression_zstd = ["dep:zstd"]
 # Enable all compression algorithms
 compression = ["compression_lz4", "compression_zstd"]
+# Run on any NOR flash that has an `embedded-storage` driver
+embedded-storage = ["dep:embedded-storage"]
 # Exposes internal primitives (checksums) that fuzz targets need in order to
 # build database images which are internally consistent, so the fuzzer can
 # reach code past the integrity checks instead of only proving they reject

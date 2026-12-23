@@ -166,7 +166,33 @@ impl MetadataMap {
         self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    /// Check that every length fits the 16 bits the wire format has for it.
+    ///
+    /// A longer string would be written in full behind a truncated length, and
+    /// its tail would then be read back as further fields of its author's
+    /// choosing, such as the tenant a filter relies on.
+    pub(crate) fn check_encodable(&self) -> core::result::Result<(), &'static str> {
+        let fits = |len: usize| u16::try_from(len).is_ok();
+        if !fits(self.fields.len()) {
+            return Err("vector metadata has more than 65535 fields");
+        }
+        for (key, value) in &self.fields {
+            let value_len = match value {
+                MetadataValue::String(s) => s.len(),
+                MetadataValue::Bytes(b) => b.len(),
+                MetadataValue::U64(_) | MetadataValue::F64(_) | MetadataValue::Bool(_) => 0,
+            };
+            if !fits(key.len()) || !fits(value_len) {
+                return Err("vector metadata has a key or value longer than 65535 bytes");
+            }
+        }
+        Ok(())
+    }
+
     /// Serialize to wire format.
+    ///
+    /// The result cannot be decoded if a key, or a string or bytes value, is
+    /// longer than 65535 bytes.
     #[allow(clippy::cast_possible_truncation)] // Wire format uses u16 lengths.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -194,7 +220,8 @@ impl MetadataMap {
             return None;
         }
         let num_fields = read_u16(buf, &mut pos)? as usize;
-        let mut fields = Vec::with_capacity(num_fields);
+        // Each field takes at least four bytes, whatever the header claims.
+        let mut fields = Vec::with_capacity(num_fields.min(buf.len() / 4));
         for _ in 0..num_fields {
             let key_len = read_u16(buf, &mut pos)? as usize;
             let key_end = pos.checked_add(key_len)?;
@@ -210,6 +237,10 @@ impl MetadataMap {
             pos += 1;
             let val = MetadataValue::decode_value(tag, buf, &mut pos)?;
             fields.push((String::from(key), val));
+        }
+        // Left-over bytes mean a length was wrong, so no field can be trusted.
+        if pos != buf.len() {
+            return None;
         }
         Some(Self { fields })
     }

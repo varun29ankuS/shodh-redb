@@ -107,7 +107,7 @@ pub fn select_diverse_probes(
     result.push(shortlist[0]);
 
     // Scratch buffer for per-candidate min-inter-distances
-    let mut min_inter_dists = vec![0.0f32; shortlist_len];
+    let mut min_inter_dists = vec![f32::INFINITY; shortlist_len];
 
     // Greedy MMR selection for remaining slots
     for _ in 1..nprobe {
@@ -117,6 +117,8 @@ pub fn select_diverse_probes(
 
         // Pass 1: compute min inter-centroid distance for each unselected
         // candidate and find the min/max for normalization.
+        let latest = selected.last().map_or(0, |&s| s * dim);
+        let latest = &shortlist_centroids[latest..latest + dim];
         let mut inter_min: f32 = f32::INFINITY;
         let mut inter_max: f32 = f32::NEG_INFINITY;
         for j in 0..shortlist_len {
@@ -124,14 +126,14 @@ pub fn select_diverse_probes(
                 continue;
             }
             let centroid_j = &shortlist_centroids[j * dim..(j + 1) * dim];
-            let mut min_d = f32::INFINITY;
-            for &s in &selected {
-                let centroid_s = &shortlist_centroids[s * dim..(s + 1) * dim];
-                let d = metric.compute(centroid_j, centroid_s);
-                if d < min_d {
-                    min_d = d;
-                }
-            }
+            // Earlier selections are already accounted for in the running
+            // minimum, so only the latest one has to be compared.
+            let d = metric.compute(centroid_j, latest);
+            let min_d = if d < min_inter_dists[j] {
+                d
+            } else {
+                min_inter_dists[j]
+            };
             min_inter_dists[j] = min_d;
             if min_d < inter_min {
                 inter_min = min_d;

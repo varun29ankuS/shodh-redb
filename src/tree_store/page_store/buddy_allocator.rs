@@ -14,7 +14,7 @@ const PADDING: usize = 3;
 const NUM_PAGES_OFFSET: usize = MAX_ORDER_OFFSET + size_of::<u8>() + PADDING;
 const FREE_END_OFFSETS: usize = NUM_PAGES_OFFSET + size_of::<u32>();
 
-fn calculate_usable_order(pages: u32) -> u8 {
+pub(super) fn calculate_usable_order(pages: u32) -> u8 {
     if pages == 0 {
         return 0;
     }

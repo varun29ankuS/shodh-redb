@@ -509,6 +509,11 @@ impl PagedCachedFile {
         Ok(())
     }
 
+    /// The largest length the storage can have, if there is a fixed limit.
+    pub(super) fn capacity(&self) -> Option<u64> {
+        self.file.file.capacity()
+    }
+
     // Caller should invalidate all cached pages that are no longer valid
     pub(super) fn resize(&self, len: u64) -> Result {
         // Design: full read-cache invalidation on flush. Fine-grained tracking
@@ -536,15 +541,6 @@ impl PagedCachedFile {
     /// Used for blob region writes which are not page-aligned.
     pub(super) fn write_direct(&self, offset: u64, data: &[u8]) -> Result {
         self.file.write(offset, data)
-    }
-
-    /// Ensure the file is at least `len` bytes, extending with zeros if needed.
-    pub(super) fn ensure_len(&self, len: u64) -> Result {
-        let current = self.file.len()?;
-        if len > current {
-            self.file.set_len(len)?;
-        }
-        Ok(())
     }
 
     // Read directly from the file, ignoring any cached data

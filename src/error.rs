@@ -64,7 +64,8 @@ pub enum StorageError {
     /// This is NOT caused by on-disk corruption -- it means the code has a logic error.
     /// If you encounter this error, please file a bug report.
     Internal(String),
-    /// The value being inserted exceeds the maximum of 3GiB
+    /// The value being inserted exceeds the maximum of 3GiB, or does not fit in
+    /// one region of this database (see [`Builder::set_region_size`](crate::Builder::set_region_size))
     ValueTooLarge(usize),
     /// A merge operator produced a value whose length does not match the
     /// table's fixed-width value type. Writing it would store bytes that
@@ -353,7 +354,7 @@ impl Display for StorageError {
             StorageError::ValueTooLarge(len) => {
                 write!(
                     f,
-                    "The value (length={len}) being inserted exceeds the maximum of {}GiB",
+                    "The value (length={len}) being inserted exceeds the maximum of {}GiB, or does not fit in one region of this database",
                     MAX_VALUE_LENGTH / 1024 / 1024 / 1024
                 )
             }
@@ -1050,7 +1051,8 @@ pub enum Error {
     Internal(String),
     /// The database file is in an old file format and must be manually upgraded
     UpgradeRequired(u8),
-    /// The value being inserted exceeds the maximum of 3GiB
+    /// The value being inserted exceeds the maximum of 3GiB, or does not fit in
+    /// one region of this database (see [`Builder::set_region_size`](crate::Builder::set_region_size))
     ValueTooLarge(usize),
     /// A merge operator produced a value whose length does not match the
     /// table's fixed-width value type. Writing it would store bytes that
@@ -1259,7 +1261,7 @@ impl Display for Error {
             Error::ValueTooLarge(len) => {
                 write!(
                     f,
-                    "The value (length={len}) being inserted exceeds the maximum of {}GiB",
+                    "The value (length={len}) being inserted exceeds the maximum of {}GiB, or does not fit in one region of this database",
                     MAX_VALUE_LENGTH / 1024 / 1024 / 1024
                 )
             }

@@ -271,6 +271,26 @@ impl TransactionTracker {
     /// durable commit is required. Prevents unbounded memory growth.
     const MAX_PENDING_NON_DURABLE: usize = 10_000;
 
+    /// Fails if [`register_non_durable_commit`](Self::register_non_durable_commit)
+    /// would. There is only one writer, so the answer holds until it commits.
+    pub(crate) fn check_non_durable_capacity(&self) -> Result {
+        #[cfg(feature = "std")]
+        let state = self.state.lock()?;
+        #[cfg(not(feature = "std"))]
+        let state = self.state.lock();
+        if state.pending_non_durable_commits.len() >= Self::MAX_PENDING_NON_DURABLE {
+            return Err(Self::too_many_non_durable_commits());
+        }
+        Ok(())
+    }
+
+    fn too_many_non_durable_commits() -> StorageError {
+        StorageError::Internal(alloc::format!(
+            "too many pending non-durable commits (limit: {}); a durable commit is required",
+            Self::MAX_PENDING_NON_DURABLE
+        ))
+    }
+
     pub(crate) fn register_non_durable_commit(
         &self,
         id: TransactionId,
@@ -281,10 +301,7 @@ impl TransactionTracker {
         #[cfg(not(feature = "std"))]
         let mut state = self.state.lock();
         if state.pending_non_durable_commits.len() >= Self::MAX_PENDING_NON_DURABLE {
-            return Err(StorageError::Internal(alloc::format!(
-                "too many pending non-durable commits (limit: {}); a durable commit is required",
-                Self::MAX_PENDING_NON_DURABLE
-            )));
+            return Err(Self::too_many_non_durable_commits());
         }
         state
             .live_read_transactions

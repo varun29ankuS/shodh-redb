@@ -71,6 +71,19 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// Writes the specified array to the storage.
     fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendError>;
 
+    /// The largest length that the storage can have, if there is a limit that
+    /// is known in advance, as on a flash chip or a partition.
+    ///
+    /// Every byte below it must be writable. The database never makes the
+    /// storage longer, except for one that already is. Inserting fails with
+    /// [`StorageError::OutOfSpace`] a little before the limit is reached, so
+    /// that there is always room left to delete something.
+    ///
+    /// The limit may become lower over time, for example when blocks wear out.
+    fn capacity(&self) -> Option<u64> {
+        None
+    }
+
     /// Release any resources held by the backend
     ///
     /// Note: redb will not access the backend after calling this method and will call it exactly
@@ -128,6 +141,9 @@ impl MultimapTableHandle for UntypedMultimapTableHandle {
 
 impl Sealed for UntypedMultimapTableHandle {}
 
+// What converting the blobs of version 0.4 may need besides their own size.
+const LEGACY_BLOB_MARGIN: u64 = 1024 * 1024;
+
 /// Lower clamp for the cache budget detected on `std` targets.
 const STD_MIN_CACHE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 
@@ -161,6 +177,19 @@ const NO_STD_DEFAULT_CACHE_SIZE: usize = 1024 * 1024; // 1 MiB
 /// removes, and this way the invariant is enforced on every target the crate
 /// builds for, including the bare-metal ones that run no tests at all.
 const _: () = assert!(NO_STD_DEFAULT_CACHE_SIZE < STD_MIN_CACHE_SIZE);
+
+/// Default region size for newly created databases. `None` selects the format's
+/// maximum of 4 GiB.
+///
+/// The allocator's bitmaps are sized by region capacity, so a 4 GiB region
+/// costs about 260 KiB of heap, 128 KiB of it contiguous, before a single row
+/// is stored. That is negligible on a host and more than most microcontrollers
+/// can supply. 16 MiB brings it down to about 1 KiB per region, while still
+/// covering the whole of a typical external flash chip with one region.
+#[cfg(feature = "std")]
+const DEFAULT_REGION_SIZE: Option<u64> = None;
+#[cfg(not(feature = "std"))]
+const DEFAULT_REGION_SIZE: Option<u64> = Some(16 * 1024 * 1024);
 
 /// `detect_system_cache_size` passes these to `clamp`, which panics if the
 /// bounds are inverted. Ordering them is not obviously worth a runtime check,
@@ -774,14 +803,24 @@ impl Database {
         self.mem.clone()
     }
 
+    #[cfg(feature = "std")]
     pub(crate) fn verify_primary_checksums(mem: Arc<TransactionalMemory>) -> Result<bool> {
+        Self::verify_primary_checksums_except(mem, None)
+    }
+
+    /// Like `verify_primary_checksums`, but the entries of the system table
+    /// `rebuildable` may be damaged.
+    fn verify_primary_checksums_except(
+        mem: Arc<TransactionalMemory>,
+        rebuildable: Option<&str>,
+    ) -> Result<bool> {
         let table_tree = TableTree::new(
             mem.get_data_root(),
             PageHint::None,
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
-        if !table_tree.verify_checksums()? {
+        if !table_tree.verify_checksums(None)? {
             return Ok(false);
         }
         let system_table_tree = TableTree::new(
@@ -790,7 +829,7 @@ impl Database {
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
-        if !system_table_tree.verify_checksums()? {
+        if !system_table_tree.verify_checksums(rebuildable)? {
             return Ok(false);
         }
 
@@ -2049,7 +2088,14 @@ impl Database {
         mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
         repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
     ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
-        if !Self::verify_primary_checksums(mem.clone())? {
+        // This recreates the allocator state, so damage to the saved one does not
+        // matter if the commit was complete, which 2-phase commit guarantees.
+        // Otherwise, it means that the commit did not reach the disk completely.
+        // Then nothing else in it can be relied on, and the previous one is used.
+        let rebuildable = mem
+            .used_two_phase_commit()
+            .then_some(ALLOCATOR_STATE_TABLE_NAME);
+        if !Self::verify_primary_checksums_except(mem.clone(), rebuildable)? {
             if mem.used_two_phase_commit() {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
                     "Primary is corrupted despite 2-phase commit".to_string(),
@@ -2063,12 +2109,12 @@ impl Database {
                 return Err(DatabaseError::RepairAborted);
             }
 
-            mem.repair_primary_corrupted();
+            mem.repair_primary_corrupted()?;
             // We need to invalidate the userspace cache, because walking the tree in verify_primary_checksums() may
             // have poisoned it with pages that just got rolled back by repair_primary_corrupted(), since
             // that rolls back a partially committed transaction.
             mem.clear_read_cache();
-            if !Self::verify_primary_checksums(mem.clone())? {
+            if !Self::verify_primary_checksums_except(mem.clone(), None)? {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
                     "Failed to repair database. All roots are corrupted".to_string(),
                 )));
@@ -2204,9 +2250,29 @@ impl Database {
         }
 
         mem.begin_writable()?;
+
+        // Version 0.4 stored blobs behind the pages. Make room for storing them
+        // in a table before anything else is written.
+        if let Some(region) = mem.legacy_blob_region() {
+            // A chunk takes up at most twice its size, since pages are a power
+            // of two. The rest is for small entries and the trees.
+            let room = region
+                .region_length
+                .saturating_mul(3)
+                .saturating_add(LEGACY_BLOB_MARGIN);
+            mem.make_room_before_legacy_blobs(room)?;
+            let transaction_id = mem.get_last_committed_transaction_id()?.next()?;
+            mem.commit(
+                mem.get_data_root(),
+                mem.get_system_root(),
+                transaction_id,
+                true,
+                ShrinkPolicy::Never,
+            )?;
+        }
         let next_transaction_id = mem.get_last_committed_transaction_id()?.next()?;
 
-        let db = Database {
+        let mut db = Database {
             mem,
             transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
             blob_dedup_config: blob_dedup_config.clone(),
@@ -2255,6 +2321,30 @@ impl Database {
         }
         txn.abort()?;
 
+        if db.mem.legacy_blob_region().is_some() {
+            let txn = db.begin_write().map_err(|e| e.into_storage_error())?;
+            txn.migrate_legacy_blobs()?;
+            txn.commit().map_err(CommitError::into_storage_error)?;
+            // The file still holds the commit before, which needs the region.
+            // This one replaces it.
+            db.start_write()
+                .map_err(|e| e.into_storage_error())?
+                .commit_to_reclaim_space()
+                .map_err(CommitError::into_storage_error)?;
+            db.mem.truncate_after_pages()?;
+            // Give back the room that was not needed
+            match db.compact() {
+                Ok(_)
+                | Err(
+                    CompactionError::PersistentSavepointExists
+                    | CompactionError::EphemeralSavepointExists
+                    | CompactionError::TransactionInProgress
+                    | CompactionError::Cancelled,
+                ) => {}
+                Err(CompactionError::Storage(error)) => return Err(error.into()),
+            }
+        }
+
         // If retention is disabled but leftover history entries exist, purge them
         // in a committed transaction so the pages can be freed.
         if history_retention == 0 && !history_ids.is_empty() {
@@ -2300,6 +2390,12 @@ impl Database {
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
+        // Everything that is allocated from now on depends on this state. With a
+        // damaged one, pages in use would be overwritten, so verify it even
+        // though other tables are not verified when opening a database.
+        if !system_table_tree.verify_table_list_checksum()? {
+            return Ok(None);
+        }
         let Some(allocator_state_table) = system_table_tree
             .get_table::<AllocatorStateKey, &[u8]>(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
             .map_err(|e| e.into_storage_error_or_internal("Unexpected TableError"))?
@@ -2319,6 +2415,12 @@ impl Database {
             Arc::new(TransactionGuard::Verification),
             mem.clone(),
         )?;
+
+        if !tree.verify_checksum()? {
+            #[cfg(feature = "logging")]
+            warn!("The saved allocator state is damaged");
+            return Ok(None);
+        }
 
         // Make sure this isn't stale allocator state left over from a previous transaction
         if !mem.is_valid_allocator_state(&tree)? {
@@ -2394,8 +2496,21 @@ impl Database {
     /// write may be in progress at a time. If a write is in progress, this function will block
     /// until it completes.
     pub fn begin_write(&self) -> Result<WriteTransaction, TransactionError> {
+        if self.mem.should_reclaim_space()? {
+            self.start_write()?
+                .commit_to_reclaim_space()
+                .map_err(CommitError::into_storage_error)?;
+        }
+        self.start_write()
+    }
+
+    fn start_write(&self) -> Result<WriteTransaction, TransactionError> {
         // Fail early if there has been an I/O error -- nothing can be committed in that case
         self.mem.check_io_errors()?;
+        // Likewise if an earlier commit failed part way through
+        if self.mem.storage_failure() {
+            return Err(StorageError::RecoveryRequired.into());
+        }
         let guard = TransactionGuard::new_write(
             self.transaction_tracker.start_write_transaction()?,
             self.transaction_tracker.clone(),
@@ -3040,7 +3155,7 @@ impl Builder {
             // including MacOS with 16k pages. Therefore, users are not allowed to configure it at the moment.
             // It is part of the file format, so can be enabled in the future.
             page_size: PAGE_SIZE,
-            region_size: None,
+            region_size: DEFAULT_REGION_SIZE,
             read_cache_size_bytes: 0,
             write_cache_size_bytes: 0,
             compression: CompressionConfig::None,
@@ -3302,9 +3417,33 @@ impl Builder {
         self
     }
 
-    #[cfg(any(test, fuzzing))]
+    /// Set the region size (in bytes) for a newly created database.
+    ///
+    /// The file is divided into regions, and the allocator keeps free-space
+    /// bitmaps in memory for each one, sized by the region's capacity rather
+    /// than by how much of it is in use. The region size therefore sets the
+    /// minimum heap an open database needs: roughly 260 KiB per region at
+    /// 4 GiB, including one contiguous 128 KiB allocation, but only about 1 KiB
+    /// per region at 16 MiB.
+    ///
+    /// The trade-off is value size. A key-value pair has to fit inside one
+    /// region with two pages to spare, and a key, or a multimap value, inside a
+    /// quarter of one. Inserting anything larger fails with
+    /// [`StorageError::ValueTooLarge`] and leaves the transaction usable.
+    ///
+    /// The size is recorded in the file at creation. Opening an existing
+    /// database always uses the recorded size, and this setting is ignored.
+    ///
+    /// ## Valid values
+    ///
+    /// A power of two, at least one page. Sizes above 4 GiB are treated as
+    /// 4 GiB. Any other value makes creating or opening the database fail with
+    /// [`StorageError::InvalidConfiguration`].
+    ///
+    /// ## Defaults
+    ///
+    /// 4 GiB, or 16 MiB on `no_std`.
     pub fn set_region_size(&mut self, size: u64) -> &mut Self {
-        assert!(size.is_power_of_two());
         self.region_size = Some(size);
         self
     }

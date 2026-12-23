@@ -93,6 +93,17 @@ impl SnapshotHeader {
                 "the header and its copy at the end of the file differ".into(),
             ));
         }
+        // It also has the commit slots. If the last commit in the header is damaged,
+        // the one before it must not be restored without notice.
+        mirror[..MAGICNUMBER.len()].copy_from_slice(&MAGICNUMBER);
+        if let Ok((mirror, damage)) = DatabaseHeader::from_bytes(&mirror)
+            && !damage.primary_corrupted
+            && mirror.primary_slot().transaction_id != header.primary_slot().transaction_id
+        {
+            return Err(StorageError::Corrupted(
+                "the last commit in the header is damaged".into(),
+            ));
+        }
         Self::new(&header, layout)
     }
 

@@ -84,12 +84,17 @@ fn write_snapshot(
     // Pages that are not written remain zero
     out.set_len(header.file_len()).map_err(io_error)?;
     visit_snapshot_pages(header, read, |offset, pages| write_at(out, offset, pages))?;
+    write_header(header, out)
+}
+
+fn write_header(header: &SnapshotHeader, out: &File) -> Result<(), StorageError> {
     write_at(out, header.mirror_offset(), &header.mirror())?;
     write_at(out, 0, &header.to_bytes())
 }
 
-/// Verify the checksums of everything in a backup.
-pub(crate) fn verify_snapshot(file: &File) -> Result<(), StorageError> {
+/// Verify the checksums of everything in a backup, and replace a damaged copy of
+/// what its header has twice.
+pub(crate) fn verify_and_repair_header(file: &File) -> Result<(), StorageError> {
     let header = SnapshotHeader::from_file(file_len(file)?, |offset, buffer| {
         read_at(file, offset, buffer)
     })?;
@@ -97,7 +102,8 @@ pub(crate) fn verify_snapshot(file: &File) -> Result<(), StorageError> {
         &header,
         |offset, buffer| read_at(file, offset, buffer),
         |_, _| Ok(()),
-    )
+    )?;
+    write_header(&header, file)
 }
 
 impl Database {

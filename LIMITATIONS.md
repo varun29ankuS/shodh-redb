@@ -32,7 +32,7 @@
 
 ## Backups
 
-- **File growth during a backup**: A backup keeps the commit that it copies, like a read transaction. Until it is complete, space freed by later commits is not reused, so the database file grows by about as much as is written in the meantime. Avoid very slow destinations while many changes are made.
+- **File growth during a backup**: A backup keeps the commit that it copies, like a read transaction. Until it is complete, space freed by later commits is not reused, so the database file grows by about as much as is written in the meantime. Avoid very slow destinations while many changes are made. Whenever the file grows, the commit that needs the space takes longer.
 
 - **Non-durable commits**: A backup has the last durable commit. Commits with `Durability::None` after it are not included.
 

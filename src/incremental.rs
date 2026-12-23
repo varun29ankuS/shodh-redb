@@ -21,7 +21,7 @@
 //! which depend on all of its content.
 
 use crate::atomic_file::{io_error, write_atomically};
-use crate::backup::{file_len, open_backup, read_at, verify_snapshot, write_at};
+use crate::backup::{file_len, open_backup, read_at, verify_and_repair_header, write_at};
 use crate::tree_store::{SnapshotHeader, visit_snapshot_pages};
 use crate::{Database, StorageError};
 use alloc::vec;
@@ -259,7 +259,7 @@ fn restore(full: &FullBackup, delta: &File, out: &mut File) -> Result<(), Storag
         }
     }
     // Detects damage to the full backup, as far as it is still used
-    verify_snapshot(out)
+    verify_and_repair_header(out)
 }
 
 impl Database {

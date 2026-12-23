@@ -291,10 +291,24 @@ jobs:
           tool: just@1.36.0
 
       - name: Build all
-        run: cargo build --all --all-targets --all-features
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            # For the bindings of RocksDB. It has to be set here, because macOS
+            # removes it when starting the shell.
+            export DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$(dirname "$(xcrun --find clang)")")/lib"
+          fi
+          cargo build --all --all-targets --all-features
 
       - name: Run tests
-        run: cargo test --all --all-features
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            # For the bindings of RocksDB. It has to be set here, because macOS
+            # removes it when starting the shell.
+            export DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$(dirname "$(xcrun --find clang)")")/lib"
+          fi
+          cargo test --all --all-features
         env:
           RUST_BACKTRACE: "1"
 

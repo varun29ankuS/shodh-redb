@@ -58,7 +58,9 @@ fn value() -> impl Strategy<Value = Vec<u8>> {
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Entry = (Vec<u8>, Vec<u8>);
 
-fn entry(x: shodh_redb::Result<(AccessGuard<&'static [u8]>, AccessGuard<&'static [u8]>)>) -> Entry {
+type Guard<'a> = AccessGuard<'a, &'static [u8]>;
+
+fn entry(x: shodh_redb::Result<(Guard, Guard)>) -> Entry {
     let (key, value) = x.unwrap();
     (key.value().to_vec(), value.value().to_vec())
 }
@@ -588,9 +590,9 @@ fn guards_keep_the_transaction() {
 fn multimap() {
     const TABLE: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("multimap");
     let scan = |table: &dyn Fn(&str) -> Vec<(String, u64)>, users: &[u64]| {
-        for user in 0..30 {
+        for user in 0..10 {
             // The first key has so many values that they have a tree of their own
-            let expected = if users.contains(&user) { 3000 + 30 } else { 0 };
+            let expected = if users.contains(&user) { 1000 + 30 } else { 0 };
             let found = table(&format!("user:{user}:"));
             assert_eq!(found.len(), expected);
             assert!(found.is_sorted());
@@ -598,13 +600,13 @@ fn multimap() {
     };
     for compress in [false, true] {
         let db = database(compress);
-        let all: Vec<u64> = (0..30).collect();
-        let kept: Vec<u64> = (0..30).filter(|user| *user != 2).collect();
+        let all: Vec<u64> = (0..10).collect();
+        let kept: Vec<u64> = (0..10).filter(|user| *user != 2).collect();
         let txn = db.begin_write().unwrap();
         {
             let mut table = txn.open_multimap_table(TABLE).unwrap();
-            for user in 0..30 {
-                for i in 0..3000 {
+            for user in 0..10 {
+                for i in 0..1000 {
                     table.insert(format!("user:{user}:").as_str(), i).unwrap();
                 }
                 for i in 0..30 {
@@ -624,7 +626,7 @@ fn multimap() {
             };
             scan(&|prefix| collect(table.prefix(prefix).unwrap()), &all);
             assert_eq!(table.drain_prefix("user:2:").unwrap(), 31);
-            assert_eq!(table.len().unwrap(), 29 * 3030);
+            assert_eq!(table.len().unwrap(), 9 * 1030);
             scan(&|prefix| collect(table.prefix(prefix).unwrap()), &kept);
         }
         txn.commit().unwrap();

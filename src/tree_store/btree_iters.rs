@@ -960,6 +960,7 @@ fn find_iter_unbounded<K: Key, V: Value>(
 
 // Returns a bool indicating whether the first entry pointed to by the state is included in the
 // queried range
+#[allow(clippy::too_many_arguments)]
 fn find_iter_left<K: Key, V: Value>(
     page: PageImpl,
     mut parent: Option<Box<RangeIterState>>,
@@ -1032,6 +1033,7 @@ fn find_iter_left<K: Key, V: Value>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_iter_right<K: Key, V: Value>(
     page: PageImpl,
     mut parent: Option<Box<RangeIterState>>,

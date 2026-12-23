@@ -1,6 +1,8 @@
 #[cfg(not(feature = "std"))]
 use crate::compat::Mutex;
 use crate::error::StorageError;
+#[cfg(feature = "std")]
+use crate::tree_store::SnapshotHeader;
 use crate::tree_store::TransactionalMemory;
 use crate::{Key, Result, Savepoint, TypeName, Value};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -451,6 +453,34 @@ impl TransactionTracker {
             .or_insert(1);
 
         Ok(id)
+    }
+
+    /// Prevents the reuse of all pages that the last durable commit needs, also
+    /// for its persistent savepoints and its history.
+    ///
+    /// They may need pages that the commit itself no longer uses. The commit has
+    /// only those that it has not removed, and what keeps their pages is released
+    /// after the commit that removes them. So it is still registered here, and
+    /// holding everything that is registered is enough.
+    ///
+    /// Each of the returned ids has to be passed to
+    /// [`deallocate_read_transaction`](Self::deallocate_read_transaction).
+    #[cfg(feature = "std")]
+    pub(crate) fn hold_durable_snapshot(
+        &self,
+        mem: &TransactionalMemory,
+    ) -> Result<(SnapshotHeader, Vec<TransactionId>)> {
+        let mut state = self.state.lock()?;
+        let snapshot = mem.durable_snapshot()?;
+        let id = snapshot.transaction_id();
+        state.live_read_transactions.entry(id).or_insert(0);
+        let mut ids = Vec::new();
+        for (id, count) in state.live_read_transactions.range_mut(..=id) {
+            *count += 1;
+            ids.push(*id);
+        }
+
+        Ok((snapshot, ids))
     }
 
     /// Atomically attempt to extend the read hold on an existing historical

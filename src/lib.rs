@@ -94,7 +94,7 @@ pub use error::{
 #[cfg(feature = "std")]
 pub use group_commit::{GroupCommitError, WriteBatch};
 #[cfg(feature = "std")]
-pub use incremental::{IncrementalBackupReport, IncrementalImportReport, IncrementalSnapshot};
+pub use incremental::IncrementalBackupReport;
 #[cfg(feature = "std")]
 pub use integrity_scanner::{IntegrityScannerConfig, IntegrityScannerHandle, ScanCycleResult};
 pub use key_prefix::KeyPrefix;
@@ -171,7 +171,11 @@ pub mod fuzzing {
     }
 }
 
+#[cfg(feature = "std")]
+mod atomic_file;
 pub mod backends;
+#[cfg(feature = "std")]
+mod backup;
 pub mod blob_store;
 pub mod cdc;
 mod compat;
@@ -182,7 +186,7 @@ pub mod error;
 #[cfg(feature = "std")]
 pub mod group_commit;
 #[cfg(feature = "std")]
-pub mod incremental;
+mod incremental;
 #[cfg(feature = "std")]
 pub mod integrity_scanner;
 pub mod ivfpq;

@@ -110,7 +110,17 @@ impl TableTreeContents {
         mem: &TransactionalMemory,
         fixed_value_size: Option<usize>,
     ) -> Option<usize> {
-        if self == Self::User && mem.compression().is_enabled() {
+        self.stored_value_size_with(mem.compression().is_enabled(), fixed_value_size)
+    }
+
+    /// Like `stored_value_size`, for any file. `compressed` is whether that
+    /// database is.
+    pub(super) fn stored_value_size_with(
+        self,
+        compressed: bool,
+        fixed_value_size: Option<usize>,
+    ) -> Option<usize> {
+        if self == Self::User && compressed {
             // The size of a compressed value depends on its content
             None
         } else {

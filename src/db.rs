@@ -36,8 +36,6 @@ use crate::{ReadTransaction, Result, WriteTransaction};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-#[cfg(feature = "std")]
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
 use core::marker::PhantomData;
@@ -813,6 +811,11 @@ impl Database {
     }
 
     #[cfg(feature = "std")]
+    pub(crate) fn get_transaction_tracker(&self) -> &Arc<TransactionTracker> {
+        &self.transaction_tracker
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn verify_primary_checksums(mem: Arc<TransactionalMemory>) -> Result<bool> {
         Self::verify_primary_checksums_except(mem, None)
     }
@@ -950,83 +953,6 @@ impl Database {
         Ok(all_corruptions)
     }
 
-    /// Creates a consistent backup of the database at the given path.
-    ///
-    /// The backup captures the last durable commit. The resulting file is a
-    /// valid redb database -- open it with [`Database::open`] (recommended,
-    /// handles any needed repair) or [`Builder::open`].
-    ///
-    /// # Blocking
-    ///
-    /// **This method blocks writers for the duration of the copy.** Read
-    /// transactions are unaffected and proceed concurrently.
-    ///
-    /// This is a deliberate change from the previous behaviour, which claimed
-    /// not to block writers and was not correct. `backup` copies the file
-    /// byte-for-byte via `read_raw`, reading the header at the start and the
-    /// remaining pages progressively afterwards -- it is not a point-in-time
-    /// snapshot. A read hold prevents pages from being *reclaimed*, but nothing
-    /// prevents the file itself from advancing underneath the copy: a
-    /// concurrent commit reallocates free pages, writes them, mutates region
-    /// headers in place, and can resize the file via `try_shrink` after
-    /// `raw_len()` was sampled. The result was a file whose header and
-    /// structure verified but whose leaf pages did not match their checksums --
-    /// a silently corrupt backup, produced exactly when a backup matters most.
-    ///
-    /// Holding the write lock removes the whole class: no commit can run, so no
-    /// page is freed, reallocated, or rewritten, and the file cannot change
-    /// length while it is being read. Correctness here outranks concurrency --
-    /// a backup that blocks is strictly better than one that lies.
-    ///
-    /// For a non-blocking snapshot, take a savepoint and copy at your leisure,
-    /// or run the backup against a quiesced database.
-    #[cfg(feature = "std")]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn backup(&self, path: impl AsRef<Path>) -> Result<(), StorageError> {
-        const CHUNK_SIZE: usize = 1024 * 1024; // 1 MB
-
-        // Acquire the write lock and hold it for the whole copy. Every mutation
-        // path -- commit, process_freed_pages, the allocator, try_shrink -- runs
-        // under this lock, so taking it freezes the on-disk state. The
-        // transaction is aborted at the end; it writes nothing.
-        //
-        // A read hold alone is insufficient. See the doc comment above.
-        let freeze_txn = self.begin_write().map_err(|e| e.into_storage_error())?;
-
-        let result = self.backup_locked(path.as_ref(), CHUNK_SIZE);
-
-        // Abort regardless of outcome so the write lock is always released.
-        let abort_result = freeze_txn.abort();
-        result.and(abort_result)
-    }
-
-    /// Copy the frozen database file. Caller must hold the write lock.
-    #[cfg(feature = "std")]
-    #[allow(clippy::cast_possible_truncation)]
-    fn backup_locked(&self, path: &Path, chunk_size: usize) -> Result<(), StorageError> {
-        use std::io::Write;
-
-        let file_len = self.mem.raw_len()?;
-        let mut dest = File::create(path).map_err(|e| StorageError::Io(BackendError::Io(e)))?;
-        let mut buf = vec![0u8; chunk_size];
-        let mut offset = 0u64;
-
-        while offset < file_len {
-            let remaining = (file_len - offset) as usize;
-            let to_read = remaining.min(chunk_size);
-            let chunk = &mut buf[..to_read];
-            self.mem.read_raw(offset, chunk)?;
-            dest.write_all(chunk)
-                .map_err(|e| StorageError::Io(BackendError::Io(e)))?;
-            offset += to_read as u64;
-        }
-
-        dest.sync_all()
-            .map_err(|e| StorageError::Io(BackendError::Io(e)))?;
-
-        Ok(())
-    }
-
     /// Verifies the integrity of a backup (or any redb database file) without modifying it.
     ///
     /// This is a standalone function that does not require an open [`Database`].
@@ -1049,8 +975,7 @@ impl Database {
             crate::tree_store::file_backend::FileBackend::new_internal(file, true)?,
         );
 
-        let (mem, header_valid) =
-            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, CompressionConfig::None)?;
+        let (mem, header_valid) = TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None)?;
 
         if level == VerifyLevel::Header {
             return Ok(VerifyReport {
@@ -1129,8 +1054,7 @@ impl Database {
             crate::tree_store::file_backend::FileBackend::new_internal(file, true)?,
         );
 
-        let (mem, _header_valid) =
-            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, CompressionConfig::None)?;
+        let (mem, _header_valid) = TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None)?;
         let mem = Arc::new(mem);
 
         // 2. Discover tables from the data root (user table tree)
@@ -2035,57 +1959,6 @@ impl Database {
             config,
         )
         .map_err(DatabaseError::from)
-    }
-
-    /// Export a logical incremental snapshot of all key/value changes since
-    /// `since_txn`.
-    ///
-    /// Requires [`Builder::set_history_retention()`] > 0 and `since_txn` must
-    /// still be within the retention window.
-    #[cfg(feature = "std")]
-    pub fn export_incremental(
-        &self,
-        since_txn: u64,
-    ) -> core::result::Result<crate::incremental::IncrementalSnapshot, StorageError> {
-        crate::incremental::export_incremental(self, since_txn)
-    }
-
-    /// Apply an incremental snapshot to this database.
-    ///
-    /// Performs a logical replay: upserted entries are inserted, deleted
-    /// entries are removed, and dropped tables are deleted. Executes as a
-    /// single atomic write transaction.
-    #[cfg(feature = "std")]
-    pub fn import_incremental(
-        &self,
-        snapshot: &crate::incremental::IncrementalSnapshot,
-    ) -> core::result::Result<crate::incremental::IncrementalImportReport, StorageError> {
-        crate::incremental::import_incremental(self, snapshot)
-    }
-
-    /// Write an incremental delta file containing only changes since `since_txn`.
-    ///
-    /// The destination file is a portable delta (not a valid database file)
-    /// that can be applied with [`apply_incremental_backup()`](Self::apply_incremental_backup).
-    #[cfg(feature = "std")]
-    pub fn backup_incremental(
-        &self,
-        dest: impl AsRef<std::path::Path>,
-        since_txn: u64,
-    ) -> core::result::Result<crate::incremental::IncrementalBackupReport, StorageError> {
-        crate::incremental::backup_incremental(self, dest.as_ref(), since_txn)
-    }
-
-    /// Apply an incremental delta file produced by [`backup_incremental()`](Self::backup_incremental).
-    ///
-    /// Reads the file, verifies its SHA-256 integrity, and performs a logical
-    /// import identical to [`import_incremental()`](Self::import_incremental).
-    #[cfg(feature = "std")]
-    pub fn apply_incremental_backup(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> core::result::Result<crate::incremental::IncrementalImportReport, StorageError> {
-        crate::incremental::apply_incremental_backup(self, path.as_ref())
     }
 
     #[cfg_attr(not(debug_assertions), expect(dead_code))]

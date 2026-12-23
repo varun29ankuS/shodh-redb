@@ -130,7 +130,7 @@ const CDC_LOG_TABLE: SystemTableDefinition<CdcKey, CdcRecord> =
     SystemTableDefinition::new("cdc_log");
 const CDC_CURSOR_TABLE: SystemTableDefinition<&str, u64> =
     SystemTableDefinition::new("cdc_cursors");
-const HISTORY_TABLE: SystemTableDefinition<u64, HistorySnapshot> =
+pub(crate) const HISTORY_TABLE: SystemTableDefinition<u64, HistorySnapshot> =
     SystemTableDefinition::new("transaction_history");
 // ---------------------------------------------------------------------------
 // HistorySnapshot -- fixed-width Value for time-travel history table
@@ -3215,6 +3215,7 @@ impl WriteTransaction {
         // so previously freed pages are already returned to the buddy allocator.
 
         let mut system_tables = self.system_tables.lock();
+        let mut pruned_history = vec![];
 
         // Save history snapshot for time-travel reads.
         // Must happen before flush_table_root_updates() so the history table
@@ -3265,8 +3266,7 @@ impl WriteTransaction {
                 let to_remove = all_keys.len() - retention;
                 for key in &all_keys[..to_remove] {
                     history_table.remove(key)?;
-                    self.transaction_tracker
-                        .deallocate_history_hold(TransactionId::new(*key))?;
+                    pruned_history.push(TransactionId::new(*key));
                 }
             }
         }
@@ -3424,6 +3424,12 @@ impl WriteTransaction {
             self.two_phase_commit,
             self.shrink_policy,
         )?;
+
+        // Until the commit, the last durable state still has these, and a backup
+        // of it needs their pages.
+        for id in pruned_history {
+            self.transaction_tracker.deallocate_history_hold(id)?;
+        }
 
         // Mark any pending non-durable commits as fully committed.
         self.transaction_tracker
@@ -4027,11 +4033,6 @@ impl ReadTransaction {
             #[cfg(feature = "metrics")]
             db_metrics,
         })
-    }
-
-    #[cfg(feature = "std")]
-    pub(crate) fn table_tree(&self) -> &TableTree {
-        &self.tree
     }
 
     /// Open the given table

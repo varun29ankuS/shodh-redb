@@ -59,6 +59,24 @@ pub(super) fn is_leaf_intact<T: Page>(
     expected: Checksum,
     mem: &TransactionalMemory,
 ) -> Result<bool> {
+    is_leaf_intact_with(
+        page,
+        fixed_key_size,
+        fixed_value_size,
+        expected,
+        mem.compression().is_enabled(),
+    )
+}
+
+/// Like [`is_leaf_intact`], for a page of any file. `compressed` is whether that
+/// database is.
+pub(super) fn is_leaf_intact_with<T: Page>(
+    page: &T,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+    expected: Checksum,
+    compressed: bool,
+) -> Result<bool> {
     let checksum = leaf_checksum(page, fixed_key_size, fixed_value_size);
     if checksum
         .as_ref()
@@ -68,7 +86,7 @@ pub(super) fn is_leaf_intact<T: Page>(
     }
     // The values of user tables have no fixed size, and those of the subtrees of
     // a multimap have none at all
-    if mem.compression().is_enabled()
+    if compressed
         && fixed_value_size.is_some_and(|size| size > 0)
         && leaf_checksum(page, fixed_key_size, None).is_ok_and(|checksum| checksum == expected)
     {

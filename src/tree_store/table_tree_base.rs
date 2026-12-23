@@ -127,6 +127,12 @@ impl InternalTableDefinition {
         }
     }
 
+    /// Whether this is not the result of invalid metadata, see `rejected`.
+    #[cfg(feature = "std")]
+    pub(super) fn is_valid(&self) -> bool {
+        self.private_get_key_alignment() != 0
+    }
+
     pub(super) fn set_header(&mut self, root: Option<BtreeHeader>, length: u64) {
         match self {
             InternalTableDefinition::Normal {

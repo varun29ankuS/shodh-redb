@@ -226,6 +226,25 @@ impl DatabaseHeader {
         &mut self.transaction_slots[self.primary_slot ^ 1]
     }
 
+    /// A header for a file that only has the last durable commit.
+    ///
+    /// Both slots describe it, so that damage to one of them is harmless. The
+    /// allocator state is not taken from the file, but rebuilt when it is opened,
+    /// which also verifies all checksums.
+    #[cfg(feature = "std")]
+    pub(super) fn for_snapshot(&self, layout: DatabaseLayout) -> Self {
+        let slot = self.primary_slot().clone();
+        let mut result = Self {
+            primary_slot: 0,
+            recovery_required: true,
+            two_phase_commit: false,
+            transaction_slots: [slot.clone(), slot],
+            ..self.clone()
+        };
+        result.set_layout(layout);
+        result
+    }
+
     pub(super) fn swap_primary_slot(&mut self) {
         self.primary_slot ^= 1;
     }

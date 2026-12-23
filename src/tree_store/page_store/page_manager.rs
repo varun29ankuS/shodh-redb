@@ -16,6 +16,8 @@ use crate::tree_store::page_store::header::{
 };
 use crate::tree_store::page_store::layout::DatabaseLayout;
 use crate::tree_store::page_store::region::{Allocators, RegionTracker};
+#[cfg(feature = "std")]
+use crate::tree_store::page_store::snapshot::SnapshotHeader;
 use crate::tree_store::page_store::{PageImpl, PageMut, hash128_with_seed};
 use crate::tree_store::read_verify::SamplingRng;
 use crate::tree_store::{Page, PageNumber, PageTrackerPolicy};
@@ -104,6 +106,10 @@ pub(crate) fn xxh3_checksum(data: &[u8]) -> Checksum {
 
 struct InMemoryState {
     header: DatabaseHeader,
+    // The layout of the last durable commit. The one in the header changes
+    // before the commit that it belongs to is complete.
+    #[cfg(feature = "std")]
+    durable_layout: DatabaseLayout,
     // Design: initialized to a sentinel and overwritten during Database::open().
     // Making this Option would propagate unwrap/expect through all read paths.
     allocators: Allocators,
@@ -112,7 +118,12 @@ struct InMemoryState {
 impl InMemoryState {
     fn new(header: DatabaseHeader) -> Result<Self> {
         let allocators = Allocators::new(header.layout())?;
-        Ok(Self { header, allocators })
+        Ok(Self {
+            #[cfg(feature = "std")]
+            durable_layout: header.layout(),
+            header,
+            allocators,
+        })
     }
 
     // Region indexes come from PageNumbers parsed off disk, so they can point
@@ -595,7 +606,6 @@ impl TransactionalMemory {
         storage: Box<dyn StorageBackend>,
         page_size: usize,
         region_size: Option<u64>,
-        compression: CompressionConfig,
     ) -> core::result::Result<(Self, bool), DatabaseError> {
         let _region_size = region_size.unwrap_or(MAX_USABLE_REGION_SPACE);
         #[allow(clippy::cast_possible_truncation)]
@@ -661,6 +671,7 @@ impl TransactionalMemory {
         }
         let actual_region_size = layout.full_region_layout().len();
         let region_header_size = layout.full_region_layout().data_section().start;
+        let compression = header.compression;
         let state = InMemoryState::new(header)?;
 
         let mem = Self {
@@ -867,7 +878,13 @@ impl TransactionalMemory {
 
         self.needs_recovery
             .store(header.recovery_required, Ordering::Release);
-        self.state.lock().header = header;
+        let mut state = self.state.lock();
+        #[cfg(feature = "std")]
+        {
+            state.durable_layout = header.layout();
+        }
+        state.header = header;
+        drop(state);
         // Non-durable commits are gone. The other slot is now the commit before
         // the last durable one, not a later one.
         self.read_from_secondary.store(false, Ordering::Release);
@@ -1579,6 +1596,10 @@ impl TransactionalMemory {
             return Err(StorageError::Internal(alloc::string::String::from(
                 "Secondary slot transaction_id changed unexpectedly during commit",
             )));
+        }
+        #[cfg(feature = "std")]
+        {
+            state.durable_layout = header.layout();
         }
         state.header = header;
         self.read_from_secondary.store(false, Ordering::Release);
@@ -2553,10 +2574,11 @@ impl TransactionalMemory {
         Ok(())
     }
 
-    /// Get the raw file length of the underlying storage
+    /// Describes the last durable commit.
     #[cfg(feature = "std")]
-    pub(crate) fn raw_len(&self) -> Result<u64> {
-        self.storage.raw_file_len()
+    pub(crate) fn durable_snapshot(&self) -> Result<SnapshotHeader> {
+        let state = self.state.lock();
+        SnapshotHeader::new(&state.header, state.durable_layout)
     }
 
     pub(crate) fn close(&self) -> Result {

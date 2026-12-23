@@ -30,6 +30,16 @@
 
 - **Prefixes**: The keys of a table can be scanned by prefix if they are byte strings, strings, byte arrays or tuples, but not if they are of a user-defined type. The elements of a tuple prefix must be equal to those of the key: a prefix of a string inside a tuple is not supported.
 
+## Backups
+
+- **File growth during a backup**: A backup keeps the commit that it copies, like a read transaction. Until it is complete, space freed by later commits is not reused, so the database file grows by about as much as is written in the meantime. Avoid very slow destinations while many changes are made.
+
+- **Non-durable commits**: A backup has the last durable commit. Commits with `Durability::None` after it are not included.
+
+- **Incremental backups read everything**: They are small, but making one reads all of the database and most of the full backup.
+
+- **Files only**: Backups are written to files, so they need the `std` feature.
+
 ## TTL
 
 - **Lazy eviction**: Expired entries are not removed automatically. Call `purge_expired()` on each TTL table to reclaim space from expired entries. Purge frequency should be proportional to write rate — high-throughput tables may need purging every few seconds, low-write tables every few minutes. The cost of `purge_expired()` is O(expired entries), not O(total entries). File size grows monotonically until expired entries are purged and `compact()` is called.

@@ -422,6 +422,7 @@ dependencies = [
  "libfuzzer-sys",
  "rand",
  "rand_distr",
+ "sha2",
  "shodh-redb",
  "tempfile",
 ]

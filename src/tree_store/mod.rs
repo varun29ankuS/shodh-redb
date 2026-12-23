@@ -4,6 +4,8 @@ mod btree_iters;
 mod btree_mutator;
 mod page_store;
 pub(crate) mod read_verify;
+#[cfg(feature = "std")]
+mod snapshot_pages;
 mod table_tree;
 mod table_tree_base;
 
@@ -21,8 +23,6 @@ pub(crate) use btree_base::{
 pub(crate) use btree_iters::{AllPageNumbersBtreeIter, BtreeExtractIf, BtreeRangeIter};
 pub use btree_iters::{RawEntryGuard, RawEntryIter};
 #[cfg(feature = "std")]
-pub(crate) use page_store::ReadOnlyBackend;
-#[cfg(feature = "std")]
 pub use page_store::file_backend;
 #[cfg(feature = "embedded-storage")]
 pub use page_store::flash_backend::NorFlashRange;
@@ -33,5 +33,9 @@ pub(crate) use page_store::{
     PageTrackerPolicy, SerializedSavepoint, ShrinkPolicy, TransactionalMemory, Xxh3StreamHasher,
     decompress_value, hash64_with_seed, hash128_with_seed, store_uncompressed,
 };
+#[cfg(feature = "std")]
+pub(crate) use page_store::{ReadOnlyBackend, SnapshotHeader};
+#[cfg(feature = "std")]
+pub(crate) use snapshot_pages::visit_snapshot_pages;
 pub(crate) use table_tree::{PageListMut, TableTree, TableTreeContents, TableTreeMut};
 pub(crate) use table_tree_base::{InternalTableDefinition, TableType};

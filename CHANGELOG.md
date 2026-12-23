@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+* **Backups no longer stop writes.** `Database::backup` held the write lock
+  while it copied the file. Now it copies the last durable commit while writes
+  continue. It verifies every page, and an existing backup is only replaced by a
+  complete one. Opening a backup reads all of it once.
+* **Breaking: new incremental backups.** The earlier ones silently left out
+  blobs, multimap tables, TTL tables and other data. `backup_incremental` now
+  takes a full backup instead of a transaction id, and has everything.
+  `restore_incremental` and `restore_backup` create a database from backups and
+  verify them. Files of the earlier format cannot be read. `export_incremental`,
+  `import_incremental`, `apply_incremental_backup`, `IncrementalSnapshot` and
+  `IncrementalImportReport` were removed.
 * **Blobs written by 0.4 are readable again.** 0.5.0 changed where blobs are
   stored without converting existing ones: 0.5 and 0.6 report them as corrupted,
   and may replace them, because they number new blobs from zero. Opening a
@@ -82,6 +93,9 @@
   * `compact` reports open transactions and savepoints instead of blocking, and
     no longer makes the file larger.
   * Aborted transactions with savepoints no longer leak pages.
+  * `verify_backup` failed for valid compressed databases with multimap tables.
+  * With a read transaction open during non-durable commits, pages could stay
+    unused until the next repair.
   * The storage backend is closed exactly once, also after an I/O error.
 * **Types:** a tuple, `Option`, `Vec` or array of a user-defined type no longer
   matches the one of a built-in type with the same name. Existing tables still

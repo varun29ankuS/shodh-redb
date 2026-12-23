@@ -123,10 +123,30 @@ impl SerializedSavepoint<'_> {
         }
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn user_root(&self) -> Result<Option<BtreeHeader>, crate::StorageError> {
+        Ok(self.parse()?.3)
+    }
+
     pub(crate) fn to_savepoint(
         &self,
         transaction_tracker: Arc<TransactionTracker>,
     ) -> Result<Savepoint, crate::StorageError> {
+        let (version, id, transaction_id, user_root) = self.parse()?;
+        Ok(Savepoint {
+            version,
+            id,
+            transaction_id,
+            user_root,
+            transaction_tracker,
+            ephemeral: false,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse(
+        &self,
+    ) -> Result<(u8, SavepointId, TransactionId, Option<BtreeHeader>), crate::StorageError> {
         let data = self.data();
         let expected_len = size_of::<u8>()
             + size_of::<u64>()
@@ -189,14 +209,12 @@ impl SerializedSavepoint<'_> {
             None
         };
 
-        Ok(Savepoint {
+        Ok((
             version,
-            id: SavepointId(id),
-            transaction_id: TransactionId::new(transaction_id),
+            SavepointId(id),
+            TransactionId::new(transaction_id),
             user_root,
-            transaction_tracker,
-            ephemeral: false,
-        })
+        ))
     }
 }
 

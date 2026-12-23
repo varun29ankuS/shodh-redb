@@ -228,6 +228,18 @@ they are not ordered by their bytes; scanning them by prefix does not compile.
 
 Multiple values per key for tag indices, inverted lookups, and many-to-many relationships.
 
+### Backups
+
+Full and incremental backups of an open database, without stopping writes. Each has exactly the content of one durable commit, and is verified when it is made and when it is restored.
+
+```rust
+db.backup("sunday.backup")?;
+// later: only what has changed since
+db.backup_incremental("monday.delta", "sunday.backup")?;
+
+Database::restore_incremental("sunday.backup", "monday.delta", "restored.db")?;
+```
+
 ### Group commit
 
 Batched fsync for write-heavy workloads. Multiple operations share a single transaction and disk sync.

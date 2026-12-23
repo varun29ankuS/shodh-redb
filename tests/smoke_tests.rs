@@ -3549,74 +3549,35 @@ fn transaction_history_info() {
     }
 }
 
-// --- Incremental export / import ------------------------------------
+// --- Incremental backup ---------------------------------------------
 
 #[test]
-fn incremental_export_import() {
+fn incremental_backup_and_restore() {
     let tmpfile = create_tempfile();
-    let mut builder = Database::builder();
-    builder.set_history_retention(10);
-    let db = builder.create(tmpfile.path()).unwrap();
+    let db = Database::create(tmpfile.path()).unwrap();
+    let insert = |key: &str, value: u64| {
+        let txn = db.begin_write().unwrap();
+        {
+            let mut t = txn.open_table(KV_TABLE).unwrap();
+            t.insert(key, &value).unwrap();
+        }
+        txn.commit().unwrap();
+    };
 
-    // First commit creates a snapshot
-    let txn = db.begin_write().unwrap();
-    {
-        let mut t = txn.open_table(KV_TABLE).unwrap();
-        t.insert("inc0", &0u64).unwrap();
-    }
-    txn.commit().unwrap();
+    insert("backup_base", 0);
+    let full = create_tempfile();
+    db.backup(full.path()).unwrap();
+    insert("backup_inc", 1);
+    let delta = create_tempfile();
+    let report = db.backup_incremental(delta.path(), full.path()).unwrap();
+    assert!(report.changed_bytes < report.database_bytes);
 
-    // Get the first retained snapshot ID
-    let history = db.transaction_history().unwrap();
-    assert!(!history.is_empty());
-    let base_txn = history[0].transaction_id;
-
-    // Second commit adds more data
-    let txn = db.begin_write().unwrap();
-    {
-        let mut t = txn.open_table(KV_TABLE).unwrap();
-        t.insert("inc1", &1u64).unwrap();
-    }
-    txn.commit().unwrap();
-
-    // Export incremental snapshot since base
-    let snapshot = db.export_incremental(base_txn).unwrap();
-    assert!(snapshot.total_upserts() > 0);
-}
-
-// --- Incremental backup to file -------------------------------------
-
-#[test]
-fn incremental_backup_to_file() {
-    let tmpfile = create_tempfile();
-    let mut builder = Database::builder();
-    builder.set_history_retention(10);
-    let db = builder.create(tmpfile.path()).unwrap();
-
-    // First commit
-    let txn = db.begin_write().unwrap();
-    {
-        let mut t = txn.open_table(KV_TABLE).unwrap();
-        t.insert("backup_base", &0u64).unwrap();
-    }
-    txn.commit().unwrap();
-
-    let history = db.transaction_history().unwrap();
-    let base_txn = history[0].transaction_id;
-
-    // Second commit
-    let txn = db.begin_write().unwrap();
-    {
-        let mut t = txn.open_table(KV_TABLE).unwrap();
-        t.insert("backup_inc", &1u64).unwrap();
-    }
-    txn.commit().unwrap();
-
-    let backup_file = create_tempfile();
-    db.backup_incremental(backup_file.path(), base_txn).unwrap();
-
-    // Verify the backup file exists and has content
-    assert!(backup_file.path().exists());
+    let restored = create_tempfile();
+    Database::restore_incremental(full.path(), delta.path(), restored.path()).unwrap();
+    let db = Database::open(restored.path()).unwrap();
+    let t = db.begin_read().unwrap().open_table(KV_TABLE).unwrap();
+    assert_eq!(t.get("backup_base").unwrap().unwrap().value(), 0);
+    assert_eq!(t.get("backup_inc").unwrap().unwrap().value(), 1);
 }
 
 // --- ReadOnlyDatabase -----------------------------------------------

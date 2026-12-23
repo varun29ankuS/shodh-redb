@@ -36,7 +36,11 @@ use core::ops::{RangeBounds, RangeFull};
 
 /// The bytes of a [`DynamicCollection`], given an outer leaf's stored value.
 fn decode_collection<'a>(mem: &TransactionalMemory, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
-    if mem.compression().is_enabled() {
+    decode_collection_with(mem.compression().is_enabled(), stored)
+}
+
+fn decode_collection_with(compressed: bool, stored: &[u8]) -> Result<Cow<'_, [u8]>> {
+    if compressed {
         decompress_value(stored)
     } else {
         Ok(Cow::Borrowed(stored))
@@ -228,7 +232,8 @@ pub(crate) fn verify_tree_and_subtree_checksums(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
+            let subtree_roots =
+                parse_subtree_roots(mem.compression().is_enabled(), &page, key_size, value_size)?;
             for header in subtree_roots {
                 if !RawBtree::new(Some(header), value_size, <()>::fixed_width(), mem.clone())
                     .verify_checksum()?
@@ -272,7 +277,8 @@ pub(crate) fn verify_tree_and_subtree_checksums_detailed(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
+            let subtree_roots =
+                parse_subtree_roots(mem.compression().is_enabled(), &page, key_size, value_size)?;
             for sub_header in subtree_roots {
                 let sub_tree = RawBtree::new(
                     Some(sub_header),
@@ -317,7 +323,8 @@ pub(crate) fn verify_tree_and_subtree_structure(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
+            let subtree_roots =
+                parse_subtree_roots(mem.compression().is_enabled(), &page, key_size, value_size)?;
             for sub_header in subtree_roots {
                 let sub_tree = RawBtree::new(
                     Some(sub_header),
@@ -509,8 +516,10 @@ pub(crate) fn finalize_tree_and_subtree_checksums(
     Ok(root)
 }
 
-fn parse_subtree_roots<T: Page>(
-    mem: &TransactionalMemory,
+/// The subtrees that a page of the outer tree of a multimap refers to.
+/// `compressed` is whether the database is.
+pub(crate) fn parse_subtree_roots<T: Page>(
+    compressed: bool,
     page: &T,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
@@ -528,7 +537,7 @@ fn parse_subtree_roots<T: Page>(
                 let entry = accessor
                     .entry(i)
                     .ok_or_else(|| StorageError::invalid_entry_index(page.get_page_number(), i))?;
-                let collection = decode_collection(mem, entry.value())?;
+                let collection = decode_collection_with(compressed, entry.value())?;
                 let collection = <&DynamicCollection<()>>::from_bytes(&collection);
                 if matches!(collection.collection_type()?, SubtreeV2) {
                     result.push(collection.as_subtree());
@@ -582,9 +591,12 @@ impl UntypedMultiBtree {
             let page = self.mem.get_page(path.page_number())?;
             match page.memory()[0] {
                 LEAF => {
-                    for header in
-                        parse_subtree_roots(&self.mem, &page, self.key_width, self.value_width)?
-                    {
+                    for header in parse_subtree_roots(
+                        self.mem.compression().is_enabled(),
+                        &page,
+                        self.key_width,
+                        self.value_width,
+                    )? {
                         let subtree = UntypedBtree::new(
                             Some(header),
                             self.mem.clone(),

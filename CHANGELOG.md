@@ -58,8 +58,6 @@
     snapshot is in the way.
   * `run` returns when readers are in the way, and has no limit of 10,000 steps.
   * Compaction in steps reports damaged pages instead of copying them.
-* Pages that commits with `Durability::None` replaced while there was a reader are
-  now released after the next durable commit. Before, they were lost until a repair.
 * `compact()` also reports damaged pages. Before, it copied them and gave them a
   valid checksum, so that the damage could no longer be found.
 * On storage of fixed capacity, space that was freed can be used at once.

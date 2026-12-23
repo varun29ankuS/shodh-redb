@@ -240,6 +240,21 @@ db.backup_incremental("monday.delta", "sunday.backup")?;
 Database::restore_incremental("sunday.backup", "monday.delta", "restored.db")?;
 ```
 
+### Compaction
+
+`Database::start_compaction` makes the file smaller while the database is in use, in steps that take about as long as you allow. A slow sync of the storage can make a step take longer.
+
+```rust
+let compaction = db.start_compaction()?;
+loop {
+    let progress = compaction.step_for(Duration::from_millis(20))?;
+    // `blocked` says what keeps old pages in use, such as a long read transaction
+    if progress.complete || progress.blocked.is_some() {
+        break;
+    }
+}
+```
+
 ### Group commit
 
 Batched fsync for write-heavy workloads. Multiple operations share a single transaction and disk sync.
@@ -307,6 +322,8 @@ On little-endian targets (x86, ARM LE, RISC-V LE), `FixedVec` and `DynVec` use b
 
 ## Microcontrollers and `no_std`
 
+**Experimental:** tested on simulated flash with power cuts, but not on a real board yet.
+
 The core library compiles with `#![no_std]` (disable the `std` feature). Vector types, distance functions, quantization, IVF-PQ indexing, and the B-tree engine all work without the standard library. Targets: wasm32, ARM Cortex-M, RISC-V bare metal.
 
 The `std` feature adds file backends, TTL tables, group commit, and AVX2 distance functions on x86_64. NEON on 64-bit ARM does not need it.
@@ -315,7 +332,7 @@ The `std` feature adds file backends, TTL tables, group commit, and AVX2 distanc
 
 **What it needs:** a heap and at least 96 KB of flash. The [device check](embedded/README.md), which has a table and a small vector index, stays below 120 KB of heap. `Builder::set_cache_size` and `Builder::set_region_size` control memory use.
 
-**Running it on a board:** [`embedded`](embedded/README.md) has firmware for the ESP32, S3, C3, C6 and H2, and explains how to add other boards. CI runs the same check on simulated flash with power cuts; it has not been confirmed on a real board yet.
+**Running it on a board:** [`embedded`](embedded/README.md) has firmware for the ESP32, S3, C3, C6 and H2, and explains how to add other boards. CI runs the same check on simulated flash with power cuts.
 
 ---
 

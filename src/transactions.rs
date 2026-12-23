@@ -3775,12 +3775,20 @@ impl ReadTransaction {
                 fixed_key_size,
                 fixed_value_size,
                 ..
-            } => Ok(ReadOnlyUntypedTable::new(
-                table_root,
-                fixed_key_size,
-                fixed_value_size,
-                self.mem.clone(),
-            )),
+            } => {
+                // A compressed database stores fixed-width values variable-width.
+                let stored_value_size = if self.mem.compression().is_enabled() {
+                    None
+                } else {
+                    fixed_value_size
+                };
+                Ok(ReadOnlyUntypedTable::new(
+                    table_root,
+                    fixed_key_size,
+                    stored_value_size,
+                    self.mem.clone(),
+                ))
+            }
             InternalTableDefinition::Multimap { .. } => {
                 Err(TableError::Storage(StorageError::Internal(
                     "unexpected multimap table type when opening untyped normal table".to_string(),

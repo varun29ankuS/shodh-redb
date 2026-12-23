@@ -165,6 +165,20 @@ pub struct AccessGuard<'a, V: Value + 'static> {
     _lifetime: PhantomData<&'a ()>,
 }
 
+/// The bytes of a stored value, whose range was read from the page itself.
+///
+/// An empty value is stored without the flags byte every other value has.
+fn stored_value<'a>(page: &'a [u8], range: &Range<usize>) -> Result<&'a [u8]> {
+    page.get(range.clone()).ok_or_else(|| {
+        StorageError::Corrupted(format!(
+            "value range {}..{} is outside its {}-byte page",
+            range.start,
+            range.end,
+            page.len()
+        ))
+    })
+}
+
 impl<V: Value + 'static> AccessGuard<'_, V> {
     pub(crate) fn with_page(page: PageImpl, range: Range<usize>) -> Self {
         Self {
@@ -181,11 +195,11 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
     /// Construct an `AccessGuard` for a value, decompressing if needed.
     /// Only call for values from compressed databases.
     pub(crate) fn with_page_decompress(page: PageImpl, range: Range<usize>) -> Result<Self> {
-        let raw = &page.memory()[range.clone()];
-        match decompress_value(raw)? {
-            Cow::Borrowed(_) => {
-                // Uncompressed passthrough -- flags byte stripped, data starts at offset+1
-                Ok(Self::with_page(page, (range.start + 1)..range.end))
+        match decompress_value(stored_value(page.memory(), &range)?)? {
+            // Uncompressed passthrough -- the value is the end of the stored bytes
+            Cow::Borrowed(value) => {
+                let start = range.end - value.len();
+                Ok(Self::with_page(page, start..range.end))
             }
             Cow::Owned(decompressed) => Ok(Self::with_owned_value(decompressed)),
         }
@@ -205,11 +219,11 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
 
     /// Construct an `AccessGuard` for a value from an Arc page, decompressing if needed.
     pub(crate) fn with_arc_page_decompress(page: Arc<[u8]>, range: Range<usize>) -> Result<Self> {
-        let raw = &page[range.clone()];
-        match decompress_value(raw)? {
-            Cow::Borrowed(_) => {
-                // Uncompressed -- flags byte stripped, skip 1 byte
-                Ok(Self::with_arc_page(page, (range.start + 1)..range.end))
+        match decompress_value(stored_value(&page, &range)?)? {
+            // Uncompressed passthrough -- the value is the end of the stored bytes
+            Cow::Borrowed(value) => {
+                let start = range.end - value.len();
+                Ok(Self::with_arc_page(page, start..range.end))
             }
             Cow::Owned(decompressed) => Ok(Self::with_owned_value(decompressed)),
         }
@@ -231,10 +245,7 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
     /// Construct an `AccessGuard` with an owned value, decompressing if needed.
     pub(crate) fn with_owned_value_decompress(value: Vec<u8>) -> Result<Self> {
         match decompress_value(&value)? {
-            Cow::Borrowed(_) => {
-                // Not compressed envelope -- strip flags byte
-                Ok(Self::with_owned_value(value[1..].to_vec()))
-            }
+            Cow::Borrowed(value) => Ok(Self::with_owned_value(value.to_vec())),
             Cow::Owned(decompressed) => Ok(Self::with_owned_value(decompressed)),
         }
     }
@@ -280,10 +291,7 @@ impl<V: Value + 'static> AccessGuard<'_, V> {
         }
         let raw = &page.memory()[offset..end];
         let decompressed_value = match decompress_value(raw)? {
-            Cow::Borrowed(_) => {
-                // Uncompressed -- strip flags byte
-                Some(raw[1..].to_vec().into_boxed_slice())
-            }
+            Cow::Borrowed(value) => Some(value.to_vec().into_boxed_slice()),
             Cow::Owned(decompressed) => Some(decompressed.into_boxed_slice()),
         };
         Ok(Self {
@@ -606,6 +614,13 @@ impl<V: Value + 'static> AccessGuardMutInPlace<'_, V> {
             _value_type: Default::default(),
             _lifetime: Default::default(),
         }
+    }
+
+    /// Exclude the first `prefix` bytes, which belong to the storage format.
+    pub(crate) fn skip_prefix(&mut self, prefix: usize) {
+        debug_assert!(prefix <= self.len);
+        self.offset += prefix;
+        self.len -= prefix;
     }
 }
 

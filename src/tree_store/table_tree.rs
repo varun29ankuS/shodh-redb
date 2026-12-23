@@ -154,15 +154,10 @@ impl TableTree {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
                     if !verify_tree_and_subtree_checksums(
                         table_root,
                         fixed_key_size,
-                        effective_value_size,
+                        fixed_value_size,
                         self.mem.clone(),
                     )? {
                         return Ok(false);
@@ -224,15 +219,10 @@ impl TableTree {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
                     let (pages, mut corruptions) = verify_tree_and_subtree_checksums_detailed(
                         table_root,
                         fixed_key_size,
-                        effective_value_size,
+                        fixed_value_size,
                         self.mem.clone(),
                     )?;
                     total_pages += pages;
@@ -291,15 +281,10 @@ impl TableTree {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
                     let mut corruptions = verify_tree_and_subtree_structure(
                         table_root,
                         fixed_key_size,
-                        effective_value_size,
+                        fixed_value_size,
                         self.mem.clone(),
                     )?;
                     for c in &mut corruptions {
@@ -567,15 +552,10 @@ impl TableTreeMut<'_> {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
                     *table_root = finalize_tree_and_subtree_checksums(
                         new_root,
                         fixed_key_size,
-                        effective_value_size,
+                        fixed_value_size,
                         self.mem.clone(),
                     )?;
                     *table_length = new_length;
@@ -963,16 +943,11 @@ impl TableTreeMut<'_> {
                     fixed_value_size,
                     ..
                 } => {
-                    let effective_value_size = if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        fixed_value_size
-                    };
                     let subtree_stats = multimap_btree_stats(
                         table_root.map(|x| x.root),
                         &self.mem,
                         fixed_key_size,
-                        effective_value_size,
+                        fixed_value_size,
                     )?;
                     max_subtree_height = max(max_subtree_height, subtree_stats.tree_height);
                     total_stored_bytes += subtree_stats.stored_leaf_bytes;

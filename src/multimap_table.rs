@@ -12,10 +12,11 @@ use crate::tree_store::{
     BtreeRangeIter, BtreeStats, Checksum, DEFERRED, LEAF, LeafAccessor, LeafMutator,
     MAX_PAIR_LENGTH, MAX_TREE_DEPTH, MAX_VALUE_LENGTH, Page, PageHint, PageNumber, PagePath,
     PageTrackerPolicy, RawBtree, RawLeafBuilder, TransactionalMemory, UntypedBtree,
-    UntypedBtreeMut, btree_stats,
+    UntypedBtreeMut, btree_stats, decompress_value, store_uncompressed,
 };
 use crate::types::{Key, TypeName, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -27,6 +28,30 @@ use core::marker::PhantomData;
 use core::mem;
 use core::mem::size_of;
 use core::ops::{RangeBounds, RangeFull};
+
+// A compressed database stores the outer tree's values, the collections, in the
+// same envelope as the values of any other table. Subtrees are never compressed:
+// their values are empty, and their keys stay as they are in every table.
+
+/// The bytes of a [`DynamicCollection`], given an outer leaf's stored value.
+fn decode_collection<'a>(mem: &TransactionalMemory, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    if mem.compression().is_enabled() {
+        decompress_value(stored)
+    } else {
+        Ok(Cow::Borrowed(stored))
+    }
+}
+
+/// The value to store in an outer leaf to refer to a subtree. Its length does
+/// not depend on `header`, so it can replace another one in place.
+fn stored_subtree(mem: &TransactionalMemory, header: BtreeHeader) -> Vec<u8> {
+    let collection = UntypedDynamicCollection::make_subtree_data(header);
+    if mem.compression().is_enabled() {
+        store_uncompressed(&collection)
+    } else {
+        collection
+    }
+}
 
 pub(crate) fn multimap_btree_stats(
     root: Option<PageNumber>,
@@ -75,8 +100,8 @@ fn multimap_stats_helper(
                 let entry = accessor
                     .entry(i)
                     .ok_or_else(|| StorageError::invalid_entry_index(page_number, i))?;
-                let collection: &UntypedDynamicCollection =
-                    UntypedDynamicCollection::new(entry.value());
+                let collection = decode_collection(mem, entry.value())?;
+                let collection = UntypedDynamicCollection::new(&collection);
                 match collection.collection_type()? {
                     Inline => {
                         let inline_accessor = LeafAccessor::new(
@@ -102,8 +127,8 @@ fn multimap_stats_helper(
                 let entry = accessor
                     .entry(i)
                     .ok_or_else(|| StorageError::invalid_entry_index(page_number, i))?;
-                let collection: &UntypedDynamicCollection =
-                    UntypedDynamicCollection::new(entry.value());
+                let collection = decode_collection(mem, entry.value())?;
+                let collection = UntypedDynamicCollection::new(&collection);
                 match collection.collection_type()? {
                     Inline => {
                         // data is inline, so it was already counted above
@@ -202,7 +227,7 @@ pub(crate) fn verify_tree_and_subtree_checksums(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&page, key_size, value_size)?;
+            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
             for header in subtree_roots {
                 if !RawBtree::new(Some(header), value_size, <()>::fixed_width(), mem.clone())
                     .verify_checksum()?
@@ -246,7 +271,7 @@ pub(crate) fn verify_tree_and_subtree_checksums_detailed(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&page, key_size, value_size)?;
+            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
             for sub_header in subtree_roots {
                 let sub_tree = RawBtree::new(
                     Some(sub_header),
@@ -291,7 +316,7 @@ pub(crate) fn verify_tree_and_subtree_structure(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&page, key_size, value_size)?;
+            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
             for sub_header in subtree_roots {
                 let sub_tree = RawBtree::new(
                     Some(sub_header),
@@ -355,7 +380,8 @@ pub(crate) fn relocate_subtrees(
                 let entry = accessor
                     .entry(i)
                     .ok_or_else(|| StorageError::invalid_entry_index(root.0, i))?;
-                let collection = UntypedDynamicCollection::from_bytes(entry.value());
+                let collection = decode_collection(&mem, entry.value())?;
+                let collection = UntypedDynamicCollection::from_bytes(&collection);
                 if matches!(collection.collection_type()?, SubtreeV2) {
                     let sub_root = collection.as_subtree();
                     let mut tree = UntypedBtreeMut::new(
@@ -372,7 +398,7 @@ pub(crate) fn relocate_subtrees(
                         )
                     })?;
                     if sub_root != new_root {
-                        let new_collection = UntypedDynamicCollection::make_subtree_data(new_root);
+                        let new_collection = stored_subtree(&mem, new_root);
                         mutator.insert(i, true, entry.key(), &new_collection)?;
                     }
                 }
@@ -442,7 +468,8 @@ pub(crate) fn finalize_tree_and_subtree_checksums(
             let entry = accessor
                 .entry(i)
                 .ok_or_else(|| StorageError::invalid_entry_index(leaf_page.get_page_number(), i))?;
-            let collection = <&DynamicCollection<()>>::from_bytes(entry.value());
+            let collection = decode_collection(&mem, entry.value())?;
+            let collection = <&DynamicCollection<()>>::from_bytes(&collection);
             if matches!(collection.collection_type()?, SubtreeV2) {
                 let sub_root = collection.as_subtree();
                 if mem.uncommitted(sub_root.root) {
@@ -466,7 +493,7 @@ pub(crate) fn finalize_tree_and_subtree_checksums(
             DynamicCollection::<()>::fixed_width_with(value_size),
         );
         for (i, key, sub_root) in sub_root_updates {
-            let collection = DynamicCollection::<()>::make_subtree_data(sub_root);
+            let collection = stored_subtree(&mem, sub_root);
             mutator.insert(i, true, &key, &collection)?;
         }
 
@@ -480,6 +507,7 @@ pub(crate) fn finalize_tree_and_subtree_checksums(
 }
 
 fn parse_subtree_roots<T: Page>(
+    mem: &TransactionalMemory,
     page: &T,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
@@ -497,7 +525,8 @@ fn parse_subtree_roots<T: Page>(
                 let entry = accessor
                     .entry(i)
                     .ok_or_else(|| StorageError::invalid_entry_index(page.get_page_number(), i))?;
-                let collection = <&DynamicCollection<()>>::from_bytes(entry.value());
+                let collection = decode_collection(mem, entry.value())?;
+                let collection = <&DynamicCollection<()>>::from_bytes(&collection);
                 if matches!(collection.collection_type()?, SubtreeV2) {
                     result.push(collection.as_subtree());
                 }
@@ -550,7 +579,9 @@ impl UntypedMultiBtree {
             let page = self.mem.get_page(path.page_number())?;
             match page.memory()[0] {
                 LEAF => {
-                    for header in parse_subtree_roots(&page, self.key_width, self.value_width)? {
+                    for header in
+                        parse_subtree_roots(&self.mem, &page, self.key_width, self.value_width)?
+                    {
                         let subtree = UntypedBtree::new(
                             Some(header),
                             self.mem.clone(),
@@ -842,11 +873,7 @@ impl<V: Key> DynamicCollection<V> {
                         &(..),
                         Some(root),
                         None,
-                        if mem.compression().is_enabled() {
-                            None
-                        } else {
-                            <() as Value>::fixed_width()
-                        },
+                        <() as Value>::fixed_width(),
                         mem,
                         false,
                     )?,
@@ -878,11 +905,7 @@ impl<V: Key> DynamicCollection<V> {
                     &(..),
                     Some(root),
                     None,
-                    if mem.compression().is_enabled() {
-                        None
-                    } else {
-                        <() as Value>::fixed_width()
-                    },
+                    <() as Value>::fixed_width(),
                     mem.clone(),
                     false,
                 )?;
@@ -1330,7 +1353,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         drop(guard);
 
                         // Don't bother computing the checksum, since we're about to modify the tree
-                        let mut subtree: BtreeMut<'_, V, ()> = BtreeMut::new(
+                        let mut subtree: BtreeMut<'_, V, ()> = BtreeMut::new_uncompressed(
                             Some(BtreeHeader::new(page_number, 0, num_pairs as u64)),
                             self.transaction.transaction_guard(),
                             self.mem.clone(),
@@ -1353,7 +1376,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                     found
                 }
                 SubtreeV2 => {
-                    let mut subtree: BtreeMut<'_, V, ()> = BtreeMut::new(
+                    let mut subtree: BtreeMut<'_, V, ()> = BtreeMut::new_uncompressed(
                         Some(guard.value().as_subtree()),
                         self.transaction.transaction_guard(),
                         self.mem.clone(),
@@ -1397,7 +1420,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 self.tree
                     .insert(key.borrow(), &DynamicCollection::new(&inline_data))?;
             } else {
-                let mut subtree: BtreeMut<'_, V, ()> = BtreeMut::new(
+                let mut subtree: BtreeMut<'_, V, ()> = BtreeMut::new_uncompressed(
                     None,
                     self.transaction.transaction_guard(),
                     self.mem.clone(),
@@ -1509,7 +1532,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 }
             }
             SubtreeV2 => {
-                let mut subtree: BtreeMut<V, ()> = BtreeMut::new(
+                let mut subtree: BtreeMut<V, ()> = BtreeMut::new_uncompressed(
                     Some(v.as_subtree()),
                     self.transaction.transaction_guard(),
                     self.mem.clone(),
@@ -1693,11 +1716,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                     &(..),
                     None,
                     None,
-                    if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        <() as Value>::fixed_width()
-                    },
+                    <() as Value>::fixed_width(),
                     self.mem.clone(),
                     false,
                 )?,
@@ -1746,11 +1765,7 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V> for Multima
                     &(..),
                     None,
                     None,
-                    if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        <() as Value>::fixed_width()
-                    },
+                    <() as Value>::fixed_width(),
                     self.mem.clone(),
                     false,
                 )?,
@@ -1896,11 +1911,7 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
                     &(..),
                     None,
                     None,
-                    if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        <() as Value>::fixed_width()
-                    },
+                    <() as Value>::fixed_width(),
                     self.mem.clone(),
                     false,
                 )?,
@@ -1964,11 +1975,7 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V>
                     &(..),
                     None,
                     None,
-                    if self.mem.compression().is_enabled() {
-                        None
-                    } else {
-                        <() as Value>::fixed_width()
-                    },
+                    <() as Value>::fixed_width(),
                     self.mem.clone(),
                     false,
                 )?,

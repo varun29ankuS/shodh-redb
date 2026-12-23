@@ -233,13 +233,8 @@ impl InternalTableDefinition {
                 fixed_value_size,
                 ..
             } => {
-                let effective_value_size = if mem.compression().is_enabled() {
-                    None
-                } else {
-                    *fixed_value_size
-                };
                 let tree =
-                    UntypedMultiBtree::new(*table_root, mem, *fixed_key_size, effective_value_size);
+                    UntypedMultiBtree::new(*table_root, mem, *fixed_key_size, *fixed_value_size);
                 tree.visit_all_pages(visitor)?;
             }
         }
@@ -254,10 +249,11 @@ impl InternalTableDefinition {
         relocation_map: &HashMap<PageNumber, PageNumber>,
     ) -> Result<Option<BtreeHeader>> {
         let original_root = self.private_get_root();
+        let native_value_size = self.private_get_fixed_value_size();
         let effective_value_size = if mem.compression().is_enabled() {
             None
         } else {
-            self.private_get_fixed_value_size()
+            native_value_size
         };
         let relocated_root = match self {
             InternalTableDefinition::Normal { table_root, .. } => *table_root,
@@ -270,7 +266,7 @@ impl InternalTableDefinition {
                     let (page_number, checksum) = relocate_subtrees(
                         (header.root, header.checksum),
                         *fixed_key_size,
-                        effective_value_size,
+                        native_value_size,
                         mem.clone(),
                         freed_pages.clone(),
                         relocation_map,

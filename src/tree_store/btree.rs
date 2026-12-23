@@ -1092,8 +1092,7 @@ impl<'a, K: Key + 'a, V: MutInPlaceValue + 'a> BtreeMut<'a, K, V> {
             self.allocated_pages.clone(),
             compression,
         );
-        let (_, guard) = operation.insert(key, &V::from_bytes(&value))?;
-        Ok(guard)
+        operation.insert_reserved(key, &V::from_bytes(&value))
     }
 }
 

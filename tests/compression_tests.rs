@@ -542,6 +542,46 @@ fn savepoint_with_compression() {
     assert_eq!(table.get(&0).unwrap().unwrap().value(), "hello");
 }
 
+/// A compressed database has a different file format version from a plain one,
+/// and the persistent savepoint codec used to accept only the plain version.
+#[cfg(feature = "compression_lz4")]
+#[test]
+fn persistent_savepoint_with_compression_survives_reopen() {
+    let tmpfile = create_tempfile();
+    let definition: TableDefinition<u32, &str> = TableDefinition::new("sp_test");
+    let mut builder = Builder::new();
+    builder.set_compression(CompressionConfig::Lz4);
+
+    let savepoint_id = {
+        let db = builder.create(tmpfile.path()).unwrap();
+        let wtx = db.begin_write().unwrap();
+        wtx.open_table(definition)
+            .unwrap()
+            .insert(&0, "hello")
+            .unwrap();
+        wtx.commit().unwrap();
+
+        let wtx = db.begin_write().unwrap();
+        let savepoint_id = wtx.persistent_savepoint().unwrap();
+        wtx.open_table(definition).unwrap().remove(&0).unwrap();
+        wtx.commit().unwrap();
+        savepoint_id
+    };
+
+    let mut db = builder.create(tmpfile.path()).unwrap();
+    let mut wtx = db.begin_write().unwrap();
+    let savepoint = wtx.get_persistent_savepoint(savepoint_id).unwrap();
+    wtx.restore_savepoint(&savepoint).unwrap();
+    wtx.commit().unwrap();
+
+    let rtx = db.begin_read().unwrap();
+    let table = rtx.open_table(definition).unwrap();
+    assert_eq!(table.get(&0).unwrap().unwrap().value(), "hello");
+    drop(table);
+    drop(rtx);
+    assert!(db.check_integrity().unwrap());
+}
+
 #[cfg(feature = "compression_lz4")]
 #[test]
 fn range_query_with_compression() {

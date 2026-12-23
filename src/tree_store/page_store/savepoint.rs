@@ -1,6 +1,6 @@
 use crate::compat::Arc;
 use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker};
-use crate::tree_store::page_store::page_manager::FILE_FORMAT_VERSION3;
+use crate::tree_store::page_store::page_manager::{FILE_FORMAT_VERSION3, FILE_FORMAT_VERSION5};
 use crate::tree_store::{BtreeHeader, TransactionalMemory};
 use crate::{TypeName, Value};
 use alloc::vec;
@@ -86,6 +86,16 @@ impl Drop for Savepoint {
     }
 }
 
+/// Whether a savepoint may carry this file format version.
+///
+/// A savepoint records the version of the database it was taken in, and the
+/// serialized layout is the same for all of these. V4 is every compressed
+/// database, and V5 every database with a blob region, so accepting only V3
+/// made persistent savepoints panic on both.
+fn is_supported_version(version: u8) -> bool {
+    (FILE_FORMAT_VERSION3..=FILE_FORMAT_VERSION5).contains(&version)
+}
+
 #[derive(Debug)]
 pub(crate) enum SerializedSavepoint<'a> {
     Ref(&'a [u8]),
@@ -94,7 +104,7 @@ pub(crate) enum SerializedSavepoint<'a> {
 
 impl SerializedSavepoint<'_> {
     pub(crate) fn from_savepoint(savepoint: &Savepoint) -> Self {
-        assert_eq!(savepoint.version, FILE_FORMAT_VERSION3);
+        debug_assert!(is_supported_version(savepoint.version));
         let mut result = vec![savepoint.version];
         result.extend(savepoint.id.0.to_le_bytes());
         result.extend(savepoint.transaction_id.raw_id().to_le_bytes());
@@ -135,9 +145,9 @@ impl SerializedSavepoint<'_> {
         let mut offset = 0;
 
         let version = data[offset];
-        if version != FILE_FORMAT_VERSION3 {
+        if !is_supported_version(version) {
             return Err(crate::StorageError::Corrupted(alloc::format!(
-                "savepoint version mismatch: expected {FILE_FORMAT_VERSION3}, got {version}"
+                "savepoint has unsupported file format version {version}"
             )));
         }
         offset += size_of::<u8>();

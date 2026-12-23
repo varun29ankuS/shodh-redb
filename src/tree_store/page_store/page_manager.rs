@@ -200,6 +200,44 @@ pub(crate) struct TransactionalMemory {
 
 impl TransactionalMemory {
     #[allow(clippy::too_many_arguments)]
+    /// Whether a file without a magic number is what a crash during the
+    /// initialization below leaves behind.
+    ///
+    /// Initialization extends the file, which fills it with zeros, and then
+    /// writes the header. So until it completes, every byte is either zero or
+    /// already the byte the header has there. A file that differs anywhere holds
+    /// somebody's data and must not be overwritten.
+    fn is_interrupted_initialization(
+        storage: &PagedCachedFile,
+        file_len: u64,
+        initialized_len: u64,
+        header: &[u8],
+    ) -> Result<bool> {
+        const CHUNK: u64 = 4096;
+        if file_len > initialized_len {
+            return Ok(false);
+        }
+        let mut offset = 0;
+        while offset < file_len {
+            #[allow(clippy::cast_possible_truncation)]
+            let len = min(CHUNK, file_len - offset) as usize;
+            let chunk = storage.read_direct(offset, len)?;
+            let expected = usize::try_from(offset)
+                .ok()
+                .and_then(|start| header.get(start..))
+                .unwrap_or(&[]);
+            let consistent = chunk
+                .iter()
+                .zip(expected.iter().chain(core::iter::repeat(&0)))
+                .all(|(actual, expected)| *actual == 0 || actual == expected);
+            if !consistent {
+                return Ok(false);
+            }
+            offset += len as u64;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn new(
         file: Box<dyn StorageBackend>,
         // Allow initializing a new database in an empty file
@@ -260,16 +298,11 @@ impl TransactionalMemory {
                 [0; MAGICNUMBER.len()]
             };
 
-        if initial_storage_len > 0 {
-            // File already exists check that the magic number matches
-            if magic_number != MAGICNUMBER {
-                return Err(StorageError::format_error("Invalid database file").into());
-            }
-        } else {
-            // File is empty, check that we're allowed to initialize a new database (i.e. the caller is Database::create() and not open())
-            if !allow_initialize {
-                return Err(StorageError::format_error("Invalid database file").into());
-            }
+        // Only Database::create() may initialize a new database, open() may not. A
+        // file that is not empty is checked further below, once it is known what
+        // initializing it would write.
+        if magic_number != MAGICNUMBER && !allow_initialize {
+            return Err(StorageError::format_error("Invalid database file").into());
         }
 
         if magic_number != MAGICNUMBER {
@@ -301,18 +334,26 @@ impl TransactionalMemory {
                 })?,
             );
 
-            {
-                let file_len = storage.raw_file_len()?;
-
-                if file_len < layout.len() {
-                    storage.resize(layout.len())?;
-                }
-            }
-
             let mut header = DatabaseHeader::new(layout, TransactionId::new(0), compression);
 
             header.recovery_required = false;
             header.two_phase_commit = true;
+
+            if initial_storage_len > 0
+                && !Self::is_interrupted_initialization(
+                    &storage,
+                    initial_storage_len,
+                    layout.len(),
+                    &header.to_bytes(true),
+                )?
+            {
+                return Err(StorageError::format_error("Invalid database file").into());
+            }
+
+            if initial_storage_len < layout.len() {
+                storage.resize(layout.len())?;
+            }
+
             storage
                 .write(0, DB_HEADER_SIZE, true)?
                 .mem_mut()?
@@ -399,7 +440,7 @@ impl TransactionalMemory {
         // blob_region_offset marks where the B-tree region ends and blobs begin.
         // Exclude the EOF mirror (if present) from the B-tree file length.
         let blob_region_offset = header.primary_slot().blob_region_offset;
-        let btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
+        let mut btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
         if btree_file_len < header.layout().len() {
             return Err(StorageError::format_error(
                 "B-tree file length is less than the database layout length",
@@ -420,6 +461,19 @@ impl TransactionalMemory {
                 region_max_pages,
                 page_size.try_into().unwrap(),
             )?);
+            // A trailing fragment shorter than a page holds no database page.
+            // It is what a crash leaves behind while `write_mirror_header` is
+            // appending the EOF mirror: the file has been extended, but the
+            // mirror's magic number has not reached the disk, so the fragment
+            // cannot be recognised as one. The recalculated layout already
+            // excludes it, and the next commit overwrites it with a mirror.
+            let recovered_len = header.layout().len();
+            if btree_file_len
+                .checked_sub(recovered_len)
+                .is_some_and(|fragment| fragment < page_size as u64)
+            {
+                btree_file_len = recovered_len;
+            }
             header.pick_primary_for_repair(repair_info)?;
             if repair_info.invalid_magic_number {
                 return Err(

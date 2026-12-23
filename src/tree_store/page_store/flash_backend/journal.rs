@@ -4,8 +4,10 @@ use crate::tree_store::page_store::xxh3::hash128_with_seed;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::hardware::FlashHardware;
+use super::other_error;
 
 /// Magic bytes identifying a valid FTL journal entry.
 const JOURNAL_MAGIC: [u8; 4] = [b'F', b'T', b'L', b'J'];
@@ -81,48 +83,63 @@ impl FtlJournal {
         ))
     }
 
+    /// Blocks of the slot that the next [`commit`](Self::commit) overwrites.
+    pub fn next_slot(&self) -> Range<u32> {
+        let start = if self.current_is_a {
+            self.slot_a_start + self.blocks_per_slot
+        } else {
+            self.slot_a_start
+        };
+        start..start + self.blocks_per_slot
+    }
+
+    /// The entry that the first commit to a blank device writes.
+    pub fn first_entry(metadata: &[u8]) -> Vec<u8> {
+        Self::serialize_entry(1, metadata)
+    }
+
     /// Write FTL metadata to the next journal slot (alternating A/B).
     ///
-    /// The sequence is: erase target slot, write header + payload + checksum,
-    /// then call `hw.sync()`.
+    /// The sequence is: sync, so that the data the entry refers to is on flash
+    /// before the entry is; erase the target slot; write header, payload and
+    /// checksum; sync. `erase` can be false if the slot is known to be erased.
     pub fn commit<H: FlashHardware>(
         &mut self,
         hw: &H,
         metadata: &[u8],
+        erase: bool,
     ) -> core::result::Result<(), BackendError> {
-        // Write to the *other* slot
-        let target_is_a = !self.current_is_a;
-        let target_start = if target_is_a {
-            self.slot_a_start
-        } else {
-            self.slot_a_start + self.blocks_per_slot
-        };
+        let target = self.next_slot();
+        let seq_no = self.seq_no + 1;
+        let entry = Self::serialize_entry(seq_no, metadata);
 
-        self.seq_no += 1;
-        let entry = Self::serialize_entry(self.seq_no, metadata);
-
-        // Erase target slot blocks
-        for i in 0..self.blocks_per_slot {
-            hw.erase_block(target_start + i)?;
-        }
-
-        // Write the serialized entry across the slot's pages
+        // Writing past the slot would damage the other one, or the data.
         let ebs = u64::from(self.erase_block_size);
-        let base_offset = u64::from(target_start) * ebs;
-        let page_size = hw.geometry().write_page_size as usize;
-
-        let mut offset = 0usize;
-        while offset < entry.len() {
-            let chunk_len = (entry.len() - offset).min(page_size);
-            // Pad to full page size with 0xFF (erased state)
-            let mut page_buf = vec![0xFFu8; page_size];
-            page_buf[..chunk_len].copy_from_slice(&entry[offset..offset + chunk_len]);
-            hw.write_page(base_offset + offset as u64, &page_buf)?;
-            offset += page_size;
+        if entry.len() as u64 > u64::from(self.blocks_per_slot) * ebs {
+            return Err(other_error("FTL metadata does not fit its journal slot"));
         }
 
         hw.sync()?;
-        self.current_is_a = target_is_a;
+        if erase {
+            for block in target.clone() {
+                hw.erase_block(block)?;
+            }
+        }
+
+        let page_size = hw.geometry().write_page_size as usize;
+        let mut page_buf = vec![0xFFu8; page_size];
+        let mut offset = u64::from(target.start) * ebs;
+        for chunk in entry.chunks(page_size) {
+            page_buf[..chunk.len()].copy_from_slice(chunk);
+            // Pad to full page size with 0xFF (erased state)
+            page_buf[chunk.len()..].fill(0xFF);
+            hw.write_page(offset, &page_buf)?;
+            offset += page_size as u64;
+        }
+
+        hw.sync()?;
+        self.seq_no = seq_no;
+        self.current_is_a = !self.current_is_a;
         Ok(())
     }
 

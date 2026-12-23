@@ -11,6 +11,38 @@ use crate::error::BackendError;
 use core::fmt::{Debug, Formatter};
 use ftl::FlashTranslationLayer;
 
+#[cfg(feature = "std")]
+fn invalid_data(message: &str) -> BackendError {
+    BackendError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message,
+    ))
+}
+
+#[cfg(feature = "std")]
+fn invalid_input(message: &str) -> BackendError {
+    BackendError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message,
+    ))
+}
+
+#[cfg(feature = "std")]
+fn other_error(message: &str) -> BackendError {
+    BackendError::Io(std::io::Error::other(message))
+}
+
+// Without std there are no error kinds, so all three carry only the message.
+#[cfg(not(feature = "std"))]
+fn other_error(message: &str) -> BackendError {
+    BackendError::Message(alloc::string::String::from(message))
+}
+
+#[cfg(not(feature = "std"))]
+use other_error as invalid_data;
+#[cfg(not(feature = "std"))]
+use other_error as invalid_input;
+
 /// Aggregate wear statistics for the flash device.
 #[derive(Debug, Clone, Copy)]
 pub struct FlashWearStats {
@@ -38,7 +70,25 @@ pub struct FlashWearStats {
 /// - **Power-loss safety** -- double-buffered metadata journal with xxh3-128
 ///   checksums, matching shodh-redb's own double-buffered commit slot pattern.
 /// - **Copy-on-write** -- all writes go to fresh physical blocks; old blocks
-///   are erased and returned to the free pool.
+///   return to the free pool once the journal no longer refers to them.
+///
+/// The journal is written once per `sync_data`, so writes and length changes
+/// between two syncs become durable together.
+///
+/// # A full device
+///
+/// When no space is left, writes that need new blocks fail and committed data
+/// stays readable. The database is not told how much space the device has, so
+/// a full device can refuse a transaction that only deletes: that one, too, may
+/// write to a part of the file that never had a block. Keep a margin free, and
+/// delete before the device is full rather than after.
+///
+/// # Deleted data
+///
+/// Deleting, purging or overwriting data does not erase it from the chip. Old
+/// blocks keep their contents until they are reused, which may be never. Nor
+/// does the checksummed journal protect against somebody who can write to the
+/// chip: checksums detect faults, not tampering.
 ///
 /// # Usage
 ///
@@ -73,8 +123,13 @@ impl<H: FlashHardware> Debug for FlashBackend<H> {
 impl<H: FlashHardware> FlashBackend<H> {
     /// Mount an existing database from flash, recovering FTL state from the journal.
     ///
-    /// If no valid journal is found (fresh/erased device), the device is formatted
-    /// automatically.
+    /// A blank device is formatted automatically, which reads it once in full to
+    /// make sure that it is blank.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the device holds data but no valid journal, because formatting
+    /// would destroy that data. Call [`format`](Self::format) to erase it.
     pub fn mount(hw: H) -> core::result::Result<Self, BackendError> {
         let ftl = FlashTranslationLayer::mount(hw)?;
         Ok(Self { ftl })
@@ -104,7 +159,9 @@ impl<H: FlashHardware> FlashBackend<H> {
 
     /// Format the flash device and create a fresh FTL.
     ///
-    /// **All existing data on the device is lost.**
+    /// **All existing data on the device becomes inaccessible**, but it is not
+    /// erased: only the journal is. To dispose of a device, erase every block
+    /// of the chip first.
     pub fn format(hw: H) -> core::result::Result<Self, BackendError> {
         let ftl = FlashTranslationLayer::format(hw)?;
         Ok(Self { ftl })

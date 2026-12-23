@@ -200,6 +200,44 @@ pub(crate) struct TransactionalMemory {
 
 impl TransactionalMemory {
     #[allow(clippy::too_many_arguments)]
+    /// Whether a file without a magic number is what a crash during the
+    /// initialization below leaves behind.
+    ///
+    /// Initialization extends the file, which fills it with zeros, and then
+    /// writes the header. So until it completes, every byte is either zero or
+    /// already the byte the header has there. A file that differs anywhere holds
+    /// somebody's data and must not be overwritten.
+    fn is_interrupted_initialization(
+        storage: &PagedCachedFile,
+        file_len: u64,
+        initialized_len: u64,
+        header: &[u8],
+    ) -> Result<bool> {
+        const CHUNK: u64 = 4096;
+        if file_len > initialized_len {
+            return Ok(false);
+        }
+        let mut offset = 0;
+        while offset < file_len {
+            #[allow(clippy::cast_possible_truncation)]
+            let len = min(CHUNK, file_len - offset) as usize;
+            let chunk = storage.read_direct(offset, len)?;
+            let expected = usize::try_from(offset)
+                .ok()
+                .and_then(|start| header.get(start..))
+                .unwrap_or(&[]);
+            let consistent = chunk
+                .iter()
+                .zip(expected.iter().chain(core::iter::repeat(&0)))
+                .all(|(actual, expected)| *actual == 0 || actual == expected);
+            if !consistent {
+                return Ok(false);
+            }
+            offset += len as u64;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn new(
         file: Box<dyn StorageBackend>,
         // Allow initializing a new database in an empty file
@@ -254,16 +292,11 @@ impl TransactionalMemory {
                 [0; MAGICNUMBER.len()]
             };
 
-        if initial_storage_len > 0 {
-            // File already exists check that the magic number matches
-            if magic_number != MAGICNUMBER {
-                return Err(StorageError::format_error("Invalid database file").into());
-            }
-        } else {
-            // File is empty, check that we're allowed to initialize a new database (i.e. the caller is Database::create() and not open())
-            if !allow_initialize {
-                return Err(StorageError::format_error("Invalid database file").into());
-            }
+        // Only Database::create() may initialize a new database, open() may not. A
+        // file that is not empty is checked further below, once it is known what
+        // initializing it would write.
+        if magic_number != MAGICNUMBER && !allow_initialize {
+            return Err(StorageError::format_error("Invalid database file").into());
         }
 
         if magic_number != MAGICNUMBER {
@@ -295,18 +328,26 @@ impl TransactionalMemory {
                 })?,
             );
 
-            {
-                let file_len = storage.raw_file_len()?;
-
-                if file_len < layout.len() {
-                    storage.resize(layout.len())?;
-                }
-            }
-
             let mut header = DatabaseHeader::new(layout, TransactionId::new(0), compression);
 
             header.recovery_required = false;
             header.two_phase_commit = true;
+
+            if initial_storage_len > 0
+                && !Self::is_interrupted_initialization(
+                    &storage,
+                    initial_storage_len,
+                    layout.len(),
+                    &header.to_bytes(true),
+                )?
+            {
+                return Err(StorageError::format_error("Invalid database file").into());
+            }
+
+            if initial_storage_len < layout.len() {
+                storage.resize(layout.len())?;
+            }
+
             storage
                 .write(0, DB_HEADER_SIZE, true)?
                 .mem_mut()?

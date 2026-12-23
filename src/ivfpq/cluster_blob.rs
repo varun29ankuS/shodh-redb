@@ -444,13 +444,30 @@ pub fn merge_into_blob(
     encode_cluster_blob_raw_bytes(&merged, pq_len)
 }
 
-/// Remove a vector from a cluster blob. Returns the new blob bytes,
-/// or `None` if the cluster is now empty or the vector was not found.
-pub fn remove_from_blob(blob: &ClusterBlobRef<'_>, vector_id: u64, pq_len: u16) -> Option<Vec<u8>> {
-    let idx = blob.find_vector(vector_id)?;
+/// Outcome of removing one vector from a cluster blob.
+///
+/// "Not found" and "now empty" are separate variants because they demand
+/// opposite actions: the first must leave the stored cluster untouched, the
+/// second must delete it. Folding them together deletes every other vector in
+/// the cluster whenever the id is absent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlobRemoval {
+    /// The vector is not in this cluster. The stored blob is already correct.
+    NotFound,
+    /// The vector was the only entry. The cluster no longer has a blob.
+    Emptied,
+    /// The vector was removed. These are the new blob bytes.
+    Rewritten(Vec<u8>),
+}
+
+/// Remove a vector from a cluster blob.
+pub fn remove_from_blob(blob: &ClusterBlobRef<'_>, vector_id: u64, pq_len: u16) -> BlobRemoval {
+    let Some(idx) = blob.find_vector(vector_id) else {
+        return BlobRemoval::NotFound;
+    };
     let n = blob.count();
     if n == 1 {
-        return None; // cluster becomes empty
+        return BlobRemoval::Emptied;
     }
 
     let mut entries: Vec<BlobEntryBytes<'_>> = Vec::with_capacity((n - 1) as usize);
@@ -468,7 +485,7 @@ pub fn remove_from_blob(blob: &ClusterBlobRef<'_>, vector_id: u64, pq_len: u16) 
         entries.push((vid, pq, raw));
     }
 
-    Some(encode_cluster_blob_raw_bytes(&entries, pq_len))
+    BlobRemoval::Rewritten(encode_cluster_blob_raw_bytes(&entries, pq_len))
 }
 
 // ---------------------------------------------------------------------------
@@ -687,7 +704,9 @@ mod tests {
         let blob = encode_cluster_blob(&entries, 2);
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
 
-        let new_blob = remove_from_blob(&view, 20, 2).unwrap();
+        let BlobRemoval::Rewritten(new_blob) = remove_from_blob(&view, 20, 2) else {
+            panic!("removing one of three vectors must rewrite the blob");
+        };
         let new_view = ClusterBlobRef::new(&new_blob, 2, 0).unwrap();
         assert_eq!(new_view.count(), 2);
         assert_eq!(new_view.vector_id(0), 10);
@@ -699,7 +718,7 @@ mod tests {
         let entries: Vec<BlobEntryF32<'_>> = vec![(10, &[1, 1], None)];
         let blob = encode_cluster_blob(&entries, 2);
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
-        assert!(remove_from_blob(&view, 10, 2).is_none()); // empty -> None
+        assert_eq!(remove_from_blob(&view, 10, 2), BlobRemoval::Emptied);
     }
 
     #[test]
@@ -707,6 +726,6 @@ mod tests {
         let entries: Vec<BlobEntryF32<'_>> = vec![(10, &[1, 1], None)];
         let blob = encode_cluster_blob(&entries, 2);
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
-        assert!(remove_from_blob(&view, 999, 2).is_none());
+        assert_eq!(remove_from_blob(&view, 999, 2), BlobRemoval::NotFound);
     }
 }

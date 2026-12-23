@@ -1108,3 +1108,127 @@ fn enormous_training_vectors_are_rejected() {
     }
     write_txn.commit().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// insert_batch must never lose vectors it was not asked to touch
+// ---------------------------------------------------------------------------
+
+const INDEX_BATCH: IvfPqIndexDefinition =
+    IvfPqIndexDefinition::new("batch_loss", 8, 2, 2, DistanceMetric::EuclideanSq)
+        .with_raw_vectors()
+        .with_nprobe(2);
+
+/// A vector in one of two well separated groups, so the cluster is known.
+fn grouped_vector(id: u64, group_b: bool) -> Vec<f32> {
+    let center = if group_b { 100.0 } else { -100.0 };
+    random_vector(id + 1, 8)
+        .iter()
+        .map(|x| x + center)
+        .collect()
+}
+
+/// 50 vectors in each group: even ids in A, odd ids in B.
+fn two_group_vectors() -> Vec<(u64, Vec<f32>)> {
+    (0..100)
+        .map(|id| (id, grouped_vector(id, id % 2 == 1)))
+        .collect()
+}
+
+fn searchable_ids(idx: &mut shodh_redb::IvfPqIndex<'_, shodh_redb::WriteTransaction>) -> Vec<u64> {
+    let params = SearchParams {
+        nprobe: 2,
+        candidates: 1000,
+        k: 1000,
+        // Re-ranking drops entries whose raw vector is gone, which would hide
+        // a stale code left behind in a cluster.
+        rerank: false,
+        ..SearchParams::top_k(1000)
+    };
+    let mut ids: Vec<u64> = idx
+        .search(&[0.0; 8], &params)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.key)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn repeated_id_in_a_batch_keeps_the_rest_of_the_cluster() {
+    let tmpfile = create_tempfile();
+    let db = Database::create(tmpfile.path()).unwrap();
+    let vectors = two_group_vectors();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut idx = txn.open_ivfpq_index(&INDEX_BATCH).unwrap();
+        idx.train(vectors.iter().cloned(), 25).unwrap();
+        assert_eq!(idx.insert_batch(vectors.into_iter()).unwrap(), 100);
+
+        // One new id, first near group A and then near group B.
+        let last = grouped_vector(501, true);
+        let added = idx
+            .insert_batch([(500, grouped_vector(500, false)), (500, last.clone())].into_iter())
+            .unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(idx.config().num_vectors, 101);
+
+        let expected: Vec<u64> = (0..100).chain([500]).collect();
+        assert_eq!(searchable_ids(&mut idx), expected);
+
+        // The last occurrence is the one that is kept.
+        let nearest = idx.search(&last, &SearchParams::top_k(1)).unwrap();
+        assert_eq!(nearest[0].key, 500);
+        assert_eq!(nearest[0].distance, 0.0);
+
+        // Removing it leaves no second copy behind.
+        assert!(idx.remove(500).unwrap());
+        assert_eq!(searchable_ids(&mut idx), (0..100).collect::<Vec<_>>());
+    }
+    txn.commit().unwrap();
+}
+
+#[test]
+fn repeated_id_within_one_cluster_is_stored_once() {
+    let tmpfile = create_tempfile();
+    let db = Database::create(tmpfile.path()).unwrap();
+    let vectors = two_group_vectors();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut idx = txn.open_ivfpq_index(&INDEX_BATCH).unwrap();
+        idx.train(vectors.iter().cloned(), 25).unwrap();
+        idx.insert_batch(vectors.into_iter()).unwrap();
+        idx.insert_batch((0..5).map(|i| (500, grouped_vector(600 + i, false))))
+            .unwrap();
+        assert!(idx.remove(500).unwrap());
+        assert_eq!(searchable_ids(&mut idx), (0..100).collect::<Vec<_>>());
+    }
+    txn.commit().unwrap();
+}
+
+#[test]
+fn a_batch_that_fails_validation_changes_nothing() {
+    let tmpfile = create_tempfile();
+    let db = Database::create(tmpfile.path()).unwrap();
+    let vectors = two_group_vectors();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut idx = txn.open_ivfpq_index(&INDEX_BATCH).unwrap();
+        idx.train(vectors.iter().cloned(), 25).unwrap();
+        idx.insert_batch(vectors.into_iter()).unwrap();
+
+        for bad in [vec![0.0; 3], vec![f32::NAN; 8]] {
+            let batch = [(500, grouped_vector(500, false)), (501, bad)];
+            assert!(idx.insert_batch(batch.into_iter()).is_err());
+            // The valid half was not applied, so there is nothing to remove,
+            // and trying to must not disturb the cluster it would have joined.
+            assert!(!idx.remove(500).unwrap());
+            assert_eq!(searchable_ids(&mut idx), (0..100).collect::<Vec<_>>());
+            assert_eq!(idx.config().num_vectors, 100);
+        }
+    }
+    txn.commit().unwrap();
+}

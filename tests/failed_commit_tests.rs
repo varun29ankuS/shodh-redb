@@ -5,7 +5,7 @@
 use shodh_redb::backends::InMemoryBackend;
 use shodh_redb::{
     BackendError, Builder, CdcConfig, Database, Durability, MultimapTableDefinition,
-    ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+    ReadableDatabase, StorageBackend, TableDefinition,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;

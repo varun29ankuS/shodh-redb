@@ -46,6 +46,8 @@ struct TimedDisk {
     timing: Arc<Mutex<Timing>>,
     sync_time: Duration,
     sync_time_per_megabyte: Duration,
+    /// Some syncs take longer, so that one that began later can end first
+    uneven_syncs: bool,
     fail_syncs: Arc<AtomicBool>,
 }
 
@@ -62,6 +64,7 @@ impl TimedDisk {
             timing: Arc::default(),
             sync_time,
             sync_time_per_megabyte: Duration::ZERO,
+            uneven_syncs: false,
             fail_syncs: Arc::default(),
         }
     }
@@ -133,6 +136,9 @@ impl StorageBackend for TimedDisk {
                 time += self
                     .sync_time_per_megabyte
                     .mul_f64(bytes as f64 / 1024.0 / 1024.0);
+                if self.uneven_syncs && index % 3 == 0 {
+                    time *= 4;
+                }
             },
         )?;
         thread::sleep(time);
@@ -285,7 +291,8 @@ fn power_cuts_only_undo_the_newest_commits() {
     }
 
     let window = ms(300);
-    let disk = TimedDisk::new(ms(15));
+    let mut disk = TimedDisk::new(ms(15));
+    disk.uneven_syncs = true;
     let db = open(&disk, window);
     let commits = Mutex::new(vec![]);
     let begin = Instant::now();
@@ -297,7 +304,7 @@ fn power_cuts_only_undo_the_newest_commits() {
                 while begin.elapsed() < ms(3000) {
                     i += 1;
                     let mut txn = db.begin_write().unwrap();
-                    let durable = i % 97 == 0;
+                    let durable = i % 23 == 0;
                     if durable {
                         txn.set_durability(Durability::Immediate).unwrap();
                     } else if i % 5 == 0 {
@@ -361,8 +368,14 @@ fn power_cuts_only_undo_the_newest_commits() {
     let mut undone = 0;
     for &position in &positions {
         cuts.advance_to(position);
-        // The disk was in this state until the next operation was done
-        let time = operations.get(position).map_or(end, |op| op.end);
+        // What was not synced here can be lost until one of the next syncs is
+        // done. That is not always the one that began first.
+        let time = operations[position..]
+            .iter()
+            .filter(|op| op.sync)
+            .map(|op| op.end)
+            .min()
+            .unwrap_or(end);
         let required = commits
             .iter()
             .filter(|commit| {

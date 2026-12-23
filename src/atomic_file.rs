@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const TEMPORARY_SUFFIX: &str = ".tmp";
 
@@ -47,13 +47,13 @@ pub(crate) fn write_atomically(
     write: impl FnOnce(&mut File) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     // Replace what a symbolic link refers to, not the link
-    let path = match path.canonicalize() {
+    let path = match resolve(path) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(io_error(error)),
     };
     for source in sources {
-        if source.canonicalize().map_err(io_error)? == path {
+        if resolve(source).map_err(io_error)? == path {
             return Err(StorageError::invalid_config(
                 "the destination is one of the files that are needed to create it",
             ));
@@ -70,13 +70,15 @@ pub(crate) fn write_atomically(
                 .map_err(io_error)
         })
         // It may have been opened in the meantime
-        .and_then(|()| check_replaceable(&path))
-        // The file is still open, and locked, so nobody removes it as abandoned
-        .and_then(|()| {
-            before_change()
-                .and_then(|()| std::fs::rename(&temporary, &path))
-                .map_err(io_error)
-        });
+        .and_then(|()| check_replaceable(&path));
+    // While the file is open, it is locked, so nobody removes it as abandoned. WASI
+    // has no locks, and cannot rename an open file if it runs on Windows.
+    let file = (!cfg!(target_os = "wasi")).then_some(file);
+    let result = result.and_then(|()| {
+        before_change()
+            .and_then(|()| std::fs::rename(&temporary, &path))
+            .map_err(io_error)
+    });
     drop(file);
     if result.is_err() {
         // The first error is the one that matters
@@ -84,6 +86,37 @@ pub(crate) fn write_atomically(
         return result;
     }
     sync_directory(&path)
+}
+
+/// The path of an existing file, always in the same form.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        // WASI cannot do this. Symbolic links are then not followed.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            path.metadata()?;
+            Ok(without_dots(path))
+        }
+        result => result,
+    }
+}
+
+/// Removes `.` and `..` from a path without looking at the file system.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match result.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    result.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => result.push(component),
+            },
+            _ => result.push(component),
+        }
+    }
+    result
 }
 
 fn check_replaceable(path: &Path) -> Result<(), StorageError> {
@@ -207,4 +240,48 @@ fn sync_directory(path: &Path) -> Result<(), StorageError> {
 #[expect(clippy::unnecessary_wraps)]
 fn sync_directory(_path: &Path) -> Result<(), StorageError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn paths_without_dots() {
+        for (path, expected) in [
+            ("a", "a"),
+            ("./a", "a"),
+            ("a/./b/", "a/b"),
+            ("a/../b", "b"),
+            ("../a", "../a"),
+            ("a/../../b", "../b"),
+            ("../../a", "../../a"),
+            ("/a/../../b", "/b"),
+        ] {
+            assert_eq!(without_dots(Path::new(path)), Path::new(expected), "{path}");
+        }
+    }
+
+    /// Also where paths cannot be resolved, which is why this is a test of the
+    /// library: those of `tests/backup_tests.rs` need threads.
+    #[test]
+    fn a_source_is_not_replaced() {
+        let dir = if cfg!(target_os = "wasi") {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let source = dir.path().join("source");
+        std::fs::write(&source, "content").unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        for name in ["source", "./source", "other/../source"] {
+            let path = dir.path().join(name);
+            let result = write_atomically(&path, &[&source], |_| Ok(()));
+            assert!(
+                matches!(result, Err(StorageError::InvalidConfiguration { .. })),
+                "{name}: {result:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"content");
+    }
 }

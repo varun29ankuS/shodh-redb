@@ -223,11 +223,19 @@ mod test {
         files
     }
 
+    fn temporary_directory() -> tempfile::TempDir {
+        if cfg!(target_os = "wasi") {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
     /// Whichever operation fails, the file that was to be replaced is unchanged,
     /// and what was written until then does not take up space.
     #[test]
     fn a_full_destination_keeps_what_it_has() {
-        let source = tempfile::tempdir().unwrap();
+        let source = temporary_directory();
         let db = Database::create(source.path().join("database")).unwrap();
         fill(&db, 1);
         let full = source.path().join("full");
@@ -236,7 +244,7 @@ mod test {
         let delta = source.path().join("delta");
         db.backup_incremental(&delta, &full).unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = temporary_directory();
         let path = |name: &str| dir.path().join(name);
         std::fs::copy(&full, path("backup")).unwrap();
         std::fs::write(path("restored"), "something else").unwrap();

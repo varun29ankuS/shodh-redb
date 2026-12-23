@@ -393,7 +393,7 @@ impl TransactionalMemory {
         // blob_region_offset marks where the B-tree region ends and blobs begin.
         // Exclude the EOF mirror (if present) from the B-tree file length.
         let blob_region_offset = header.primary_slot().blob_region_offset;
-        let btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
+        let mut btree_file_len = Self::effective_btree_file_len(&storage, blob_region_offset)?;
         if btree_file_len < header.layout().len() {
             return Err(StorageError::format_error(
                 "B-tree file length is less than the database layout length",
@@ -414,6 +414,19 @@ impl TransactionalMemory {
                 region_max_pages,
                 page_size.try_into().unwrap(),
             )?);
+            // A trailing fragment shorter than a page holds no database page.
+            // It is what a crash leaves behind while `write_mirror_header` is
+            // appending the EOF mirror: the file has been extended, but the
+            // mirror's magic number has not reached the disk, so the fragment
+            // cannot be recognised as one. The recalculated layout already
+            // excludes it, and the next commit overwrites it with a mirror.
+            let recovered_len = header.layout().len();
+            if btree_file_len
+                .checked_sub(recovered_len)
+                .is_some_and(|fragment| fragment < page_size as u64)
+            {
+                btree_file_len = recovered_len;
+            }
             header.pick_primary_for_repair(repair_info)?;
             if repair_info.invalid_magic_number {
                 return Err(

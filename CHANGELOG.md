@@ -17,6 +17,12 @@
 * On storage of fixed capacity, space that was freed can be used at once.
 * `Builder::set_region_size` sets the region size. On `no_std` the default is
   now 16 MiB, for new databases only.
+* **Fixed for commits with `Durability::None`:**
+  * Pages that were replaced while a reader was open were never freed, so the
+    file kept growing.
+  * After `check_integrity`, the next such commit could fail.
+  * `compact` and `compact_blobs` returned `TransactionInProgress` while such
+    commits were pending.
 * **Fixed data loss:**
   * A commit that failed could damage data that later commits relied on.
   * `insert_batch` of a vector index deleted a cluster when it did not find an

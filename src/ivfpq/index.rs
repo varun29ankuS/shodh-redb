@@ -13,13 +13,13 @@ use crate::error::StorageError;
 use crate::observer::DatabaseObserver;
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
-use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
+use crate::storage_traits::{ReadTable, SpaceForRemoval, StorageRead, StorageWrite, WriteTable};
 use crate::table::PanicGuard;
 use crate::tree_store::hash64_with_seed;
-use crate::vector_ops::{DistanceMetric, Neighbor, dot_product, l2_normalize};
+use crate::types::{Key, Value};
+use crate::vector_ops::{DistanceMetric, Neighbor, l2_normalize};
 
-use super::adc::{IntAdcTable, uses_query_residual};
-use super::cluster_blob::{BlobRemoval, ClusterBlobRef, merge_into_blob, remove_from_blob};
+use super::cluster_blob::ClusterBlobRef;
 use super::config::{
     FORMAT_V0_LEGACY, FORMAT_V1_BLOBS, IndexConfig, IvfPqIndexDefinition, STATE_CONVERTING,
     STATE_RELEASING, STATE_TRAINED, SearchParams,
@@ -29,10 +29,12 @@ use super::kmeans;
 use super::metadata::{MetadataMap, passes_filter};
 
 use super::pq::{self, Codebooks};
-use super::types::{decode_index_config, encode_index_config};
-
-/// Owned entry for cluster blob operations: `(vector_id, pq_codes, optional_raw_bytes)`.
-type OwnedBlobEntry = (u64, Vec<u8>, Option<Vec<u8>>);
+use super::recent::{
+    ClusterChange, MAX_CLUSTERS, RecentRow, Removed, least_blob_len, merge, merge_due,
+    recent_table, removal_rows,
+};
+use super::scan::ClusterScanner;
+use super::types::{PostingKey, decode_index_config, encode_index_config};
 
 /// One vector of an `insert_batch` call, encoded but not yet written.
 struct EncodedVector {
@@ -80,7 +82,7 @@ fn centroids_name(name: &str) -> String {
 fn codebooks_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:codebooks")
 }
-pub(super) fn clusters_name(name: &str) -> String {
+fn clusters_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:clusters")
 }
 pub(super) fn vectors_name(name: &str) -> String {
@@ -88,6 +90,9 @@ pub(super) fn vectors_name(name: &str) -> String {
 }
 pub(super) fn assignments_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:assignments")
+}
+fn recent_name(name: &str) -> String {
+    alloc::format!("__ivfpq:{name}:recent")
 }
 fn vector_meta_name(name: &str) -> String {
     alloc::format!("__ivfpq:{name}:vector_meta")
@@ -344,6 +349,12 @@ fn validate_config(config: &IndexConfig) -> crate::Result<()> {
             "IVF-PQ: num_clusters must be > 0",
         ));
     }
+    if config.num_clusters > MAX_CLUSTERS {
+        return Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ: num_clusters ({}) must be at most {MAX_CLUSTERS}",
+            config.num_clusters,
+        )));
+    }
     // Cluster blobs record the number of codes per vector in 16 bits.
     if u16::try_from(config.num_subvectors).is_err() {
         return Err(StorageError::invalid_index_config(alloc::format!(
@@ -380,6 +391,28 @@ fn read_codebook(
     Ok(Codebooks::deserialize_codebook(raw, sub_dim))
 }
 
+/// What something is stored for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Insert,
+    /// This may use the space that a full storage keeps for deleting.
+    Remove,
+}
+
+impl Purpose {
+    fn store<K: Key + 'static, V: Value + 'static>(
+        self,
+        table: &mut impl WriteTable<K, V>,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> crate::Result<()> {
+        match self {
+            Self::Insert => table.st_insert(key, value).map(|_| ()),
+            Self::Remove => table.st_insert_for_removal(key, value),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // IvfPqIndex -- writable index handle
 // ---------------------------------------------------------------------------
@@ -388,9 +421,9 @@ fn read_codebook(
 ///
 /// Obtained via [`crate::WriteTransaction::open_ivfpq_index`].
 ///
-/// The index configuration (including `num_vectors` count) is persisted
-/// automatically when the index handle is dropped. You can also call
-/// [`flush`](Self::flush) to persist explicitly at any point.
+/// Every operation stores all that it changes, including the number of vectors. A
+/// transaction can have several handles for the same index, and each of them sees the
+/// changes of the others, even if one of them trains the index again.
 pub struct IvfPqIndex<'txn, T: StorageWrite> {
     pub(super) txn: &'txn T,
     pub(crate) config: IndexConfig,
@@ -401,8 +434,6 @@ pub struct IvfPqIndex<'txn, T: StorageWrite> {
     exact_limit: u64,
     centroids: Option<Vec<f32>>,
     codebooks: Option<Codebooks>,
-    /// Tracks whether config has been modified since last persist.
-    config_dirty: bool,
     observer: crate::observer::ObserverRef,
     #[cfg(feature = "metrics")]
     db_metrics: Arc<DbMetrics>,
@@ -474,28 +505,67 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             exact_limit: definition.exact_limit(),
             centroids: None,
             codebooks: None,
-            config_dirty: false,
             observer,
             #[cfg(feature = "metrics")]
             db_metrics,
         })
     }
 
-    /// Returns the current index configuration.
+    /// Returns the index configuration as it was after the last use of this handle.
+    /// If the transaction has several for the same index, call [`flush`](Self::flush)
+    /// first to include what the others have changed.
     pub fn config(&self) -> &IndexConfig {
         &self.config
     }
 
-    /// Persist any pending configuration changes to the meta table.
-    ///
-    /// This is called automatically on drop, but you can call it explicitly
-    /// if you need to guarantee the config is written at a specific point.
+    /// Make [`config`](Self::config) current. Everything that changes the index has
+    /// stored the configuration already.
     pub fn flush(&mut self) -> crate::Result<()> {
-        if self.config_dirty {
-            self.persist_config_inner()?;
-            self.config_dirty = false;
+        self.refresh()
+    }
+
+    /// Read the settings, which another handle of the same transaction can have
+    /// changed. The centroids and codebooks are read again only if they are others.
+    ///
+    /// Every operation begins with this, and stores the settings if it changes them.
+    fn refresh(&mut self) -> crate::Result<()> {
+        let tn = meta_name(&self.name);
+        let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
+        let table = self.txn.open_storage_table(def)?;
+        let config = table.st_with(&"config", |bytes| match bytes {
+            Some(bytes) => Ok(decode_index_config(bytes)),
+            None => Err(StorageError::Corrupted(alloc::format!(
+                "IVF-PQ '{}': missing config",
+                self.name
+            ))),
+        })?;
+        validate_config(&config)?;
+        if !self.config.has_same_model(&config) {
+            self.centroids = None;
+            self.codebooks = None;
         }
+        self.config = config;
         Ok(())
+    }
+
+    /// Like [`refresh`](Self::refresh), after calling an iterator of the application.
+    /// What was prepared before is worth nothing if that has trained the index.
+    fn refresh_after_iterator(&mut self) -> crate::Result<()> {
+        let before = self.config.clone();
+        self.refresh()?;
+        if self.config.has_same_model(&before) {
+            return Ok(());
+        }
+        Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ '{}': the index was trained while the vectors to insert were read",
+            self.name
+        )))
+    }
+
+    /// Store how many vectors there are.
+    fn set_num_vectors(&mut self, num_vectors: u64, purpose: Purpose) -> crate::Result<()> {
+        self.config.num_vectors = num_vectors;
+        self.write_config(purpose)
     }
 
     // -----------------------------------------------------------------------
@@ -567,7 +637,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     where
         I: Iterator<Item = (u64, Vec<f32>)>,
     {
-        validate_config(&self.config)?;
         let dim = self.config.dim as usize;
         let mut flat: Vec<f32> = Vec::new();
         for (_id, mut vec) in training_vectors {
@@ -585,6 +654,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         event(&TrainProgress::CollectingVectors {
             count: flat.len() / dim,
         });
+        self.refresh()?;
 
         // Always use the definition's requested cluster count so re-training
         // doesn't get stuck at a previously clamped value.
@@ -615,6 +685,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     /// clusters. In a trained index the clusters mean nothing without the old
     /// centroids, so all vectors are removed.
     pub(super) fn install(&mut self, model: Model) -> crate::Result<()> {
+        // `event` can have used another handle
+        self.refresh()?;
         let dim = self.config.dim as usize;
         let keep = !self.config.has_model() && self.config.num_vectors > 0;
         let old_k = self.config.num_clusters;
@@ -623,6 +695,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         // don't try to read centroids that were never persisted.
         #[allow(clippy::cast_possible_truncation)]
         let new_k = (model.centroids.len() / dim) as u32;
+
+        let model_id = model.id();
 
         let guard = PanicGuard::new(self.txn);
         self.clear_stale_training_data(old_k as usize, new_k as usize, keep)?;
@@ -649,7 +723,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
             let mut table = self.txn.open_storage_table(def)?;
             if keep {
-                table.st_insert(&MODEL_KEY, &model.id().to_le_bytes().as_slice())?;
+                table.st_insert(&MODEL_KEY, &model_id.to_le_bytes().as_slice())?;
             } else {
                 table.st_remove(&MODEL_KEY)?;
             }
@@ -663,9 +737,10 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             self.config.state = STATE_TRAINED;
             self.config.num_vectors = 0;
         }
-        // Persist immediately since training is a major event.
-        self.persist_config_inner()?;
-        self.config_dirty = false;
+        self.config.model_hash = model_id;
+        self.config.has_recent = false;
+        self.config.has_removed = false;
+        self.write_config(Purpose::Insert)?;
         guard.disarm();
 
         self.centroids = Some(model.centroids);
@@ -687,7 +762,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     ///
     /// If `vector_id` already exists, the old entry is replaced (upsert semantics).
     /// Returns an error if the vector contains NaN or Inf values.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn insert(&mut self, vector_id: u64, vector: &[f32]) -> crate::Result<()> {
         let dim = self.config.dim as usize;
         if vector.len() != dim {
@@ -698,6 +772,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             ));
         }
         validate_finite(vector, &self.name)?;
+        self.refresh()?;
 
         let vec_owned;
         let vec_ref = if self.config.metric == DistanceMetric::Cosine {
@@ -709,8 +784,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         if !self.config.has_model() {
             if !self.put_vector(vector_id, vec_ref)? {
-                self.config.num_vectors = self.config.num_vectors.saturating_add(1);
-                self.config_dirty = true;
+                let guard = PanicGuard::new(self.txn);
+                self.set_num_vectors(self.config.num_vectors.saturating_add(1), Purpose::Insert)?;
+                guard.disarm();
             }
             return Ok(());
         }
@@ -742,34 +818,23 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             table.st_get(&vector_id)?.map(|g| g.value())
         };
 
-        let pq_len = self.config.num_subvectors as u16;
+        let mut changes = vec![ClusterChange {
+            cluster: cluster_id,
+            id: vector_id,
+            codes: Some(pq_codes),
+        }];
+        if let Some(old) = old_cluster
+            && old != cluster_id
+        {
+            changes.push(ClusterChange {
+                cluster: old,
+                id: vector_id,
+                codes: None,
+            });
+        }
 
         let guard = PanicGuard::new(self.txn);
-
-        // Remove from old cluster blob if moving clusters.
-        if let Some(old_cid) = old_cluster
-            && old_cid != cluster_id
-        {
-            self.remove_from_cluster_blob(old_cid, vector_id, pq_len)?;
-        }
-
-        // Merge into target cluster blob (PQ-only, no raw vectors).
-        {
-            let tn = clusters_name(&self.name);
-            let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
-            let mut table = self.txn.open_storage_table(def)?;
-
-            let existing_blob = table.st_get(&cluster_id)?;
-            let existing_ref = match existing_blob {
-                Some(ref guard) => Some(ClusterBlobRef::new(guard.value(), pq_len, dim)?),
-                None => None,
-            };
-
-            let mut new_entries: Vec<OwnedBlobEntry> = vec![(vector_id, pq_codes, None)];
-            let merged = merge_into_blob(existing_ref.as_ref(), &mut new_entries, pq_len);
-            drop(existing_blob);
-            table.st_insert(&cluster_id, &merged.as_slice())?;
-        }
+        self.change_clusters(changes, Purpose::Insert)?;
 
         // Store raw vector separately for reranking.
         let mut existed = old_cluster.is_some();
@@ -778,25 +843,24 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
 
         // Update assignment.
-        {
+        if old_cluster != Some(cluster_id) {
             let tn = assignments_name(&self.name);
             let def = TableDefinition::<u64, u32>::new_internal(&tn);
             let mut table = self.txn.open_storage_table(def)?;
             table.st_insert(&vector_id, &cluster_id)?;
         }
-        guard.disarm();
 
         if !existed {
-            self.config.num_vectors = self.config.num_vectors.saturating_add(1);
-            self.config_dirty = true;
+            self.set_num_vectors(self.config.num_vectors.saturating_add(1), Purpose::Insert)?;
         }
+        guard.disarm();
         Ok(())
     }
 
     /// Bulk insert vectors.
     ///
-    /// Groups vectors by cluster and performs one blob read-modify-write per
-    /// cluster touched, regardless of how many vectors go into it.
+    /// Groups vectors by cluster and writes each cluster at most once, regardless of
+    /// how many vectors go into it.
     ///
     /// If a `vector_id` already exists, the old entry is replaced (upsert
     /// semantics). The same applies within the batch: when an id appears more
@@ -804,11 +868,11 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     ///
     /// Every vector is validated before anything is written, so a batch that
     /// fails validation leaves the index unchanged.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn insert_batch<I>(&mut self, vectors: I) -> crate::Result<u64>
     where
         I: Iterator<Item = (u64, Vec<f32>)>,
     {
+        self.refresh()?;
         if !self.config.has_model() {
             return self.put_vectors(vectors);
         }
@@ -817,8 +881,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let num_clusters = self.config.num_clusters as usize;
         let metric = self.config.metric;
         let store_raw = self.config.keeps_vectors();
-        let pq_len = self.config.num_subvectors as u16;
-
         let codebooks = self.load_codebooks()?;
 
         // Phase 1: Validate and encode every vector without touching a table.
@@ -863,11 +925,10 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
         drop(position);
+        self.refresh_after_iterator()?;
 
-        // Phase 2: Record the new assignments and group entries by cluster.
-        // grouped[cluster_id] = Vec<(vector_id, pq_codes, None)>  -- PQ only
-        let mut grouped: Vec<Vec<OwnedBlobEntry>> = Vec::new();
-        grouped.resize_with(num_clusters, Vec::new);
+        // Phase 2: Record the new assignments and collect the changes of clusters.
+        let mut changes: Vec<ClusterChange> = Vec::with_capacity(encoded.len());
 
         // Raw vectors stored separately (vector_id, raw_bytes).
         let mut raw_vectors: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -877,8 +938,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let guard = PanicGuard::new(self.txn);
         let mut at = self.txn.open_storage_table(ad)?;
 
-        // Track old cluster assignments for upsert cleanup.
-        let mut old_assignments: Vec<(u64, u32)> = Vec::new();
         let mut new_ids: Vec<u64> = Vec::new();
 
         for EncodedVector {
@@ -892,53 +951,32 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 raw_vectors.push((vector_id, raw));
             }
 
-            // Check for existing assignment.
             let old_cluster = at.st_get(&vector_id)?.map(|g| g.value());
-            if let Some(old_cid) = old_cluster {
-                if old_cid != cluster_id {
-                    old_assignments.push((vector_id, old_cid));
-                }
-            } else {
+            if old_cluster.is_none() {
                 new_ids.push(vector_id);
             }
-
-            at.st_insert(&vector_id, &cluster_id)?;
-            grouped[cluster_id as usize].push((vector_id, pq_codes, None));
+            if old_cluster != Some(cluster_id) {
+                at.st_insert(&vector_id, &cluster_id)?;
+                if let Some(old) = old_cluster {
+                    changes.push(ClusterChange {
+                        cluster: old,
+                        id: vector_id,
+                        codes: None,
+                    });
+                }
+            }
+            changes.push(ClusterChange {
+                cluster: cluster_id,
+                id: vector_id,
+                codes: Some(pq_codes),
+            });
         }
         drop(at);
 
-        // Phase 3: Remove vectors that moved to different clusters.
-        if !old_assignments.is_empty() {
-            for &(vid, old_cid) in &old_assignments {
-                self.remove_from_cluster_blob(old_cid, vid, pq_len)?;
-            }
-        }
+        // Phase 3: Change the clusters.
+        self.change_clusters(changes, Purpose::Insert)?;
 
-        // Phase 4: For each cluster touched, read-modify-write the PQ blob.
-        {
-            let tn = clusters_name(&self.name);
-            let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
-            let mut table = self.txn.open_storage_table(def)?;
-
-            for (cid, mut entries) in grouped.into_iter().enumerate() {
-                if entries.is_empty() {
-                    continue;
-                }
-                let cid_u32 = cid as u32;
-
-                let existing_blob = table.st_get(&cid_u32)?;
-                let existing_ref = match existing_blob {
-                    Some(ref guard) => Some(ClusterBlobRef::new(guard.value(), pq_len, dim)?),
-                    None => None,
-                };
-
-                let merged = merge_into_blob(existing_ref.as_ref(), &mut entries, pq_len);
-                drop(existing_blob);
-                table.st_insert(&cid_u32, &merged.as_slice())?;
-            }
-        }
-
-        // Phase 5: Write raw vectors to separate table. While converting, a
+        // Phase 4: Write raw vectors to separate table. While converting, a
         // vector without an assignment may have been there already.
         let mut new_count = new_ids.len() as u64;
         if !raw_vectors.is_empty() {
@@ -956,24 +994,29 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 vt.st_insert(vid, &raw.as_slice())?;
             }
         }
-        guard.disarm();
 
         if new_count > 0 {
-            self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
-            self.config_dirty = true;
+            self.set_num_vectors(
+                self.config.num_vectors.saturating_add(new_count),
+                Purpose::Insert,
+            )?;
         }
+        guard.disarm();
         Ok(new_count)
     }
 
     /// Remove a vector from the index. Returns `true` if found and removed.
+    ///
+    /// This is also possible if a storage of fixed capacity is full. It then uses some
+    /// of the space that is kept for deleting.
     pub fn remove(&mut self, vector_id: u64) -> crate::Result<bool> {
+        self.refresh()?;
         let guard = PanicGuard::new(self.txn);
         let removed = self.remove_everywhere(vector_id)?;
         guard.disarm();
         Ok(removed)
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn remove_everywhere(&mut self, vector_id: u64) -> crate::Result<bool> {
         let cluster_id = {
             let tn = assignments_name(&self.name);
@@ -983,8 +1026,12 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         };
 
         if let Some(cluster_id) = cluster_id {
-            let pq_len = self.config.num_subvectors as u16;
-            self.remove_from_cluster_blob(cluster_id, vector_id, pq_len)?;
+            let change = ClusterChange {
+                cluster: cluster_id,
+                id: vector_id,
+                codes: None,
+            };
+            self.change_clusters(vec![change], Purpose::Remove)?;
         } else if !self.config.has_unassigned() {
             return Ok(false);
         }
@@ -1000,8 +1047,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
 
-        self.config.num_vectors = self.config.num_vectors.saturating_sub(1);
-        self.config_dirty = true;
+        self.set_num_vectors(self.config.num_vectors.saturating_sub(1), Purpose::Remove)?;
 
         // Also remove associated metadata if present.
         {
@@ -1048,7 +1094,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         query: &[f32],
         params: &SearchParams,
     ) -> crate::Result<Vec<Neighbor<u64>>> {
-        self.flush()?;
+        self.refresh()?;
         let dim = self.config.dim as usize;
         if query.len() != dim {
             return Err(StorageError::dimension_mismatch(
@@ -1102,106 +1148,72 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         } else {
             params.k
         };
-        let mut heap = CandidateHeap::new(cap);
-
         let pq_len = self.config.num_subvectors as u16;
         let metric = self.config.metric;
         let want_rerank = params.rerank && self.config.store_raw_vectors;
+        let mut scanner = ClusterScanner::new(&self.name, q, &centroids, &codebooks, metric, cap);
 
         {
             let tn = clusters_name(&self.name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let table = self.txn.open_storage_table(def)?;
 
-            let meta_table = if params.filter.is_some() {
-                let mn = vector_meta_name(&self.name);
-                let mdef = TableDefinition::<u64, &[u8]>::new_internal(&mn);
-                Some(self.txn.open_storage_table(mdef)?)
+            let rn = recent_name(&self.name);
+            let recent = if self.config.has_recent {
+                Some(self.txn.open_storage_table(recent_table(&rn))?)
             } else {
                 None
             };
 
-            // Inner-product metrics must not use the query residual: see
-            // `uses_query_residual`. Their table is built from `q`, so it does
-            // not depend on the probed cluster and is built once here instead of
-            // per probe.
-            let residual_mode = uses_query_residual(metric);
-            let shared_adc = if residual_mode {
-                None
-            } else {
-                Some(IntAdcTable::build(q, &codebooks, metric))
+            let filter = match params.filter {
+                Some(ref filter) => {
+                    let mn = vector_meta_name(&self.name);
+                    let mdef = TableDefinition::<u64, &[u8]>::new_internal(&mn);
+                    Some((filter, self.txn.open_storage_table(mdef)?))
+                }
+                None => None,
             };
-            let mut query_residual = vec![0.0f32; dim];
+
             for &(cid, _) in &probes {
-                let c_offset = cid as usize * dim;
-                // For inner product the table accumulates `-(q . r)`, so the
-                // full negated score is that sum minus `q . c`. The constant
-                // differs per cluster and cannot be dropped: the top-K heap
-                // compares candidates across clusters.
-                let mut cluster_bias = 0.0f32;
-                if residual_mode {
-                    for d in 0..dim {
-                        query_residual[d] = q[d] - centroids[c_offset + d];
+                let rows = match recent {
+                    Some(ref recent) => Some(recent.st_range(
+                        Some(&PostingKey::cluster_start(cid)),
+                        Some(&PostingKey::cluster_end(cid)),
+                        true,
+                        true,
+                    )?),
+                    None => None,
+                };
+                let removed = match recent {
+                    Some(ref recent) if self.config.has_removed => {
+                        let (first, last) = Removed::keys(cid);
+                        let rows = recent.st_range(Some(&first), Some(&last), true, true)?;
+                        Removed::read(&self.name, rows)?
                     }
-                } else {
-                    cluster_bias = dot_product(q, &centroids[c_offset..c_offset + dim]);
-                }
-
-                let Some(blob_data) = table.st_get(&cid)? else {
-                    continue;
+                    _ => Removed::default(),
                 };
-                let blob = ClusterBlobRef::new(blob_data.value(), pq_len, dim)?;
-                let mut probe_adc: Option<IntAdcTable> = None;
-                let adc: &IntAdcTable = match shared_adc.as_ref() {
-                    Some(shared) => shared,
-                    None => probe_adc.get_or_insert_with(|| {
-                        IntAdcTable::build(&query_residual, &codebooks, metric)
-                    }),
-                };
-
-                let pq_block = blob.pq_codes_block();
-                let m = pq_len as usize;
-                // Bound pruning cutoff, hoisted out of the candidate loop.
-                //
-                // Recomputing this per candidate costs a heap peek, a float
-                // subtract, a float DIVIDE and a ceil -- comparable to the
-                // entire `m`-lookup inner loop it is meant to skip, so it made
-                // the scan slower rather than faster. The heap's worst distance
-                // can only change on a successful push, so it is recomputed
-                // there instead. A stale cutoff is always larger than the
-                // current one, which prunes less but never wrongly -- so this
-                // stays exact.
-                //
-                // `scale`/`offset` are rebuilt with the ADC table per cluster,
-                // so the cutoff is seeded per cluster too.
-                let mut cutoff = heap
-                    .worst_distance()
-                    .map_or(u32::MAX, |w| adc.cutoff_from_f32(w + cluster_bias));
-                for i in 0..blob.count() {
-                    let codes = &pq_block[i as usize * m..(i as usize + 1) * m];
-                    let Some(raw) = adc.approximate_distance_bounded(codes, cutoff) else {
-                        continue;
+                table.st_with(&cid, |blob| {
+                    let blob = match blob {
+                        Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
+                        None => None,
                     };
-                    let dist = adc.to_f32(raw) - cluster_bias;
-                    let vid = blob.vector_id(i);
-
-                    // Vectors without metadata do not match any filter
-                    if let Some(ref filter) = params.filter
-                        && let Some(ref mt) = meta_table
-                        && !mt
-                            .st_get(&vid)?
-                            .is_some_and(|guard| passes_filter(guard.value(), filter))
-                    {
-                        continue;
-                    }
-                    heap.push(vid, dist);
-                    // Only a successful push can lower the k-th best distance.
-                    cutoff = heap
-                        .worst_distance()
-                        .map_or(u32::MAX, |w| adc.cutoff_from_f32(w + cluster_bias));
-                }
+                    scanner.scan(
+                        cid,
+                        blob.as_ref(),
+                        rows.into_iter().flatten(),
+                        &removed,
+                        // Vectors without metadata do not match any filter
+                        |id| match filter {
+                            Some((filter, ref metadata)) => Ok(metadata
+                                .st_get(&id)?
+                                .is_some_and(|bytes| passes_filter(bytes.value(), filter))),
+                            None => Ok(true),
+                        },
+                    )
+                })?;
             }
         }
+        let heap = scanner.heap;
 
         #[cfg(feature = "metrics")]
         self.db_metrics
@@ -1250,6 +1262,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
             prepared.push((vector_id, vec));
         }
+        self.refresh_after_iterator()?;
 
         let vn = vectors_name(&self.name);
         let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
@@ -1262,11 +1275,14 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 new_count += 1;
             }
         }
-        guard.disarm();
+        drop(vt);
         if new_count > 0 {
-            self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
-            self.config_dirty = true;
+            self.set_num_vectors(
+                self.config.num_vectors.saturating_add(new_count),
+                Purpose::Insert,
+            )?;
         }
+        guard.disarm();
         Ok(new_count)
     }
 
@@ -1299,6 +1315,13 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             table.st_drain_all()?;
         }
 
+        if self.config.has_recent {
+            let tn = recent_name(&self.name);
+            self.txn
+                .open_storage_table(recent_table(&tn))?
+                .st_drain_all()?;
+        }
+
         // Clear all raw vectors.
         if !keep_vectors {
             let vn = vectors_name(&self.name);
@@ -1320,18 +1343,178 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
     pub(super) fn set_state(&mut self, state: u8) -> crate::Result<()> {
         self.config.state = state;
-        self.persist_config_inner()?;
-        self.config_dirty = false;
-        Ok(())
+        self.write_config(Purpose::Insert)
     }
 
-    fn persist_config_inner(&self) -> crate::Result<()> {
+    fn write_config(&self, purpose: Purpose) -> crate::Result<()> {
         let tn = meta_name(&self.name);
         let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
         let mut table = self.txn.open_storage_table(def)?;
         let bytes = encode_index_config(&self.config);
-        table.st_insert(&"config", &bytes.as_slice())?;
+        purpose.store(&mut table, &"config", &bytes.as_slice())
+    }
+
+    /// Begin to use the table `recent`.
+    fn use_recent(&mut self, purpose: Purpose) -> crate::Result<()> {
+        if !self.config.has_recent {
+            // Rows of an earlier index of this name, if not all of its tables were deleted
+            let tn = recent_name(&self.name);
+            self.txn
+                .open_storage_table(recent_table(&tn))?
+                .st_drain_all()?;
+            self.config.has_recent = true;
+            self.config.has_removed = false;
+            self.write_config(purpose)?;
+        }
         Ok(())
+    }
+
+    /// Change what is in the clusters. No vector may occur twice for the same cluster.
+    ///
+    /// Few changes of a large cluster go into the table `recent`. Otherwise the blob is
+    /// written, with all changes that are in the table.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn change_clusters(
+        &mut self,
+        mut changes: Vec<ClusterChange>,
+        purpose: Purpose,
+    ) -> crate::Result<()> {
+        changes.sort_unstable_by_key(|change| (change.cluster, change.id));
+        let dim = self.config.dim as usize;
+        let pq_len = self.config.num_subvectors as u16;
+        let cn = clusters_name(&self.name);
+        let rn = recent_name(&self.name);
+
+        let cdef = TableDefinition::<u32, &[u8]>::new_internal(&cn);
+        let mut clusters = self.txn.open_storage_table(cdef)?;
+
+        for changes in changes.chunk_by(|a, b| a.cluster == b.cluster) {
+            let cluster = changes[0].cluster;
+            let rows: Vec<RecentRow> = if self.config.has_recent {
+                self.txn
+                    .open_storage_table(recent_table(&rn))?
+                    .st_range(
+                        Some(&PostingKey::cluster_start(cluster)),
+                        Some(&PostingKey::cluster_end(cluster)),
+                        true,
+                        true,
+                    )?
+                    .collect::<crate::Result<_>>()?
+            } else {
+                Vec::new()
+            };
+
+            let removed = if self.config.has_removed {
+                let (first, last) = Removed::keys(cluster);
+                let recent = self.txn.open_storage_table(recent_table(&rn))?;
+                let rows = recent.st_range(Some(&first), Some(&last), true, true)?;
+                Removed::read(&self.name, rows)?
+            } else {
+                Removed::default()
+            };
+
+            let blob_len = clusters.st_with(&cluster, |blob| Ok(blob.map(<[u8]>::len)))?;
+            let mut writes_blob = merge_due(blob_len, rows.len() + changes.len(), pq_len);
+            // On a full storage, a removal writes the blob at once. This takes more pages
+            // than a row, but the commit frees those of the old blob, while rows would
+            // use up the space that is kept for deleting. If the blob does not fit into
+            // that space, the removal is stored in as little as possible.
+            let mut is_short = false;
+            if purpose == Purpose::Remove {
+                match self.space_for_smaller_blob(blob_len, &rows, &removed, changes)? {
+                    SpaceForRemoval::Plenty => writes_blob |= !removed.is_empty(),
+                    SpaceForRemoval::Kept => writes_blob = true,
+                    SpaceForRemoval::TooLittle => (writes_blob, is_short) = (false, true),
+                }
+            }
+            let mut merged = None;
+            if writes_blob {
+                merged = clusters.st_with(&cluster, |bytes| {
+                    let blob = match bytes {
+                        Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
+                        None => None,
+                    };
+                    merge(&self.name, blob.as_ref(), &rows, &removed, changes, pq_len)
+                })?;
+                // There can be more left than it seemed
+                if purpose == Purpose::Remove
+                    && let Some(ref merged) = merged
+                {
+                    let space = self.txn.space_for_removal(merged.len())?;
+                    is_short = space == SpaceForRemoval::TooLittle;
+                    writes_blob = !is_short;
+                }
+            }
+
+            if !writes_blob {
+                self.use_recent(purpose)?;
+                if is_short {
+                    let new = clusters.st_with(&cluster, |bytes| {
+                        let blob = match bytes {
+                            Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
+                            None => None,
+                        };
+                        Ok(removal_rows(blob.as_ref(), &rows, &removed, changes))
+                    })?;
+                    if new.uses_removed && !self.config.has_removed {
+                        self.config.has_removed = true;
+                        self.write_config(purpose)?;
+                    }
+                    let mut recent = self.txn.open_storage_table(recent_table(&rn))?;
+                    for key in new.delete {
+                        recent.st_remove(&key)?;
+                    }
+                    for (key, value) in new.insert {
+                        recent.st_insert_for_removal(&key, &value.as_slice())?;
+                    }
+                    continue;
+                }
+                let mut recent = self.txn.open_storage_table(recent_table(&rn))?;
+                for change in changes {
+                    let codes = change.codes.as_deref().unwrap_or_default();
+                    let key = PostingKey::new(cluster, change.id);
+                    purpose.store(&mut recent, &key, &codes)?;
+                }
+                continue;
+            }
+            match merged {
+                Some(merged) => purpose.store(&mut clusters, &cluster, &merged.as_slice())?,
+                None => {
+                    clusters.st_remove(&cluster)?;
+                }
+            }
+            if !rows.is_empty() || !removed.is_empty() {
+                let mut recent = self.txn.open_storage_table(recent_table(&rn))?;
+                for key in rows
+                    .iter()
+                    .map(|row| row.0.value())
+                    .chain(removed.rows(cluster))
+                {
+                    recent.st_remove(&key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether there is space for writing the blob of a cluster that vectors are removed
+    /// from.
+    #[allow(clippy::cast_possible_truncation)]
+    fn space_for_smaller_blob(
+        &self,
+        blob_len: Option<usize>,
+        rows: &[RecentRow],
+        removed: &Removed,
+        changes: &[ClusterChange],
+    ) -> crate::Result<SpaceForRemoval> {
+        let without_codes = rows.iter().filter(|(_, codes)| codes.value().is_empty());
+        let count = without_codes.count() + removed.count() + changes.len();
+        let pq_len = self.config.num_subvectors as u16;
+        match least_blob_len(blob_len, count, pq_len) {
+            Some(len) => self.txn.space_for_removal(len),
+            // Nothing may be left, and deleting the blob needs no space
+            None => Ok(SpaceForRemoval::Kept),
+        }
     }
 
     fn load_centroids(&mut self) -> crate::Result<Vec<f32>> {
@@ -1412,50 +1595,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             num_subvectors: m,
             sub_dim: sd,
         })
-    }
-
-    /// Remove a vector from a cluster blob. Helper for insert upsert + remove.
-    #[allow(clippy::cast_possible_truncation)]
-    fn remove_from_cluster_blob(
-        &self,
-        cluster_id: u32,
-        vector_id: u64,
-        pq_len: u16,
-    ) -> crate::Result<()> {
-        let dim = self.config.dim as usize;
-        let tn = clusters_name(&self.name);
-        let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
-        let mut table = self.txn.open_storage_table(def)?;
-
-        let removal = match table.st_get(&cluster_id)? {
-            Some(guard) => {
-                let blob = ClusterBlobRef::new(guard.value(), pq_len, dim)?;
-                remove_from_blob(&blob, vector_id, pq_len)
-            }
-            None => BlobRemoval::NotFound,
-        };
-        match removal {
-            BlobRemoval::NotFound => {}
-            BlobRemoval::Emptied => {
-                table.st_remove(&cluster_id)?;
-            }
-            BlobRemoval::Rewritten(new_blob) => {
-                table.st_insert(&cluster_id, &new_blob.as_slice())?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<T: StorageWrite> Drop for IvfPqIndex<'_, T> {
-    fn drop(&mut self) {
-        if self.config_dirty {
-            // The error cannot be returned, but the number of vectors must not
-            // be wrong after a commit.
-            if self.persist_config_inner().is_err() {
-                self.txn.poison();
-            }
-        }
     }
 }
 
@@ -1765,7 +1904,10 @@ impl ReadOnlyIvfPqIndex {
         // The handle may be older or newer than this transaction, and vectors
         // may have been moved in between.
         let (config, model_id) = Self::read_config(txn, &self.name)?;
-        if config.state == self.config.state && model_id == self.model_id {
+        if config.state == self.config.state
+            && model_id == self.model_id
+            && config.has_same_model(&self.config)
+        {
             return self.search_current(txn, &config, query, params);
         }
         let current = Self::load(
@@ -1836,106 +1978,73 @@ impl ReadOnlyIvfPqIndex {
         } else {
             params.k
         };
-        let mut heap = CandidateHeap::new(cap);
-
         let pq_len = self.config.num_subvectors as u16;
         let metric = self.config.metric;
         let want_rerank = params.rerank && self.config.store_raw_vectors;
+        let mut scanner =
+            ClusterScanner::new(&self.name, q, &self.centroids, &self.codebooks, metric, cap);
 
         {
             let tn = clusters_name(&self.name);
             let def = TableDefinition::<u32, &[u8]>::new_internal(&tn);
             let table = txn.open_storage_table(def)?;
 
-            let meta_table = if params.filter.is_some() {
-                let mn = vector_meta_name(&self.name);
-                let mdef = TableDefinition::<u64, &[u8]>::new_internal(&mn);
-                Some(txn.open_storage_table(mdef)?)
+            let rn = recent_name(&self.name);
+            let recent = if config.has_recent {
+                Some(txn.open_storage_table(recent_table(&rn))?)
             } else {
                 None
             };
 
-            // Inner-product metrics must not use the query residual: see
-            // `uses_query_residual`. Their table is built from `q`, so it does
-            // not depend on the probed cluster and is built once here instead of
-            // per probe.
-            let residual_mode = uses_query_residual(metric);
-            let shared_adc = if residual_mode {
-                None
-            } else {
-                Some(IntAdcTable::build(q, &self.codebooks, metric))
+            let filter = match params.filter {
+                Some(ref filter) => {
+                    let mn = vector_meta_name(&self.name);
+                    let mdef = TableDefinition::<u64, &[u8]>::new_internal(&mn);
+                    Some((filter, txn.open_storage_table(mdef)?))
+                }
+                None => None,
             };
-            let mut query_residual = vec![0.0f32; dim];
+
             for &(cid, _) in &probes {
-                let c_offset = cid as usize * dim;
-                // For inner product the table accumulates `-(q . r)`, so the
-                // full negated score is that sum minus `q . c`. The constant
-                // differs per cluster and cannot be dropped: the top-K heap
-                // compares candidates across clusters.
-                let mut cluster_bias = 0.0f32;
-                if residual_mode {
-                    for d in 0..dim {
-                        query_residual[d] = q[d] - self.centroids[c_offset + d];
+                let rows = match recent {
+                    Some(ref recent) => Some(recent.st_range(
+                        Some(&PostingKey::cluster_start(cid)),
+                        Some(&PostingKey::cluster_end(cid)),
+                        true,
+                        true,
+                    )?),
+                    None => None,
+                };
+                let removed = match recent {
+                    Some(ref recent) if config.has_removed => {
+                        let (first, last) = Removed::keys(cid);
+                        let rows = recent.st_range(Some(&first), Some(&last), true, true)?;
+                        Removed::read(&self.name, rows)?
                     }
-                } else {
-                    cluster_bias = dot_product(q, &self.centroids[c_offset..c_offset + dim]);
-                }
-
-                let Some(blob_data) = table.st_get(&cid)? else {
-                    continue;
+                    _ => Removed::default(),
                 };
-                let blob = ClusterBlobRef::new(blob_data.value(), pq_len, dim)?;
-                let mut probe_adc: Option<IntAdcTable> = None;
-                let adc: &IntAdcTable = match shared_adc.as_ref() {
-                    Some(shared) => shared,
-                    None => probe_adc.get_or_insert_with(|| {
-                        IntAdcTable::build(&query_residual, &self.codebooks, metric)
-                    }),
-                };
-
-                let pq_block = blob.pq_codes_block();
-                let m = pq_len as usize;
-                // Bound pruning cutoff, hoisted out of the candidate loop.
-                //
-                // Recomputing this per candidate costs a heap peek, a float
-                // subtract, a float DIVIDE and a ceil -- comparable to the
-                // entire `m`-lookup inner loop it is meant to skip, so it made
-                // the scan slower rather than faster. The heap's worst distance
-                // can only change on a successful push, so it is recomputed
-                // there instead. A stale cutoff is always larger than the
-                // current one, which prunes less but never wrongly -- so this
-                // stays exact.
-                //
-                // `scale`/`offset` are rebuilt with the ADC table per cluster,
-                // so the cutoff is seeded per cluster too.
-                let mut cutoff = heap
-                    .worst_distance()
-                    .map_or(u32::MAX, |w| adc.cutoff_from_f32(w + cluster_bias));
-                for i in 0..blob.count() {
-                    let codes = &pq_block[i as usize * m..(i as usize + 1) * m];
-                    let Some(raw) = adc.approximate_distance_bounded(codes, cutoff) else {
-                        continue;
+                table.st_with(&cid, |blob| {
+                    let blob = match blob {
+                        Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
+                        None => None,
                     };
-                    let dist = adc.to_f32(raw) - cluster_bias;
-                    let vid = blob.vector_id(i);
-
-                    // Vectors without metadata do not match any filter
-                    if let Some(ref filter) = params.filter
-                        && let Some(ref mt) = meta_table
-                        && !mt
-                            .st_get(&vid)?
-                            .is_some_and(|guard| passes_filter(guard.value(), filter))
-                    {
-                        continue;
-                    }
-                    heap.push(vid, dist);
-                    // Only a successful push can lower the k-th best distance.
-                    cutoff = heap
-                        .worst_distance()
-                        .map_or(u32::MAX, |w| adc.cutoff_from_f32(w + cluster_bias));
-                }
+                    scanner.scan(
+                        cid,
+                        blob.as_ref(),
+                        rows.into_iter().flatten(),
+                        &removed,
+                        // Vectors without metadata do not match any filter
+                        |id| match filter {
+                            Some((filter, ref metadata)) => Ok(metadata
+                                .st_get(&id)?
+                                .is_some_and(|bytes| passes_filter(bytes.value(), filter))),
+                            None => Ok(true),
+                        },
+                    )
+                })?;
             }
         }
+        let heap = scanner.heap;
 
         #[cfg(feature = "metrics")]
         self.db_metrics

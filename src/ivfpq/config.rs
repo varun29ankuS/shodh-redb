@@ -51,6 +51,14 @@ pub struct IndexConfig {
     pub default_nprobe: u32,
     /// 0 = never trained, 1 = trained, 2 and 3 = being converted.
     pub(crate) state: u8,
+    /// Whether the table `recent` may contain changes of the clusters. If not, its
+    /// content means nothing.
+    pub(crate) has_recent: bool,
+    /// Whether the table `recent` may also have rows for [`Removed`](super::recent::Removed).
+    pub(crate) has_removed: bool,
+    /// Hash of the centroids and codebooks, to notice when others are in use. 0 if
+    /// they are from a version before 0.7, or there are none.
+    pub(crate) model_hash: u64,
     /// Total number of vectors currently in the index.
     pub num_vectors: u64,
     /// Storage format version. 0 = legacy per-entry posting lists,
@@ -97,6 +105,13 @@ impl IndexConfig {
     /// Whether there are centroids and codebooks.
     pub(crate) fn has_model(&self) -> bool {
         self.state != STATE_UNTRAINED
+    }
+
+    /// Whether the centroids and codebooks are the same, or there are none.
+    pub(crate) fn has_same_model(&self, other: &Self) -> bool {
+        self.has_model() == other.has_model()
+            && self.model_hash == other.model_hash
+            && self.num_clusters == other.num_clusters
     }
 
     /// Whether some vectors may be only in the `vectors` table.
@@ -147,6 +162,9 @@ impl fmt::Debug for IndexConfig {
             .field("store_raw", &self.store_raw_vectors)
             .field("nprobe", &self.default_nprobe)
             .field("state", &self.state)
+            .field("has_recent", &self.has_recent)
+            .field("has_removed", &self.has_removed)
+            .field("model_hash", &self.model_hash)
             .field("num_vectors", &self.num_vectors)
             .field("format_version", &self.format_version)
             .finish()
@@ -408,6 +426,9 @@ impl IvfPqIndexDefinition {
             store_raw_vectors: self.store_raw_vectors,
             default_nprobe: self.default_nprobe,
             state: STATE_UNTRAINED,
+            has_recent: false,
+            has_removed: false,
+            model_hash: 0,
             num_vectors: 0,
             format_version: FORMAT_V1_BLOBS,
         }

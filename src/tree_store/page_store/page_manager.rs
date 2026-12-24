@@ -34,6 +34,8 @@ use core::sync::atomic::Ordering;
 use log::warn;
 use portable_atomic::AtomicBool;
 
+use crate::storage_traits::SpaceForRemoval;
+
 // The region header is optional in the v3 file format
 // It's an artifact of the v2 file format, so we initialize new databases without headers to save space
 const NO_HEADER: u32 = 0;
@@ -54,6 +56,8 @@ const MAX_RESERVED_PAGES: u64 = 256;
 // The part of it that is left for removing a history snapshot or a persistent
 // savepoint. That needs a commit, and only then are the pages free that they keep.
 const MAX_LAST_PAGES: u64 = 16;
+// The part of it that is left for deleting rows, by a removal that has to insert some.
+const MAX_PAGES_KEPT_FROM_REMOVALS: u64 = 8;
 // The pages from the root to a leaf, in the table and in the trees that record
 // tables and freed pages, with some margin for splits.
 const PAGES_PER_INSERT: u64 = 8;
@@ -2276,6 +2280,10 @@ impl TransactionalMemory {
             .min(total / 4)
     }
 
+    fn pages_kept_from_removals(total: u64) -> u64 {
+        (Self::pages_reserved_for_deleting(total) / 2).min(MAX_PAGES_KEPT_FROM_REMOVALS)
+    }
+
     /// Whether so few pages are left that they must be kept for removing a history
     /// snapshot or a persistent savepoint.
     pub(crate) fn only_last_pages_left(&self) -> Result<bool> {
@@ -2290,6 +2298,41 @@ impl TransactionalMemory {
         Ok(self.total_and_available_pages()?.map(|(total, available)| {
             available.saturating_sub(Self::pages_reserved_for_deleting(total))
         }))
+    }
+
+    /// How many values of `len` bytes can be stored, each on pages of its own, without
+    /// touching the pages that are kept for deleting, or `None` if the storage can grow.
+    pub(crate) fn values_without_reserve(&self, len: usize) -> Result<Option<u64>> {
+        let Some(unreserved) = self.unreserved_pages()? else {
+            return Ok(None);
+        };
+        let pages = (len as u64)
+            .div_ceil(u64::from(self.page_size))
+            .next_power_of_two();
+        Ok(Some(
+            (unreserved / pages).min(self.count_contiguous_pages(pages)?),
+        ))
+    }
+
+    /// How many allocations of so many pages, a power of two, will succeed if the
+    /// storage has a fixed capacity.
+    fn count_contiguous_pages(&self, pages: u64) -> Result<u64> {
+        let state = self.state.lock();
+        let layout = state.header.layout();
+        #[allow(clippy::cast_possible_truncation)]
+        let order = pages.ilog2() as u8;
+        let mut count = 0;
+        for region in 0..layout.num_regions() {
+            count += u64::from(state.get_region(region)?.count_free(order));
+        }
+        let (_, blob_len) = self.effective_blob_region(&state);
+        if let Some(max_usable) = self.max_usable_bytes(layout, blob_len) {
+            let growth =
+                max_usable.saturating_sub(layout.usable_bytes()) / u64::from(self.page_size);
+            // As in `has_contiguous_pages`
+            count += (growth / pages).saturating_sub(3);
+        }
+        Ok(count)
     }
 
     /// Fails if storing `len` more bytes would use up the space that is kept
@@ -2311,6 +2354,65 @@ impl TransactionalMemory {
             return Err(StorageError::OutOfSpace);
         }
         Ok(())
+    }
+
+    /// The same for an entry that belongs to a removal. It may use the space that is
+    /// kept for deleting, except for the last pages.
+    pub(crate) fn check_space_for_removal(&self, len: usize) -> Result {
+        let Some((total, available)) = self.total_and_available_pages()? else {
+            return Ok(());
+        };
+        let kept = Self::pages_kept_from_removals(total);
+        let needed = (len as u64)
+            .div_ceil(u64::from(self.page_size))
+            .next_power_of_two();
+        if available < kept + needed {
+            self.reclaim_wanted.store(true, Ordering::Release);
+            return Err(StorageError::OutOfSpace);
+        }
+        Ok(())
+    }
+
+    /// Whether a removal can store a value of `len` bytes. An allocation that fails
+    /// would make it impossible to commit the transaction.
+    pub(crate) fn space_for_removal(&self, len: usize) -> Result<SpaceForRemoval> {
+        let Some((total, available)) = self.total_and_available_pages()? else {
+            return Ok(SpaceForRemoval::Plenty);
+        };
+        // There can be small entries on the same page
+        let needed = (len as u64)
+            .div_ceil(u64::from(self.page_size))
+            .saturating_add(1)
+            .next_power_of_two();
+        let reserve = Self::pages_reserved_for_deleting(total);
+        // A removal changes several tables, and there can be more in the transaction
+        let rest = Self::pages_kept_from_removals(total) + 2 * PAGES_PER_INSERT;
+        if available < rest + needed || !self.has_contiguous_pages(needed)? {
+            return Ok(SpaceForRemoval::TooLittle);
+        }
+        if available < reserve + needed + PAGES_PER_INSERT.min(total / 4) {
+            return Ok(SpaceForRemoval::Kept);
+        }
+        Ok(SpaceForRemoval::Plenty)
+    }
+
+    /// Whether an allocation of so many pages, a power of two, will succeed.
+    fn has_contiguous_pages(&self, pages: u64) -> Result<bool> {
+        let state = self.state.lock();
+        let layout = state.header.layout();
+        for region in 0..layout.num_regions() {
+            let highest = state.get_region(region)?.highest_free_order();
+            if highest.is_some_and(|order| 1u64 << order >= pages) {
+                return Ok(true);
+            }
+        }
+        let (_, blob_len) = self.effective_blob_region(&state);
+        let Some(max_usable) = self.max_usable_bytes(layout, blob_len) else {
+            return Ok(true);
+        };
+        let growth = max_usable.saturating_sub(layout.usable_bytes()) / u64::from(self.page_size);
+        // Some of it can be lost to the alignment, on both sides of a border of regions
+        Ok(growth >= pages.saturating_mul(4))
     }
 
     /// Whether the current transaction can no longer be committed, because an

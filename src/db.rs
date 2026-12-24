@@ -1124,7 +1124,8 @@ impl Database {
                 // TableDefinition. This is acceptable because salvage is a one-shot
                 // recovery operation, not a long-running server loop.
                 let leaked_name: &'static str = Box::leak(table_name.clone().into_boxed_str());
-                let raw_def: TableDefinition<&[u8], &[u8]> = TableDefinition::new(leaked_name);
+                let raw_def: TableDefinition<&[u8], &[u8]> =
+                    TableDefinition::new_internal(leaked_name);
                 let write_txn = output_db
                     .begin_write()
                     .map_err(|e| DatabaseError::Storage(e.into_storage_error()))?;
@@ -4410,6 +4411,55 @@ mod test {
             let t = txn.open_table(raw).unwrap();
             assert_eq!(t.len().unwrap(), 2);
         }
+    }
+
+    // The names of its tables are reserved, which `TableDefinition::new` rejects
+    #[test]
+    fn salvage_vector_index() {
+        const INDEX: crate::IvfPqIndexDefinition =
+            crate::IvfPqIndexDefinition::new("x", 4, 2, 2, crate::DistanceMetric::EuclideanSq);
+        let vector = |id: u16| vec![f32::from(id), 1.0, f32::from(id % 7), 0.0];
+
+        let src = crate::create_tempfile();
+        let dst = crate::create_tempfile();
+        {
+            let db = Database::create(src.path()).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut index = txn.open_ivfpq_index(&INDEX).unwrap();
+                index
+                    .train((0..1000).map(|id| (u64::from(id), vector(id))), 10)
+                    .unwrap();
+                index
+                    .insert_batch((0..1000).map(|id| (u64::from(id), vector(id))))
+                    .unwrap();
+                index.insert(1000, &vector(1000)).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let report = Database::salvage(src.path(), dst.path()).unwrap();
+        assert_eq!(report.rows_insert_failed, 0);
+        assert_eq!(report.rows_lost, 0);
+
+        // Every row is there, whatever is in the table
+        let source = Database::open(src.path()).unwrap();
+        let salvaged = Database::open(dst.path()).unwrap();
+        let (source, salvaged) = (source.begin_read().unwrap(), salvaged.begin_read().unwrap());
+        let mut recent = 0;
+        for table in source.list_tables().unwrap() {
+            let name = table.name.to_string();
+            let rows = source.open_untyped_table(table).unwrap().len().unwrap();
+            if name == "__ivfpq:x:recent" {
+                recent = rows;
+            }
+            if rows > 0 {
+                let raw: TableDefinition<&[u8], &[u8]> = TableDefinition::new_internal(&name);
+                let table = salvaged.open_table(raw).unwrap();
+                assert_eq!(table.len().unwrap(), rows, "{name}");
+            }
+        }
+        assert_eq!(recent, 1);
     }
 
     #[test]

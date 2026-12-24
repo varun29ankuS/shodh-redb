@@ -3,7 +3,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use redb::ivfpq::cluster_blob::{
-    encode_cluster_blob, merge_into_blob, remove_from_blob, ClusterBlobRef,
+    encode_cluster_blob, rewrite_blob, ClusterBlobRef,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -172,10 +172,12 @@ fuzz_target!(|op: FuzzOp| {
                 let new_codes: Vec<u8> = (0..pq_len as usize)
                     .map(|j| new_pq.get(j % new_pq.len().max(1)).copied().unwrap_or(0))
                     .collect();
-                let mut new_entries = vec![(new_id, new_codes, None)];
-                let merged = merge_into_blob(Some(&parsed), &mut new_entries, pq_len);
-                // Merged blob must parse.
-                let _ = ClusterBlobRef::new(&merged, pq_len, dim);
+                let changes = [(new_id, Some(new_codes.as_slice()))];
+                let merged = rewrite_blob(Some(&parsed), &changes, pq_len).unwrap();
+                let merged = ClusterBlobRef::new(&merged, pq_len, dim).unwrap();
+                let new = u32::from(parsed.find_vector(new_id).is_none());
+                assert_eq!(merged.count(), parsed.count() + new);
+                assert!(merged.find_vector(new_id).is_some());
             }
         }
 
@@ -219,7 +221,15 @@ fuzz_target!(|op: FuzzOp| {
             let blob = encode_cluster_blob(&entry_refs, pq_len);
 
             if let Ok(parsed) = ClusterBlobRef::new(&blob, pq_len, dim) {
-                let _ = remove_from_blob(&parsed, remove_id, pq_len);
+                let removed = u32::from(parsed.find_vector(remove_id).is_some());
+                match rewrite_blob(Some(&parsed), &[(remove_id, None)], pq_len) {
+                    Some(rest) => {
+                        let rest = ClusterBlobRef::new(&rest, pq_len, dim).unwrap();
+                        assert_eq!(rest.count(), parsed.count() - removed);
+                        assert!(rest.find_vector(remove_id).is_none());
+                    }
+                    None => assert_eq!(parsed.count(), removed),
+                }
             }
         }
     }

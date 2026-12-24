@@ -292,7 +292,7 @@ pub(super) fn walk_with(
         seen.read.push(node);
         position += 1;
         let Some(bytes) = nodes.node(node_key(level, node))? else {
-            // A damaged link
+            // It was deleted, see `super::node`.
             continue;
         };
         found_any = true;
@@ -502,7 +502,9 @@ impl Visitor for Results {
             id: record.id(),
         };
         self.starts.insert(found);
-        self.insert(found);
+        if !record.is_removed() {
+            self.insert(found);
+        }
         Ok(())
     }
 }
@@ -697,7 +699,7 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
             self.reads += 1;
             reads += 1;
             let Some(bytes) = self.source.node(node_key(level, next.node))? else {
-                // A damaged link
+                // It was deleted, see `super::node`.
                 continue;
             };
             found_any = true;
@@ -714,7 +716,7 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
                 id: record.id(),
             };
             results.starts.insert(found);
-            if is_match {
+            if is_match && !record.is_removed() {
                 results.insert(found);
             }
             for link in record.links() {

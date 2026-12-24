@@ -308,6 +308,72 @@ Allocated pages may be of two types: b-tree branch pages, or b-tree leaf pages. 
 
 `value alignment padding` optional padding so that the value data begins at a multiple of the value type's required alignment
 
+# Vector index (IVF-PQ)
+An index `<name>` consists of tables in the user table tree. Applications cannot open them, since table names that
+begin with `__ivfpq:` are reserved. Integers in values are little-endian.
+
+| Table `__ivfpq:<name>:...` | Key | Value |
+|---|---|---|
+| `meta` | `"config"` | Settings, 48 bytes, see below |
+| | `"model"` | Only in the states 2, 3, 5 and 6: hash of centroids and codebooks, 8 bytes |
+| `centroids` | cluster (u32) | `dim` f32 |
+| `codebooks` | subvector (u32) | 256 codewords of `dim / subvectors` f32 |
+| `clusters` | cluster (u32) | The ids of the vectors in the cluster, sorted, followed by their PQ codes ("blob") |
+| `recent` | cluster (u32), id (u64), both big-endian | PQ codes, or empty |
+| | cluster + 2^31, section (u64), both big-endian | Which vectors of the blob are removed, one bit for each, see below |
+| `assignments` | id (u64) | cluster (u32) |
+| `vectors` | id (u64) | `dim` f32 |
+| `vector_meta` | id (u64) | Metadata |
+
+## Recent changes
+A blob is always written as a whole. With 1000 vectors of 48 codes that is 64 KiB, so small changes go into the
+table `recent` instead:
+
+* A vector that comes into a cluster, or is replaced there, gets a row with its codes.
+* A vector that leaves a cluster gets a row with an empty value. This does not depend on whether the blob contains it,
+  which is not looked up.
+
+The row decides: what the blob says about a vector that has a row in the same cluster does not count. So no vector is
+found twice, or in an earlier version. Searches read the blob and the rows side by side, both in the order of the ids,
+and get exactly the results that they would get from a merged blob.
+
+A change of a cluster merges the rows into the blob, and deletes them, if there would be more rows than a 32nd of the
+vectors in the blob (but at least 16 and at most 1024), or if the new blob has at most 2 KiB. A larger batch is
+therefore written directly.
+
+A storage of fixed capacity keeps some pages for deleting, and inserting fails when only those are left. Removing a
+vector also has to write something, and may use them for this (`WriteTable::st_insert_for_removal`). It then merges the
+cluster at once: the new blob takes more pages than a row, but the commit frees those of the old one, so that the kept
+pages are not used up. If the blob does not fit into these pages, the removal gets a row after all. A row takes more
+space than removing the vector frees at once, so several of them are replaced by bits as soon as these take less space.
+The key is (cluster + 2^31, section), and a section is about up to 8192 vectors, by their position in the blob. The
+first bit of a byte is the lowest one, and it is set if the vector is not in the cluster any more. Once so many vectors
+are gone that the blob fits, or there is more space again, the next removal merges everything.
+
+## State and format version
+Byte 20 of the settings is the state:
+
+| State | Meaning |
+|---|---|
+| 0 | Not trained. All vectors are in `vectors` |
+| 1 | Trained. All vectors are in `clusters` |
+| 2 | Being converted. Vectors without a row in `assignments` are only in `vectors` |
+| 3 | Being converted. `vectors` still has rows that are not needed |
+| 4, 5, 6 | Like 1, 2, 3, and `recent` may contain changes of the clusters |
+
+In the states 0 to 3, the content of `recent` means nothing, and the table may be missing. It is emptied before a row is
+written and the state changes to 4, 5 or 6. Only training again leads back from these.
+
+Byte 33 is 1 if `recent` may contain rows for sections.
+
+Bytes 40 to 48 are a hash of the centroids and codebooks. An application can have several handles for an index, and
+each compares it before it uses those that it has in memory. It is 0 if the index was trained by an earlier version.
+
+Byte 32 is the format version: 1, and in the states 2 to 6 it is 0. Versions before 0.7 do not know the states from 2
+on. They do not search such an index. But they check only the format version when they open an index for writing, and
+would remove vectors from it incorrectly. They refuse a trained index with format version 0, which was that of an
+earlier format. Files with version 1 in the states 2 and 3 are read as well.
+
 # Commit strategies
 
 All data is checksumed when written, using a non-cryptographic Merkle tree with XXH3_128. This
@@ -547,7 +613,8 @@ of the index. All numbers are little-endian.
 The record of a node:
 * 8 bytes: id of the vector
 * 1 byte: highest level of the node. It has a record on each level up to this one
-* 7 bytes: zero
+* 1 byte: 1 if the vector was removed, and the node only stays for its links
+* 6 bytes: zero
 * 4 bytes per dimension: the vector, `f32`. Normalized for the cosine distance
 * repeating for each link:
 * * 6 bytes: node number. The highest bit is 1 if the link is kept
@@ -563,10 +630,12 @@ distance of a query `q` from `b`, without reading `b`: `|q - a|^2 + offset - 2 *
 Changing it, or how the seed is used, needs a new layout version.
 
 **Invariants**, which `verify` checks:
-* A link from `a` to `b` exists if and only if one from `b` to `a` does. Removing a node therefore finds all links
-  to it.
+* A link from `a` to `b` exists if and only if one from `b` to `a` does, or `b` was deleted while there was little
+  space. Such a link is not kept. It leads nowhere, because node numbers are not used again.
 * On both sides, it is either kept or not. The kept links of a level are a tree of all its nodes, so there is a way
   between any two of them.
+* A node that is marked as removed belongs to no vector. On the highest level that it still has, it has at least three
+  kept links.
 * All node numbers are below the next one in the settings.
 
 A new vector for an existing id gets a new node with the next number, so no code is ever outdated. Only after `clear()`,
@@ -578,6 +647,19 @@ as a whole. So one link of each new node is kept, which makes a tree. Only links
 If a node is removed, the parts of the tree around it are connected again: by links that exist already, or else by the
 shortest new ones, for which a full node gives up a link that is not kept. If all links of a node are kept already,
 another node of its part has room: following kept links without turning back ends at a node with only one.
+
+**Removing on a full storage.** Removing a node changes the records of all nodes around it, up to 40 by default, and
+each can be on another page. A full storage of fixed capacity keeps fewer pages than that for deleting. If they do not
+fit without this reserve, a removal changes as little as possible, and makes no record longer:
+* The node is marked as removed. Searches still go through it, but do not return it.
+* If it has one kept link, it is deleted. If it has two, it is deleted, and the nodes they lead to get a kept link to
+  each other instead. This changes few records. Links to it that are not kept stay.
+* If it has more, it stays. Each further removal looks at the removed nodes around the deleted ones again. In a tree
+  whose inner nodes have three links or more, more than half of the nodes are ends. So on the highest level there are
+  always fewer nodes left over than vectors. On a lower level, a node with fewer links stays only while it is also on
+  the level above. Without vectors, none is left on any level.
+
+An insert or a removal that finds a removed node next to it deletes it completely if there is enough space again.
 
 **Filters.** A link has the id of the vector it leads to, so a search with a filter reads all vectors near the query
 that match, but of the others only the nearest ones and then one in four (one in two for the dot product), to see where to go on. It compares all that

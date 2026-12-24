@@ -80,17 +80,17 @@ The graph index and the IVF-PQ index, on the same data, measured by `examples/ve
 | graph | ef 64 | 0.9530 | 2,292 | 598 | 112 | 448 |
 | graph | default (ef 96) | 0.9855 | 1,635 | 362 | 168 | 671 |
 | graph | ef 192 | 1.0000 | 952 | 191 | 335 | 1,342 |
-| IVF-PQ, 48 subvectors | nprobe 5, 50 reranked | 0.9175 | 340 | 193 | 176 | 1,172 |
-| IVF-PQ, 48 subvectors | nprobe 10, 100 reranked | 0.9785 | 188 | 128 | 326 | 1,988 |
-| IVF-PQ, 48 subvectors | nprobe 20, 400 reranked | 1.0000 | 129 | 50 | 986 | 4,959 |
-| IVF-PQ, 192 subvectors | nprobe 2, 50 reranked | 0.8680 | 269 | 180 | 142 | 778 |
-| IVF-PQ, 192 subvectors | nprobe 5, 50 reranked | 0.9995 | 153 | 108 | 234 | 1,416 |
+| IVF-PQ, 48 subvectors | nprobe 5, 50 reranked | 0.9175 | 345 | 199 | 180 | 1,192 |
+| IVF-PQ, 48 subvectors | nprobe 10, 100 reranked | 0.9785 | 223 | 122 | 348 | 2,031 |
+| IVF-PQ, 48 subvectors | nprobe 20, 400 reranked | 1.0000 | 119 | 44 | 1,043 | 5,156 |
+| IVF-PQ, 192 subvectors | nprobe 2, 50 reranked | 0.8680 | 248 | 136 | 129 | 724 |
+| IVF-PQ, 192 subvectors | nprobe 5, 50 reranked | 0.9995 | 116 | 82 | 206 | 1,301 |
 
 | 100,000 vectors | Training | Build | Written per insert, 1000 / 100 / 1 in a transaction | Pages used | File |
 |---|---|---|---|---|---|
 | graph | none | 181 s | 49 / 82 / 167 KB | 446 MB | 543 MB |
-| IVF-PQ, 48 subvectors | 12 s | 41 s | 8 / 30 / 90 KB | 219 MB | 379 MB |
-| IVF-PQ, 192 subvectors | 36 s | 111 s | 23 / 98 / 187 KB | 240 MB | 538 MB |
+| IVF-PQ, 48 subvectors | 12 s | 42 s | 4 / 8 / 58 KB | 219 MB | 379 MB |
+| IVF-PQ, 192 subvectors | 27 s | 117 s | 8 / 16 / 65 KB | 240 MB | 269 MB |
 
 **10,000 vectors**
 
@@ -98,16 +98,16 @@ The graph index and the IVF-PQ index, on the same data, measured by `examples/ve
 |---|---|---|---|---|---|---|
 | graph | ef 48 | 0.9970 | 1,413 | 439 | 42 | 167 |
 | graph | default (ef 96) | 1.0000 | 718 | 250 | 88 | 353 |
-| IVF-PQ, 48 subvectors | nprobe 5, 50 reranked | 0.9985 | 470 | 337 | 68 | 391 |
-| IVF-PQ, 192 subvectors | nprobe 5, 50 reranked | 1.0000 | 134 | 111 | 128 | 786 |
+| IVF-PQ, 48 subvectors | nprobe 5, 50 reranked | 0.9985 | 600 | 363 | 79 | 492 |
+| IVF-PQ, 192 subvectors | nprobe 5, 50 reranked | 1.0000 | 151 | 97 | 120 | 748 |
 
 | 10,000 vectors | Training | Build | Written per insert, 1000 / 100 / 1 in a transaction | Pages used | File |
 |---|---|---|---|---|---|
 | graph | none | 32 s | 24 / 45 / 122 KB | 44 MB | 134 MB |
-| IVF-PQ, 48 subvectors | 3 s | 5 s | 3 / 8 / 55 KB | 22 MB | 33 MB |
-| IVF-PQ, 192 subvectors | 15 s | 24 s | 4 / 24 / 85 KB | 25 MB | 33 MB |
+| IVF-PQ, 48 subvectors | 2 s | 4 s | 3 / 3 / 48 KB | 22 MB | 23 MB |
+| IVF-PQ, 192 subvectors | 7 s | 15 s | 4 / 6 / 48 KB | 25 MB | 33 MB |
 
-With 100,000 vectors, the graph index needs about half the reads for a recall of 0.98, and answers several times as many queries if all is cached. For a recall of 0.9995 or more, IVF-PQ with 192 subvectors needs fewer reads, though more KiB. IVF-PQ always takes about half the space, and with 48 subvectors it writes much less.
+With 100,000 vectors, the graph index needs about half the reads for a recall of 0.98, and answers several times as many queries if all is cached. For a recall of 0.9995 or more, IVF-PQ with 192 subvectors needs fewer reads, and about as many KiB. IVF-PQ always takes about half the space, and writes much less: the graph index writes 3 to 13 times as much per insert, the most compared with 48 subvectors and many inserts in a transaction.
 
 The graph index at default settings with 100,000 vectors and other metrics: cosine 0.9815 with 169 reads, dot product 0.9885 with 554 reads (vectors of different lengths, ef 192).
 

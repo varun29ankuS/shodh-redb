@@ -1,7 +1,8 @@
 //! The record of a node on one level.
 //!
 //! Layout, little-endian:
-//! - id of the vector (8), highest level of the node (1), zero (7)
+//! - id of the vector (8), highest level of the node (1), 1 if the vector was
+//!   removed (1), zero (6)
 //! - the vector (4 per dimension)
 //! - for each link: node number (6, the highest bit says whether the link is
 //!   kept), id of the vector it leads to (8), factor (4), offset (4), signs
@@ -10,6 +11,11 @@
 //! The kept links of a level are a tree of all its nodes: with them alone, there
 //! is exactly one way from each node to each other. So whatever happens to the
 //! other links, no node is cut off.
+//!
+//! A vector can be removed although the storage is too full for changing all the
+//! records around it. A node that connects at least three others then stays, marked
+//! as removed. If a node is deleted, others can still have links to it that are not
+//! kept. They lead nowhere, because node numbers are not used again.
 
 use alloc::vec::Vec;
 
@@ -86,6 +92,15 @@ impl Shape {
         })
     }
 
+    /// The length of a record with as many links as possible.
+    pub(super) fn max_record_len(self) -> usize {
+        self.links_start() + self.max_degree * self.link_size()
+    }
+
+    pub(super) fn mark_removed(record: &mut [u8]) {
+        record[9] = 1;
+    }
+
     pub(super) fn add_link(record: &mut Vec<u8>, node: u64, id: u64, kept: bool, code: &Code) {
         record.extend_from_slice(&node.to_le_bytes()[..6]);
         if kept && let Some(last) = record.last_mut() {
@@ -143,6 +158,11 @@ impl<'a> Record<'a> {
 
     pub(super) fn level(self) -> u8 {
         self.bytes[8]
+    }
+
+    /// Whether the vector was removed, and the node is only there for its links.
+    pub(super) fn is_removed(self) -> bool {
+        self.bytes[9] != 0
     }
 
     /// `out` has as many elements as the vector.

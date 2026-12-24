@@ -5517,6 +5517,15 @@ impl crate::storage_traits::StorageWrite for WriteTransaction {
         }
     }
 
+    fn space_for_removal(&self, len: usize) -> Result<crate::storage_traits::SpaceForRemoval> {
+        self.mem.space_for_removal(len)
+    }
+
+    fn values_without_reserve(&self, len: usize) -> Result<Option<usize>> {
+        let values = self.mem.values_without_reserve(len)?;
+        Ok(values.map(|values| usize::try_from(values).unwrap_or(usize::MAX)))
+    }
+
     fn poison(&self) {
         WriteTransaction::poison(self);
     }

@@ -414,38 +414,56 @@ fn verify_node(
 ) -> crate::Result<()> {
     let shape = Shape::new(config);
     let id = record.id();
+    let is_removed = record.is_removed();
     let highest = record.level();
-    if level > highest || highest > config.top_level || node >= config.next_node {
+    // The highest level of a removed node can be gone. The others are checked by the caller.
+    if level > highest || (highest > config.top_level && !is_removed) || node >= config.next_node {
         return Err(corrupted("a node has a wrong number or level"));
     }
     let vector = record.vector();
     if level == 0 {
-        if source.find(id)? != Some(node) {
+        if (source.find(id)? != Some(node)) != is_removed {
             return Err(corrupted("a node belongs to no vector"));
         }
         if vector.iter().any(|x| !x.is_finite()) {
             return Err(corrupted("a vector is not finite"));
         }
         for level in 1..=highest {
-            if source.node(node_key(level, node))?.is_none() {
+            // A removed node is deleted from the highest level downwards.
+            if !is_removed && source.node(node_key(level, node))?.is_none() {
                 return Err(corrupted("a node is missing on an upper level"));
             }
         }
     } else {
         let bytes = source
-            .node(node_key(0, node))?
-            .ok_or_else(|| corrupted("a node is missing on the lowest level"))?;
-        let lowest = shape.read(&bytes).map_err(corrupted)?;
-        if lowest.id() != id || lowest.level() != highest || lowest.vector() != vector {
+            .node(node_key(level - 1, node))?
+            .ok_or_else(|| corrupted("a node is missing on a lower level"))?;
+        let lower = shape.read(&bytes).map_err(corrupted)?;
+        if lower.id() != id
+            || lower.level() != highest
+            || lower.is_removed() != is_removed
+            || lower.vector() != vector
+        {
             return Err(corrupted("a node is not the same on all levels"));
         }
+    }
+    if is_removed
+        && record.kept_degree() <= MAX_SPLICED
+        && (level == highest || source.node(node_key(level + 1, node))?.is_none())
+    {
+        return Err(corrupted("a removed node was not deleted"));
     }
     let rotated = rotation.apply(&vector);
     let mut linked = Vec::new();
     for link in record.links() {
-        let bytes = source
-            .node(node_key(level, link.node))?
-            .ok_or_else(|| corrupted("a link leads to a missing node"))?;
+        linked.push(link.node);
+        let Some(bytes) = source.node(node_key(level, link.node))? else {
+            // The one it leads to was deleted, see `super::node`.
+            if link.kept || link.node >= config.next_node {
+                return Err(corrupted("a link leads to a missing node"));
+            }
+            continue;
+        };
         let other = shape.read(&bytes).map_err(corrupted)?;
         let is_mutual = other.links().any(|x| x.node == node && x.kept == link.kept);
         if link.node == node || !is_mutual {
@@ -462,7 +480,6 @@ fn verify_node(
         if link.kept && node < link.node {
             kept.push((node, link.node));
         }
-        linked.push(link.node);
     }
     linked.sort_unstable();
     linked.dedup();
@@ -487,9 +504,9 @@ fn verify(source: &impl Source, config: &GraphIndexConfig) -> crate::Result<()> 
             current.1.verify()?;
             current = (level, Level::default());
         }
-        nodes += u64::from(level == 0);
         current.1.nodes.push(node);
         let record = shape.read(bytes).map_err(corrupted)?;
+        nodes += u64::from(level == 0 && !record.is_removed());
         let kept = &mut current.1.kept;
         verify_node(source, config, &rotation, (level, node), record, kept)
     })?;
@@ -519,6 +536,38 @@ fn verify(source: &impl Source, config: &GraphIndexConfig) -> crate::Result<()> 
 // Writing
 // ---------------------------------------------------------------------------
 
+/// A removed node with more links that are kept than this stays if the storage is
+/// too full for replacing them.
+const MAX_SPLICED: usize = 2;
+
+/// Pages for the changes that belong to an operation, besides the records of nodes:
+/// vectors by id, metadata, settings, and the inner pages of the tables. Also the
+/// ones that have to be free for storing anything at all, so that an insert does not
+/// fail because it deletes a removed node.
+const OTHER_PAGES: usize = 16;
+
+/// What the changes are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Insert,
+    /// This may use the space that a full storage keeps for deleting.
+    Remove,
+}
+
+impl Purpose {
+    fn store<K: crate::Key + 'static, V: crate::Value + 'static>(
+        self,
+        table: &mut impl WriteTable<K, V>,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> crate::Result<()> {
+        match self {
+            Self::Insert => table.st_insert(key, value).map(|_| ()),
+            Self::Remove => table.st_insert_for_removal(key, value),
+        }
+    }
+}
+
 /// Changed records. `None` is a removed one.
 type Changes = BTreeMap<u64, Option<Vec<u8>>>;
 
@@ -528,7 +577,9 @@ type Changes = BTreeMap<u64, Option<Vec<u8>>>;
 /// changed if it fails, for example because a record is damaged. `batch` has the
 /// changes of earlier operations, so that a record they have in common is
 /// written once.
-struct Editor<N> {
+struct Editor<'txn, T, N> {
+    txn: &'txn T,
+    purpose: Purpose,
     table: N,
     shape: Shape,
     rotation: Rotation,
@@ -537,7 +588,7 @@ struct Editor<N> {
     batch_bytes: usize,
 }
 
-impl<N: WriteTable<u64, &'static [u8]>> Nodes for Editor<N> {
+impl<T, N: WriteTable<u64, &'static [u8]>> Nodes for Editor<'_, T, N> {
     fn node(&self, key: u64) -> crate::Result<Option<Cow<'_, [u8]>>> {
         if let Some(changed) = self.operation.get(&key).or_else(|| self.batch.get(&key)) {
             return Ok(changed.as_deref().map(Cow::Borrowed));
@@ -547,7 +598,7 @@ impl<N: WriteTable<u64, &'static [u8]>> Nodes for Editor<N> {
     }
 }
 
-impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
+impl<T: StorageWrite, N: WriteTable<u64, &'static [u8]>> Editor<'_, T, N> {
     /// Returns the record for changing it, or `None` if there is none.
     fn edit(&mut self, key: u64) -> crate::Result<Option<&mut Vec<u8>>> {
         if !self.operation.contains_key(&key) {
@@ -579,11 +630,24 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
         self.batch_bytes = 0;
         for (key, record) in core::mem::take(&mut self.batch) {
             match record {
-                Some(record) => self.table.st_insert(&key, &record.as_slice())?,
-                None => self.table.st_remove(&key)?,
-            };
+                Some(record) => {
+                    let record = record.as_slice();
+                    self.purpose.store(&mut self.table, &key, &record)?;
+                }
+                None => {
+                    self.table.st_remove(&key)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether so many more records can be changed without the space that is kept
+    /// for deleting. Each of them can be on another page.
+    fn has_space_for(&self, records: usize) -> crate::Result<bool> {
+        let waiting = self.batch.len() + self.operation.len();
+        let space = (self.txn).values_without_reserve(self.shape.max_record_len())?;
+        Ok(space.is_none_or(|space| space >= waiting + records + OTHER_PAGES))
     }
 
     /// Returns any node on this level.
@@ -619,11 +683,16 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
 
     /// Returns the number of links, and how many of them are kept.
     fn degree(&self, level: u8, node: u64) -> crate::Result<(usize, usize)> {
-        let bytes = self
-            .node(node_key(level, node))?
-            .ok_or_else(|| corrupted("a node is missing"))?;
+        self.degree_if_exists(level, node)?
+            .ok_or_else(|| corrupted("a node is missing"))
+    }
+
+    fn degree_if_exists(&self, level: u8, node: u64) -> crate::Result<Option<(usize, usize)>> {
+        let Some(bytes) = self.node(node_key(level, node))? else {
+            return Ok(None);
+        };
         let record = self.shape.read(&bytes).map_err(corrupted)?;
-        Ok((record.degree(), record.kept_degree()))
+        Ok(Some((record.degree(), record.kept_degree())))
     }
 
     /// Whether the node can get another link that is kept.
@@ -693,7 +762,9 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
             };
             let shape = self.shape;
             shape.remove_link(self.edit_node(level, node.node)?, evicted);
-            shape.remove_link(self.edit_node(level, evicted)?, node.node);
+            if let Some(evicted) = self.edit(node_key(level, evicted))? {
+                shape.remove_link(evicted, node.node);
+            }
         }
         for (from, to) in [(a, b), (b, a)] {
             let code = encode(&from.rotated, &to.rotated);
@@ -779,7 +850,8 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
             if target == new.node {
                 return Ok(None);
             }
-            if self.degree(level, target)?.0 > MIN_DEGREE {
+            // Nothing is lost with a link to a node that was deleted.
+            if (self.degree_if_exists(level, target)?).is_none_or(|x| x.0 > MIN_DEGREE) {
                 return Ok(Some(target));
             }
         }
@@ -806,6 +878,8 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
             ));
         }
         config.next_node += 1;
+        // A removed one near the new one
+        let mut leftover = None;
         let level = choose_level(config, node, &vector);
         for level_ in 0..=level {
             let record = self.shape.new_record(id, level, &vector);
@@ -858,6 +932,7 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
                     }
                 }
                 starts = candidates.iter().take(STARTS).map(|x| x.node).collect();
+                leftover = candidates.iter().find(|x| x.is_removed).map(|x| x.node);
             }
         }
         if config.num_vectors == 0 || level > config.top_level {
@@ -865,46 +940,83 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
             config.top_level = level;
         }
         config.num_vectors += 1;
+        if let Some(leftover) = leftover {
+            self.delete_removed(config, vec![leftover])?;
+        }
         Ok(node)
     }
 
-    /// Remove a node, and link the ones around it with each other instead.
+    /// Remove the node of a vector.
     fn remove(&mut self, config: &mut GraphIndexConfig, node: u64) -> crate::Result<()> {
-        let mut new_entry = None;
-        let mut level = 0;
         let mut highest = 0;
+        let mut level = 0;
         while level <= highest {
-            let key = node_key(level, node);
-            let bytes = self
-                .node(key)?
-                .ok_or_else(|| corrupted("a node is missing"))?;
-            let record = self.shape.read(&bytes).map_err(corrupted)?;
-            highest = record.level();
-            let mut around: Vec<(u64, bool)> = (record.links())
-                .map(|link| (link.node, link.kept))
-                .collect();
-            around.sort_by_key(|(_, kept)| !kept);
-            let mut others = BTreeSet::from([node]);
-            if !around.iter().all(|(other, _)| others.insert(*other)) {
-                return Err(corrupted("a node has a link twice, or to itself"));
-            }
-            self.operation.insert(key, None);
-            let shape = self.shape;
-            for (other, _) in &around {
-                shape.remove_link(self.edit_node(level, *other)?, node);
-            }
-            let kept = around.iter().filter(|(_, kept)| *kept).count();
-            let around: Vec<u64> = around.into_iter().map(|(node, _)| node).collect();
-            new_entry = around.first().copied();
-            self.reconnect(level, &around, kept)?;
+            let record = self.edit_node(level, node)?;
+            Shape::mark_removed(record);
+            highest = record[8];
             level += 1;
         }
         config.num_vectors = config.num_vectors.saturating_sub(1);
+        self.delete_removed(config, vec![node])
+    }
+
+    /// Delete nodes that are marked as removed, as far as there is space for the
+    /// changes around them, and then the ones that this makes superfluous.
+    fn delete_removed(
+        &mut self,
+        config: &mut GraphIndexConfig,
+        mut nodes: Vec<u64>,
+    ) -> crate::Result<()> {
+        // Each of them leads to more. The others wait for a later operation.
+        let mut deletions_left = 2;
+        let mut new_entry = None;
+        while let Some(node) = nodes.pop() {
+            // The level, and the number of links
+            let mut levels = Vec::new();
+            for level in 0..=MAX_LEVEL {
+                let Some((degree, _)) = self.degree_if_exists(level, node)? else {
+                    break;
+                };
+                levels.push((level, degree));
+            }
+            let changes = levels.iter().map(|(_, degree)| 1 + degree).sum();
+            let all = deletions_left > 0 && self.has_space_for(changes)?;
+            deletions_left -= usize::from(all);
+            // From above, because a search goes on at the same nodes one level below
+            for (level, _) in levels.into_iter().rev() {
+                let around = if all {
+                    self.delete(level, node)?
+                } else if let Some(around) = self.delete_or_keep(level, node)? {
+                    around
+                } else {
+                    break;
+                };
+                if config.entry == node && config.top_level == level {
+                    new_entry = around.first().copied();
+                }
+                for other in around {
+                    let bytes = self
+                        .node(node_key(level, other))?
+                        .ok_or_else(|| corrupted("a node is missing"))?;
+                    if self.shape.read(&bytes).map_err(corrupted)?.is_removed() {
+                        nodes.push(other);
+                    }
+                }
+            }
+        }
+
         if config.num_vectors == 0 {
             config.entry = 0;
             config.top_level = 0;
-        } else if config.entry == node {
-            // The entry is on the top level, so `new_entry` is, too.
+        } else if self
+            .node(node_key(config.top_level, config.entry))?
+            .is_none()
+        {
+            if let Some(new) = new_entry
+                && self.node(node_key(config.top_level, new))?.is_none()
+            {
+                new_entry = None;
+            }
             while new_entry.is_none() {
                 new_entry = self.any_node(config.top_level)?;
                 if new_entry.is_none() {
@@ -917,6 +1029,82 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
             config.entry = new_entry.unwrap_or(0);
         }
         Ok(())
+    }
+
+    /// Returns the nodes that this one has links to, first those of the links that
+    /// are kept, and how many these are.
+    fn around(&self, level: u8, node: u64) -> crate::Result<(Vec<u64>, usize)> {
+        let bytes = self
+            .node(node_key(level, node))?
+            .ok_or_else(|| corrupted("a node is missing"))?;
+        let record = self.shape.read(&bytes).map_err(corrupted)?;
+        let mut around: Vec<(u64, bool)> = (record.links())
+            .map(|link| (link.node, link.kept))
+            .collect();
+        around.sort_by_key(|(_, kept)| !kept);
+        let mut others = BTreeSet::from([node]);
+        if !around.iter().all(|(other, _)| others.insert(*other)) {
+            return Err(corrupted("a node has a link twice, or to itself"));
+        }
+        let kept = around.iter().filter(|(_, kept)| *kept).count();
+        Ok((around.into_iter().map(|(node, _)| node).collect(), kept))
+    }
+
+    /// Delete a node from a level, and link the ones around it with each other
+    /// instead. Returns these.
+    fn delete(&mut self, level: u8, node: u64) -> crate::Result<Vec<u64>> {
+        let (mut around, kept) = self.around(level, node)?;
+        self.operation.insert(node_key(level, node), None);
+        let shape = self.shape;
+        let mut missing = Vec::new();
+        for (position, other) in around.iter().enumerate() {
+            match self.edit(node_key(level, *other))? {
+                Some(record) => shape.remove_link(record, node),
+                None if position < kept => return Err(corrupted("a node is missing")),
+                None => missing.push(*other),
+            }
+        }
+        around.retain(|other| !missing.contains(other));
+        self.reconnect(level, &around, kept)?;
+        Ok(around)
+    }
+
+    /// The same with as few changes as possible, which make no record longer. Links
+    /// to this node that are not kept stay in the other records.
+    ///
+    /// Returns `None` if the node has to stay, because it connects many others.
+    /// On the highest level, there are fewer such nodes than vectors: each has three
+    /// links of the tree or more, and only a vector can have a single one.
+    fn delete_or_keep(&mut self, level: u8, node: u64) -> crate::Result<Option<Vec<u64>>> {
+        let (mut around, kept) = self.around(level, node)?;
+        if kept > MAX_SPLICED {
+            return Ok(None);
+        }
+        around.truncate(kept);
+        self.operation.insert(node_key(level, node), None);
+        for other in &around {
+            let bytes = self
+                .node(node_key(level, *other))?
+                .ok_or_else(|| corrupted("a node is missing"))?;
+            // Their records are written anyway.
+            let record = self.shape.read(&bytes).map_err(corrupted)?;
+            let mut gone = vec![node];
+            for link in record.links().filter(|link| !link.kept) {
+                if self.node(node_key(level, link.node))?.is_none() {
+                    gone.push(link.node);
+                }
+            }
+            drop(bytes);
+            let shape = self.shape;
+            let record = self.edit_node(level, *other)?;
+            for gone in gone {
+                shape.remove_link(record, gone);
+            }
+        }
+        if let [a, b] = around[..] {
+            self.link_or_keep(level, a, b)?;
+        }
+        Ok(Some(around))
     }
 
     /// Link the former neighbours of a removed node.
@@ -1074,6 +1262,7 @@ pub(super) fn choose_level(config: &mut GraphIndexConfig, node: u64, vector: &[f
 struct Candidate {
     distance: f32,
     node: u64,
+    is_removed: bool,
     vector: Vec<f32>,
 }
 
@@ -1128,6 +1317,7 @@ impl Visitor for Candidates {
         self.nearest.push(Candidate {
             distance,
             node,
+            is_removed: record.is_removed(),
             vector: record.vector(),
         });
         Ok(())
@@ -1135,11 +1325,12 @@ impl Visitor for Candidates {
 }
 
 /// Choose which nodes to link a new one with: near ones, but not those that are
-/// nearer to another chosen one, because the way leads over that one.
+/// nearer to another chosen one, because the way leads over that one. Removed nodes
+/// are only chosen if there are no others.
 fn select(candidates: &[Candidate], links: usize) -> Vec<u64> {
     let mut chosen: Vec<&Candidate> = Vec::with_capacity(links);
     let mut others = Vec::new();
-    for candidate in candidates {
+    for candidate in candidates.iter().filter(|x| !x.is_removed) {
         if chosen.len() == links {
             break;
         }
@@ -1154,6 +1345,9 @@ fn select(candidates: &[Candidate], links: usize) -> Vec<u64> {
     }
     let missing = (links / 2).saturating_sub(chosen.len());
     chosen.extend(others.into_iter().take(missing));
+    if chosen.is_empty() {
+        chosen.extend(candidates.first());
+    }
     chosen.iter().map(|x| x.node).collect()
 }
 
@@ -1269,8 +1463,9 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
     #[allow(clippy::type_complexity)]
     fn change<R>(
         &mut self,
+        purpose: Purpose,
         run: impl FnOnce(
-            &mut Editor<T::Table<'txn, u64, &'static [u8]>>,
+            &mut Editor<'txn, T, T::Table<'txn, u64, &'static [u8]>>,
             &mut T::Table<'txn, u64, u64>,
             &mut GraphIndexConfig,
         ) -> crate::Result<crate::Result<R>>,
@@ -1279,6 +1474,8 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         let before = self.read_config()?;
         let shape = Shape::new(&before);
         let mut editor = Editor {
+            txn: self.txn,
+            purpose,
             table: self
                 .txn
                 .open_storage_table(bytes_table(&nodes_name(&self.name)))?,
@@ -1311,7 +1508,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         let result = run(&mut editor, &mut ids, &mut config)?;
         editor.flush()?;
         if config != before {
-            settings.st_insert(&CONFIG_KEY, &config.encode().as_slice())?;
+            purpose.store(&mut settings, &CONFIG_KEY, &config.encode().as_slice())?;
         }
         guard.disarm();
         self.config = config;
@@ -1342,7 +1539,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
     {
         let name = self.name.clone();
         let memory = self.batch_memory;
-        self.change(|nodes, ids, config| {
+        self.change(Purpose::Insert, |nodes, ids, config| {
             let mut new = 0;
             for (id, vector) in vectors {
                 let vector = match prepare_vector(&name, config, vector.as_ref()) {
@@ -1383,7 +1580,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         let mut metadata = self
             .txn
             .open_storage_table(bytes_table::<u64>(&metadata_name(&self.name)))?;
-        self.change(|nodes, nodes_by_id, config| {
+        self.change(Purpose::Remove, |nodes, nodes_by_id, config| {
             let mut removed = 0;
             for id in ids {
                 let Some(node) = nodes_by_id.st_get(&id)?.map(|x| x.value()) else {
@@ -1428,7 +1625,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         let table_name = settings_name(&self.name);
         self.txn
             .open_storage_table(bytes_table::<&str>(&table_name))?
-            .st_insert(&CONFIG_KEY, &config.encode().as_slice())?;
+            .st_insert_for_removal(&CONFIG_KEY, &config.encode().as_slice())?;
         guard.disarm();
         self.config = config;
         Ok(())
@@ -1531,8 +1728,8 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
 }
 
 /// Returns the node of the new vector, or `None` if it is the same as before.
-fn replace<N: WriteTable<u64, &'static [u8]>>(
-    nodes: &mut Editor<N>,
+fn replace<T: StorageWrite, N: WriteTable<u64, &'static [u8]>>(
+    nodes: &mut Editor<'_, T, N>,
     config: &mut GraphIndexConfig,
     id: u64,
     old: Option<u64>,

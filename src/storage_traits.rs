@@ -107,12 +107,41 @@ pub trait WriteTable<K: Key + 'static, V: Value + 'static> {
     /// Returns `Ok(Some(guard))` if found, `Ok(None)` if not found.
     fn st_get(&self, key: &K::SelfType<'_>) -> crate::Result<Option<OwnedKv<V>>>;
 
+    /// Pass the value for a key, or `None`, to a function.
+    ///
+    /// Implement this if it is possible without copying the value.
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = self.st_get(key)?;
+        read(value.as_ref().map(OwnedKv::value))
+    }
+
     /// Insert a key-value pair. Returns the previous value if the key existed.
     fn st_insert(
         &mut self,
         key: &K::SelfType<'_>,
         value: &V::SelfType<'_>,
     ) -> crate::Result<Option<OwnedKv<V>>>;
+
+    /// Insert or replace an entry as a part of removing something.
+    ///
+    /// A storage of fixed capacity keeps some space for deleting, which
+    /// [`st_insert`](Self::st_insert) does not use. A removal that has to store
+    /// something, for example a record without a reference to what was removed, would
+    /// otherwise be impossible once the storage is full. This applies to this one
+    /// call only. What is stored must free at least as much in the long run.
+    ///
+    /// Implement this if the backend keeps space for deleting.
+    fn st_insert_for_removal(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> crate::Result<()> {
+        self.st_insert(key, value).map(|_| ())
+    }
 
     /// Remove a key. Returns the removed value if the key existed.
     fn st_remove(&mut self, key: &K::SelfType<'_>) -> crate::Result<Option<OwnedKv<V>>>;
@@ -146,6 +175,18 @@ pub trait ReadTable<K: Key + 'static, V: Value + 'static> {
     /// Read the value for a key.
     fn st_get(&self, key: &K::SelfType<'_>) -> crate::Result<Option<OwnedKv<V>>>;
 
+    /// Pass the value for a key, or `None`, to a function.
+    ///
+    /// Implement this if it is possible without copying the value.
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = self.st_get(key)?;
+        read(value.as_ref().map(OwnedKv::value))
+    }
+
     /// Range scan.
     fn st_range<'a>(
         &'a self,
@@ -164,6 +205,18 @@ pub trait ReadTable<K: Key + 'static, V: Value + 'static> {
 // ---------------------------------------------------------------------------
 // StorageWrite -- write transaction that opens typed tables
 // ---------------------------------------------------------------------------
+
+/// Whether a removal can store a value. See [`StorageWrite::space_for_removal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceForRemoval {
+    /// There is enough space for it.
+    Plenty,
+    /// It takes some of the space that is kept for deleting. This is only temporary if
+    /// the value replaces one that is not smaller.
+    Kept,
+    /// It does not fit, or would leave too little for the rest of the transaction.
+    TooLittle,
+}
 
 /// A write transaction that can open typed table handles.
 ///
@@ -190,6 +243,28 @@ pub trait StorageWrite {
 
     /// Whether [`Self::open_storage_table`] would open a table that exists.
     fn storage_table_exists(&self, name: &str) -> crate::Result<bool>;
+
+    /// Whether [`WriteTable::st_insert_for_removal`] can store a value of `len` bytes.
+    ///
+    /// For values that take many pages, where a removal could store something smaller
+    /// instead. Trying it would make the transaction fail.
+    ///
+    /// Implement this if the backend keeps space for deleting.
+    fn space_for_removal(&self, len: usize) -> crate::Result<SpaceForRemoval> {
+        let _ = len;
+        Ok(SpaceForRemoval::Plenty)
+    }
+
+    /// How many values of `len` bytes can be stored, each on pages of its own, without
+    /// using the space that is kept for deleting. `None` if the storage can grow.
+    ///
+    /// For removals that can do with fewer changes, at the expense of later searches.
+    ///
+    /// Implement this if the backend keeps space for deleting.
+    fn values_without_reserve(&self, len: usize) -> crate::Result<Option<usize>> {
+        let _ = len;
+        Ok(None)
+    }
 
     /// Make it impossible to commit this transaction.
     ///

@@ -18,8 +18,8 @@ use crate::backends::InMemoryBackend;
 use crate::ivfpq::{MetadataFilter, MetadataMap, MetadataValue};
 use crate::vector_ops::{DistanceMetric, dot_product, euclidean_distance_sq};
 use crate::{
-    Builder, Database, ReadableDatabase, ReadableTable, StorageError, TableDefinition, TableError,
-    WriteTransaction,
+    BackendError, Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, StorageError,
+    TableDefinition, TableError, WriteTransaction,
 };
 
 const SMALL: GraphIndexDefinition =
@@ -34,9 +34,67 @@ fn random_vector(random: &mut Random, dim: usize) -> Vec<f32> {
     (0..dim).map(|_| random.unit() as f32 - 0.5).collect()
 }
 
+/// A storage of 512 KiB
+#[derive(Debug)]
+struct Limited(InMemoryBackend);
+
+impl StorageBackend for Limited {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.0.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.0.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.0.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.0.write(offset, data)
+    }
+
+    fn capacity(&self) -> Option<u64> {
+        Some(512 * 1024)
+    }
+}
+
+const FILLER: TableDefinition<u64, &[u8]> = TableDefinition::new("filler");
+
+/// Inserts entries until none fits.
+fn fill(db: &Database) {
+    let mut failed = 0;
+    for key in 0.. {
+        let txn = db.begin_write().unwrap();
+        let result = (txn.open_table(FILLER).unwrap())
+            .insert(key, [0; 3000].as_slice())
+            .map(|_| ());
+        if result.is_ok() {
+            txn.commit().unwrap();
+            failed = 0;
+        } else {
+            failed += 1;
+            // Pages that the last commits have freed can only be used after one that failed
+            if failed == 3 {
+                return;
+            }
+        }
+    }
+}
+
 fn create(vectors: u64) -> Database {
+    create_with_backend(vectors, InMemoryBackend::new())
+}
+
+fn create_with_backend(vectors: u64, backend: impl StorageBackend) -> Database {
     let db = Builder::new()
-        .create_with_backend(InMemoryBackend::new())
+        .set_region_size(512 * 1024)
+        .create_with_backend(backend)
         .unwrap();
     let mut random = Random(1);
     let txn = db.begin_write().unwrap();
@@ -143,7 +201,7 @@ fn damaged_nodes() {
     txn.abort().unwrap();
     let link = Shape::new(&config()).new_record(0, 0, &[0.0; 12]).len();
     let mut random = Random(3);
-    for round in 0..200usize {
+    for round in 0..225usize {
         let txn = db.begin_write().unwrap();
         with_nodes(&txn, |table| {
             // One record, or all of them
@@ -152,7 +210,7 @@ fn damaged_nodes() {
                     continue;
                 }
                 let mut record = record.clone();
-                match round / 2 % 8 {
+                match round / 2 % 9 {
                     0 => record.truncate(below(&mut random, record.len())),
                     1 => record.clear(),
                     2 => record.extend(vec![0xFF; 5000]),
@@ -170,6 +228,8 @@ fn damaged_nodes() {
                         table.remove(key).unwrap();
                         continue;
                     }
+                    // Marked as removed, though the vector is still there
+                    7 => record[9] = 1,
                     _ => {
                         for _ in 0..20 {
                             let at = below(&mut random, record.len());
@@ -1122,6 +1182,135 @@ fn collecting_many_results_is_fast() {
     }
     println!("{:?}", start.elapsed());
     assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
+
+/// The ones on the highest levels are removed first, so that these levels become
+/// empty while their nodes have to stay on lower ones.
+#[test]
+fn removed_nodes_that_stay() {
+    let is_removed = |record: &[u8]| Shape::new(&config()).read(record).unwrap().is_removed();
+    // How often a node stayed, and how often its highest level was gone
+    let (mut stayed, mut lower) = (0, 0);
+    for vectors in [20, 30, 40, 50, 60] {
+        let db = create_with_backend(vectors, Limited(InMemoryBackend::new()));
+        fill(&db);
+        let txn = db.begin_read().unwrap();
+        let index = txn.open_graph_index(&SMALL).unwrap();
+        assert_eq!(index.config().num_vectors, vectors);
+        drop((index, txn));
+        let txn = db.begin_write().unwrap();
+        let mut order: Vec<(u8, u64)> = (records(&txn).iter())
+            .filter(|(key, _)| key >> 48 == 0)
+            .map(|(_, record)| {
+                let record = Shape::new(&config()).read(record).unwrap();
+                (record.level(), record.id())
+            })
+            .collect();
+        txn.abort().unwrap();
+        order.sort_unstable_by_key(|(level, id)| (255 - level, *id));
+
+        for (i, (_, id)) in order.iter().enumerate() {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut index = txn.open_graph_index(&SMALL).unwrap();
+                assert!(index.remove(*id).unwrap());
+                index.verify().unwrap();
+            }
+            txn.commit().unwrap();
+
+            let txn = db.begin_write().unwrap();
+            let records = records(&txn);
+            let top = records.iter().map(|(key, _)| key >> 48).max().unwrap_or(0);
+            for (_, record) in records.iter().filter(|(_, record)| is_removed(record)) {
+                stayed += 1;
+                lower += usize::from(u64::from(record[8]) > top);
+            }
+            let left: BTreeSet<u64> = order[i + 1..].iter().map(|(_, id)| *id).collect();
+            assert_eq!(records.is_empty(), left.is_empty());
+            let index = txn.open_graph_index(&SMALL).unwrap();
+            for (k, ef) in [(1, 1), (4, 4)] {
+                let params = GraphSearchParams::top_k(k).with_ef(ef);
+                let found = index.search(&[0.1; 12], &params).unwrap();
+                assert_eq!(found.len(), left.len().min(k));
+                assert!(found.iter().all(|x| left.contains(&x.key)));
+            }
+            drop(index);
+            txn.abort().unwrap();
+        }
+    }
+    assert!(stayed > 0 && lower > 0, "{stayed} {lower}");
+}
+
+/// Vectors with the ids of removed ones whose nodes are still there
+#[test]
+fn ids_of_removed_nodes_that_stay() {
+    let db = create_with_backend(60, Limited(InMemoryBackend::new()));
+    fill(&db);
+    let mut stayed = BTreeSet::new();
+    for id in 0..30 {
+        let txn = db.begin_write().unwrap();
+        assert!(txn.open_graph_index(&SMALL).unwrap().remove(id).unwrap());
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        stayed = (records(&txn).iter())
+            .map(|(_, record)| Shape::new(&config()).read(record).unwrap())
+            .filter(|record| record.is_removed())
+            .map(|record| record.id())
+            .collect();
+        txn.abort().unwrap();
+    }
+    assert!(!stayed.is_empty());
+
+    let mut random = Random(77);
+    let mut vectors = BTreeMap::new();
+    let mut label = MetadataMap::new();
+    label.insert("n", MetadataValue::U64(2));
+    let filter = MetadataFilter::Eq("n".into(), MetadataValue::U64(2));
+    let mut still_there = false;
+    let txn = db.begin_write().unwrap();
+    txn.delete_table(FILLER).unwrap();
+    txn.commit().unwrap();
+    // Its pages can be used after further commits
+    for _ in 0..3 {
+        db.begin_write().unwrap().commit().unwrap();
+    }
+    let txn = db.begin_write().unwrap();
+    let mut index = txn.open_graph_index(&SMALL).unwrap();
+    for id in stayed {
+        let vector = random_vector(&mut random, 12);
+        index.insert(id, &vector).unwrap();
+        index.insert_metadata(id, &label).unwrap();
+        vectors.insert(id, vector);
+        index.verify().unwrap();
+        still_there |= (records(&txn).iter()).any(|(_, record)| {
+            let record = Shape::new(&config()).read(record).unwrap();
+            record.is_removed() && record.id() == id
+        });
+        assert_eq!(index.config().num_vectors, 30 + vectors.len() as u64);
+        let ids: Vec<u64> = vectors.keys().copied().collect();
+        for (id, vector) in &vectors {
+            assert_eq!(index.get(*id).unwrap().as_ref(), Some(vector));
+            for ef in [8, 100] {
+                let params = GraphSearchParams::top_k(8).with_ef(ef);
+                for found in [
+                    index.search(vector, &params),
+                    index.search_ids(vector, &params, &ids),
+                    index.search(vector, &params.clone().with_filter(filter.clone())),
+                ] {
+                    let found = found.unwrap();
+                    let different: BTreeSet<u64> = found.iter().map(|x| x.key).collect();
+                    assert_eq!(different.len(), found.len());
+                    for found in &found {
+                        if let Some(other) = vectors.get(&found.key) {
+                            let distance = euclidean_distance_sq(vector, other);
+                            assert!((found.distance - distance).abs() < 1e-5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(still_there);
 }
 
 #[test]

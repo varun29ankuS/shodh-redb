@@ -267,8 +267,17 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
         check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.check_space_for(key.borrow(), value_len)?;
+        self.insert_unchecked(key.borrow(), value.borrow())
+    }
+
+    /// Insert without a check of the lengths and the space
+    fn insert_unchecked(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> Result<Option<AccessGuard<'_, V>>> {
         let guard = PanicGuard::new(self.transaction);
-        let result = self.tree.insert(key.borrow(), value.borrow());
+        let result = self.tree.insert(key, value);
         guard.disarm();
         let result = result?;
         if self.transaction.captures(&self.name) {
@@ -282,8 +291,8 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
                 } else {
                     ChangeOp::Insert
                 },
-                key: K::as_bytes(key.borrow()).as_ref().to_vec(),
-                new_value: Some(V::as_bytes(value.borrow()).as_ref().to_vec()),
+                key: K::as_bytes(key).as_ref().to_vec(),
+                new_value: Some(V::as_bytes(value).as_ref().to_vec()),
                 old_value,
             });
         }
@@ -1096,6 +1105,15 @@ impl<K: Key + 'static, V: Value + 'static> crate::storage_traits::WriteTable<K, 
         })
     }
 
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = ReadableTable::get(self, key)?;
+        read(value.as_ref().map(AccessGuard::value))
+    }
+
     fn st_insert(
         &mut self,
         key: &K::SelfType<'_>,
@@ -1107,6 +1125,19 @@ impl<K: Key + 'static, V: Value + 'static> crate::storage_traits::WriteTable<K, 
                 OwnedKv::new(bytes)
             })
         })
+    }
+
+    fn st_insert_for_removal(
+        &mut self,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> crate::Result<()> {
+        let key_len = K::as_bytes(key).as_ref().len();
+        let value_len = V::as_bytes(value).as_ref().len();
+        check_entry_lengths::<K, V>(key_len, value_len)?;
+        self.tree.check_space_for_removal(key, value_len)?;
+        self.insert_unchecked(key, value)?;
+        Ok(())
     }
 
     fn st_remove(&mut self, key: &K::SelfType<'_>) -> crate::Result<Option<OwnedKv<V>>> {
@@ -1207,6 +1238,15 @@ impl<K: Key + 'static, V: Value + 'static> crate::storage_traits::ReadTable<K, V
                 OwnedKv::new(bytes)
             })
         })
+    }
+
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = self.get(key)?;
+        read(value.as_ref().map(AccessGuard::value))
     }
 
     fn st_range<'a>(

@@ -53,8 +53,8 @@
   to keep other writers waiting for at most 20 ms at a time.
   `Database::ivfpq_training_due` says when that is worth it. Trained indexes and
   their files stay as they are. Versions before 0.7 report an index that is not
-  or not completely trained as not trained. Calling `train` there removes its
-  vectors.
+  or not completely trained as not trained. Calling `train` there on one that is
+  not trained removes its vectors. They refuse to change one that is being trained.
 * **Vector searches with a filter no longer return vectors without metadata.** Before,
   these matched every filter. To find them, give them metadata.
 * **A vector index that could not be changed completely is no longer committed.**
@@ -69,6 +69,29 @@
   error.
 * Tables can no longer be renamed to the reserved names that begin with
   `__ivfpq:`. Change data capture would silently leave them out.
+* **Small changes of a trained vector index write much less.** `insert`,
+  `insert_batch` and `remove` wrote every cluster they changed as a whole. Now
+  small changes go into a table first, and into the cluster together. Searches
+  find exactly the same. Versions before 0.7 refuse to use an index that has such
+  changes. Indexes in files of 0.6 work without being converted.
+* **Vectors can be removed from an index on a full storage** of fixed capacity.
+  Before, `remove` failed with `OutOfSpace` until something else was deleted. It
+  may now use some of the pages that are kept for deleting. `StorageWrite` and
+  `WriteTable` have new methods for this, with default implementations:
+  `space_for_removal` and `st_insert_for_removal`.
+* This also works for a graph index. If there is too little space for connecting
+  everything around a removed vector anew, only what is necessary is changed.
+  `StorageWrite::values_without_reserve`, with a default implementation, tells
+  the index when.
+* **Several handles for one vector index** in a transaction see each other's
+  changes. Before, a handle that was opened before another one trained the index
+  used the old centroids: it stored wrong codes, and the index lost vectors. The
+  number of vectors could also be wrong. A handle for reading that is used with a
+  later transaction had the same problem. `insert_batch` fails if its iterator
+  trains the index. The number of vectors is now stored by each operation, not
+  when the handle is dropped, and `flush` updates `config`.
+* `Database::salvage` no longer panics when the file has a vector index. The tables
+  of the index are kept as raw bytes, like all tables that it recovers.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

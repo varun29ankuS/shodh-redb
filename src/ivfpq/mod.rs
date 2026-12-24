@@ -74,6 +74,8 @@ pub mod metadata;
 pub mod pq;
 #[cfg(not(fuzzing))]
 pub(crate) mod pq;
+mod recent;
+mod scan;
 mod transition;
 #[cfg(fuzzing)]
 pub mod types;

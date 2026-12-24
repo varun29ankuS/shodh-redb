@@ -24,7 +24,7 @@
 
 - **Manual compaction**: There is no automatic compaction. `compact()` needs exclusive access: no other transactions and no savepoints. `start_compaction()` works in small steps while the database is in use, each limited by time or pages. Read transactions and history snapshots delay when the file becomes smaller, and savepoints block it. A step can exceed its limit if the storage takes long for one sync.
 
-- **Full storage of fixed capacity**: A transaction that does not fit fails with `OutOfSpace` and changes nothing. Deleting may also fail while a read transaction or a savepoint still needs the deleted pages, and works again once they are released. A few pages are always left for deleting a persistent savepoint. If history snapshots need the pages, only one transaction fails, since the next one removes older snapshots. With change records (CDC) without a retention limit, deleting may free nothing, because the old content is kept.
+- **Full storage of fixed capacity**: A transaction that does not fit fails with `OutOfSpace` and changes nothing. Deleting may also fail while a read transaction or a savepoint still needs the deleted pages, and works again once they are released. A few pages are always left for deleting a persistent savepoint. If history snapshots need the pages, only one transaction fails, since the next one removes older snapshots. With change records (CDC) without a retention limit, deleting may free nothing, because the old content is kept. Removing vectors from a vector index also needs free space, and fails when the storage is completely full: delete something else first.
 
 - **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller through compaction.
 

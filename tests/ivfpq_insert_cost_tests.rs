@@ -231,7 +231,14 @@ fn cost_of_changes() {
 #[test]
 #[ignore = "a measurement"]
 fn cost_for_searches() {
-    let count = CLUSTERS * PER_CLUSTER;
+    // Small clusters can have the most rows in proportion
+    for per_cluster in [40, PER_CLUSTER] {
+        compare_searches(per_cluster);
+    }
+}
+
+fn compare_searches(per_cluster: u64) {
+    let count = CLUSTERS * per_cluster;
     let index = Index::new(&RAW, 0..count);
     // In each cluster, find out how many rows are merged at once, and insert one less
     let mut next = count;

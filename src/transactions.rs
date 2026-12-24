@@ -6,6 +6,7 @@ use crate::blob_store::types::{
 };
 use crate::blob_store::writer::BlobWriter;
 use crate::cdc::CdcConfig;
+use crate::cdc::rows;
 use crate::cdc::types::{CdcEvent, CdcKey, CdcRecord, ChangeStream};
 use crate::compat::Arc;
 use crate::compat::{HashMap, HashSet, Mutex};
@@ -132,6 +133,13 @@ const CDC_LOG_TABLE: SystemTableDefinition<CdcKey, CdcRecord> =
     SystemTableDefinition::new("cdc_log");
 const CDC_CURSOR_TABLE: SystemTableDefinition<&str, u64> =
     SystemTableDefinition::new("cdc_cursors");
+/// Which change records were removed. The only key is [`CDC_REMOVED_KEY`]. The value is the
+/// newest transaction with records that were removed, or 0, and the oldest one that then
+/// still had some. If that is not the oldest one in the log, a version before 0.7 has
+/// removed more since, which does not know this table.
+const CDC_REMOVED_TABLE: SystemTableDefinition<&str, (u64, u64)> =
+    SystemTableDefinition::new("cdc_removed");
+const CDC_REMOVED_KEY: &str = "log";
 pub(crate) const HISTORY_TABLE: SystemTableDefinition<u64, HistorySnapshot> =
     SystemTableDefinition::new("transaction_history");
 // ---------------------------------------------------------------------------
@@ -936,6 +944,7 @@ impl TableNamespace<'_> {
     #[track_caller]
     fn inner_rename(
         &mut self,
+        transaction: &WriteTransaction,
         name: &str,
         new_name: &str,
         table_type: TableType,
@@ -944,7 +953,13 @@ impl TableNamespace<'_> {
             return Err(TableError::TableAlreadyOpen(name.to_string(), location));
         }
 
-        self.table_tree.rename_table(name, new_name, table_type)
+        let table = (self.table_tree).get_table_untyped(name, table_type)?;
+        let removed = transaction.whole_table_changes(name, table.as_ref(), None)?;
+        let added = transaction.whole_table_changes(new_name, None, table.as_ref())?;
+        self.table_tree.rename_table(name, new_name, table_type)?;
+        transaction.record_all_cdc(removed);
+        transaction.record_all_cdc(added);
+        Ok(())
     }
 
     #[track_caller]
@@ -957,7 +972,7 @@ impl TableNamespace<'_> {
         #[cfg(feature = "logging")]
         debug!("Renaming table: {name} to {new_name}");
         self.set_dirty(transaction);
-        self.inner_rename(name, new_name, TableType::Normal)
+        self.inner_rename(transaction, name, new_name, TableType::Normal)
     }
 
     #[track_caller]
@@ -970,16 +985,25 @@ impl TableNamespace<'_> {
         #[cfg(feature = "logging")]
         debug!("Renaming multimap table: {name} to {new_name}");
         self.set_dirty(transaction);
-        self.inner_rename(name, new_name, TableType::Multimap)
+        self.inner_rename(transaction, name, new_name, TableType::Multimap)
     }
 
     #[track_caller]
-    fn inner_delete(&mut self, name: &str, table_type: TableType) -> Result<bool, TableError> {
+    fn inner_delete(
+        &mut self,
+        transaction: &WriteTransaction,
+        name: &str,
+        table_type: TableType,
+    ) -> Result<bool, TableError> {
         if let Some(location) = self.open_tables.get(name) {
             return Err(TableError::TableAlreadyOpen(name.to_string(), location));
         }
 
-        self.table_tree.delete_table(name, table_type)
+        let table = (self.table_tree).get_table_untyped(name, table_type)?;
+        let changes = transaction.whole_table_changes(name, table.as_ref(), None)?;
+        let found = self.table_tree.delete_table(name, table_type)?;
+        transaction.record_all_cdc(changes);
+        Ok(found)
     }
 
     #[track_caller]
@@ -991,7 +1015,7 @@ impl TableNamespace<'_> {
         #[cfg(feature = "logging")]
         debug!("Deleting table: {name}");
         self.set_dirty(transaction);
-        self.inner_delete(name, TableType::Normal)
+        self.inner_delete(transaction, name, TableType::Normal)
     }
 
     #[track_caller]
@@ -1003,7 +1027,7 @@ impl TableNamespace<'_> {
         #[cfg(feature = "logging")]
         debug!("Deleting multimap table: {name}");
         self.set_dirty(transaction);
-        self.inner_delete(name, TableType::Multimap)
+        self.inner_delete(transaction, name, TableType::Multimap)
     }
 
     pub(crate) fn close_table<K: Key + 'static, V: Value + 'static>(
@@ -1184,6 +1208,60 @@ impl WriteTransaction {
     /// Makes it impossible to commit this transaction.
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
+    }
+
+    /// Where to record the changes of a table, or `None` if they are not recorded.
+    pub(crate) fn log_for(&self, table: &str) -> Option<&Mutex<Vec<CdcEvent>>> {
+        self.cdc_log.as_ref().filter(|_| self.captures(table))
+    }
+
+    /// The changes to record when a table is replaced by another one, see [`rows::changes`].
+    fn whole_table_changes(
+        &self,
+        name: &str,
+        before: Option<&InternalTableDefinition>,
+        after: Option<&InternalTableDefinition>,
+    ) -> Result<Vec<CdcEvent>> {
+        if self.captures(name) {
+            rows::changes(&self.mem, name, before, after)
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    fn record_all_cdc(&self, events: Vec<CdcEvent>) {
+        if let Some(ref log) = self.cdc_log {
+            log.lock().extend(events);
+        }
+    }
+
+    /// The changes to record when all tables are replaced by those of a savepoint.
+    fn restore_changes(&self, savepoint: &Savepoint) -> Result<Vec<CdcEvent>> {
+        if self.cdc_log.is_none() {
+            return Ok(vec![]);
+        }
+        let before = self.tables.lock().table_tree.definitions()?;
+        let after = TableTreeMut::new(
+            savepoint.get_user_root(),
+            self.transaction_guard.clone(),
+            self.mem.clone(),
+            Arc::new(Mutex::new(vec![])),
+            Arc::new(Mutex::new(PageTrackerPolicy::Ignore)),
+            TableTreeContents::User,
+        )
+        .definitions()?;
+        let mut tables: BTreeMap<String, [Option<InternalTableDefinition>; 2]> = BTreeMap::new();
+        for (name, table) in before {
+            tables.entry(name).or_default()[0] = Some(table);
+        }
+        for (name, table) in after {
+            tables.entry(name).or_default()[1] = Some(table);
+        }
+        let mut changes = vec![];
+        for (name, [before, after]) in &tables {
+            changes.extend(self.whole_table_changes(name, before.as_ref(), after.as_ref())?);
+        }
+        Ok(changes)
     }
 
     /// Record a CDC event. No-op when CDC is disabled.
@@ -1548,6 +1626,9 @@ impl WriteTransaction {
     /// Restore the state of the database to the given [`Savepoint`]
     ///
     /// Calling this method invalidates all [`Savepoint`]s created after savepoint
+    ///
+    /// If changes are captured, see [`Builder::set_cdc`](crate::Builder::set_cdc), everything
+    /// that this changes in the tables is recorded. That is held in memory until the commit.
     pub fn restore_savepoint(&mut self, savepoint: &Savepoint) -> Result<(), SavepointError> {
         // Ensure that user does not try to restore a Savepoint that is from a different Database
         assert_eq!(
@@ -1626,7 +1707,9 @@ impl WriteTransaction {
 
         // 1a) restore the table tree (set_root also clears pending_table_updates)
         {
+            let changes = self.restore_changes(savepoint)?;
             self.tables.lock().set_root(savepoint.get_user_root())?;
+            self.record_all_cdc(changes);
         }
 
         // 1b) purge all transactions that happened after the savepoint from the data freed tree
@@ -3407,6 +3490,7 @@ impl WriteTransaction {
         let txn_id = self.transaction_id.raw_id();
         let mut system_tables = self.system_tables.lock();
         let mut cdc_table = system_tables.open_system_table(self, CDC_LOG_TABLE)?;
+        let is_first = cdc_table.range::<CdcKey>(..)?.next().is_none();
 
         // CDC events are inserted into system tables before the commit point (slot swap).
         // If any insert fails, prepare_commit() returns Err and abort_inner() is called,
@@ -3417,6 +3501,12 @@ impl WriteTransaction {
             let record = CdcRecord::from_event(event)?;
             cdc_table.insert(&key, &record)?;
         }
+        drop(cdc_table);
+        if is_first {
+            let mut removed = system_tables.open_system_table(self, CDC_REMOVED_TABLE)?;
+            let newest = (removed.get(CDC_REMOVED_KEY)?).map_or(0, |value| value.value().0);
+            removed.insert(CDC_REMOVED_KEY, &(newest, txn_id))?;
+        }
 
         // Retention pruning -- respect active consumer cursors to prevent
         // silent data loss. The effective cutoff is the LARGER of (txn_id -
@@ -3424,10 +3514,6 @@ impl WriteTransaction {
         // prune events that a registered consumer hasn't consumed yet.
         if self.cdc_config.retention_max_txns > 0 && txn_id > self.cdc_config.retention_max_txns {
             let retention_cutoff = txn_id - self.cdc_config.retention_max_txns;
-
-            // Drop cdc_table to release the borrow on system_tables before
-            // opening the cursor table.
-            drop(cdc_table);
 
             // Find the oldest active cursor position (if any cursors exist)
             let oldest_cursor = {
@@ -3461,8 +3547,15 @@ impl WriteTransaction {
                 // Unlike `extract_from_if`, this reuses its pages at once.
                 // Otherwise, a full storage would have no room for pruning, and
                 // so for no commit at all.
-                for key in expired {
-                    cdc_table.remove(&key)?;
+                for key in &expired {
+                    cdc_table.remove(key)?;
+                }
+                let oldest = (cdc_table.range::<CdcKey>(..)?.next().transpose()?)
+                    .map(|(key, _)| key.value().transaction_id);
+                drop(cdc_table);
+                if let (Some(newest), Some(oldest)) = (expired.last(), oldest) {
+                    let mut removed = system_tables.open_system_table(self, CDC_REMOVED_TABLE)?;
+                    removed.insert(CDC_REMOVED_KEY, &(newest.transaction_id, oldest))?;
                 }
             }
         }
@@ -5347,6 +5440,26 @@ impl ReadTransaction {
         }
     }
 
+    /// Returns the newest transaction whose change records may have been removed, or 0, and the
+    /// oldest one that still has some. `None` if there are no records.
+    fn removed_cdc_records(&self, log: &Btree<CdcKey, CdcRecord>) -> Result<Option<(u64, u64)>> {
+        let mut records = log.range::<RangeFull, CdcKey>(&(..))?;
+        let Some(first) = records.next() else {
+            return Ok(None);
+        };
+        let oldest = first?.key().transaction_id;
+        if let Some(removed) = self.open_system_btree(CDC_REMOVED_TABLE)?
+            && let Some(value) = removed.get(&CDC_REMOVED_KEY)?
+        {
+            let (newest_removed, oldest_then) = value.value();
+            if oldest_then == oldest {
+                return Ok(Some((newest_removed, oldest)));
+            }
+        }
+        // A version before 0.7 may have removed records of any earlier transaction
+        Ok(Some((oldest.saturating_sub(1), oldest)))
+    }
+
     /// Read CDC changes committed after the given transaction ID.
     ///
     /// Returns all change records with `transaction_id > after_txn_id`,
@@ -5357,21 +5470,15 @@ impl ReadTransaction {
             return Ok(Vec::new());
         };
 
-        // Detect if the cursor is behind the retention window.
-        // If the oldest retained entry is newer than the requested position,
-        // entries have been pruned and the consumer may have missed changes.
-        if after_txn_id > 0 {
-            let mut all_range = btree.range::<core::ops::RangeFull, CdcKey>(&(..))?;
-            if let Some(first) = all_range.next() {
-                let first = first?;
-                let oldest_txn = first.key().transaction_id;
-                if oldest_txn > after_txn_id.saturating_add(1) {
-                    return Err(StorageError::CdcCursorBehindRetention {
-                        cursor_txn_id: after_txn_id,
-                        oldest_retained_txn_id: oldest_txn,
-                    });
-                }
-            }
+        // Changes after the requested position may have been removed
+        if after_txn_id > 0
+            && let Some((newest_removed, oldest)) = self.removed_cdc_records(&btree)?
+            && after_txn_id < newest_removed
+        {
+            return Err(StorageError::CdcCursorBehindRetention {
+                cursor_txn_id: after_txn_id,
+                oldest_retained_txn_id: oldest,
+            });
         }
 
         let start = CdcKey::new(after_txn_id.saturating_add(1), 0);
@@ -5399,19 +5506,15 @@ impl ReadTransaction {
             return Ok(Vec::new());
         };
 
-        // Detect if the requested range start is behind the retention window.
-        if start_txn > 0 {
-            let mut all_range = btree.range::<core::ops::RangeFull, CdcKey>(&(..))?;
-            if let Some(first) = all_range.next() {
-                let first = first?;
-                let oldest_txn = first.key().transaction_id;
-                if oldest_txn > start_txn {
-                    return Err(StorageError::CdcCursorBehindRetention {
-                        cursor_txn_id: start_txn,
-                        oldest_retained_txn_id: oldest_txn,
-                    });
-                }
-            }
+        // Changes of the requested range may have been removed
+        if start_txn > 0
+            && let Some((newest_removed, oldest)) = self.removed_cdc_records(&btree)?
+            && start_txn <= newest_removed
+        {
+            return Err(StorageError::CdcCursorBehindRetention {
+                cursor_txn_id: start_txn,
+                oldest_retained_txn_id: oldest,
+            });
         }
 
         let start = CdcKey::new(start_txn, 0);
@@ -5557,6 +5660,53 @@ mod test {
     use crate::{Database, ReadableDatabase, ReadableTableMetadata, TableDefinition};
 
     const X: TableDefinition<&str, &str> = TableDefinition::new("x");
+
+    /// Versions before 0.7 remove change records without noting which.
+    #[test]
+    fn change_records_removed_by_older_version() {
+        use super::{CDC_LOG_TABLE, CDC_REMOVED_KEY, CDC_REMOVED_TABLE, CdcKey};
+        use crate::cdc::CdcConfig;
+
+        let db = Database::builder()
+            .set_cdc(CdcConfig {
+                enabled: true,
+                retention_max_txns: 0,
+            })
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        for value in ["1", "2", "3"] {
+            let txn = db.begin_write().unwrap();
+            txn.open_table(X).unwrap().insert("key", value).unwrap();
+            txn.commit().unwrap();
+        }
+        let txn = db.begin_read().unwrap();
+        let changes = txn.read_cdc_since(0).unwrap();
+        let ids: Vec<u64> = changes.iter().map(|x| x.transaction_id).collect();
+        assert_eq!(txn.read_cdc_since(ids[0]).unwrap().len(), 2);
+        drop(txn);
+
+        for without_note in [false, true] {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut tables = txn.system_tables.lock();
+                let mut log = tables.open_system_table(&txn, CDC_LOG_TABLE).unwrap();
+                for id in &ids[..2] {
+                    log.remove(&CdcKey::new(*id, 0)).unwrap();
+                }
+                drop(log);
+                if without_note {
+                    let mut notes = tables.open_system_table(&txn, CDC_REMOVED_TABLE).unwrap();
+                    assert!(notes.remove(CDC_REMOVED_KEY).unwrap().is_some());
+                }
+            }
+            txn.commit().unwrap();
+            let txn = db.begin_read().unwrap();
+            assert!(txn.read_cdc_since(ids[0]).is_err());
+            assert!(txn.read_cdc_range(ids[1], ids[2]).is_err());
+            assert_eq!(txn.read_cdc_since(ids[1]).unwrap().len(), 1);
+            assert_eq!(txn.read_cdc_since(ids[2]).unwrap().len(), 0);
+        }
+    }
 
     /// `PageList::len` reads a u16 straight off a B-tree page. `get` then
     /// slices `data[start..start + 8]`, which panics outright if that length

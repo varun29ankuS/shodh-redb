@@ -584,6 +584,25 @@ pub(crate) fn parse_subtree_roots<T: Page>(
     }
 }
 
+/// The values of one key of a multimap, whose types are not known.
+pub(crate) enum UntypedValues<'a> {
+    /// A leaf whose keys are the values
+    Inline(&'a [u8]),
+    /// The root of a tree whose keys are the values
+    Subtree(PageNumber),
+}
+
+impl<'a> UntypedValues<'a> {
+    /// `collection` is the value in the outer tree, after decompression.
+    pub(crate) fn parse(collection: &'a [u8]) -> Result<Self> {
+        let collection = <&DynamicCollection<()>>::from_bytes(collection);
+        Ok(match collection.collection_type()? {
+            Inline => Self::Inline(collection.as_inline()),
+            SubtreeV2 => Self::Subtree(collection.as_subtree().root),
+        })
+    }
+}
+
 pub(crate) struct UntypedMultiBtree {
     mem: Arc<TransactionalMemory>,
     root: Option<BtreeHeader>,

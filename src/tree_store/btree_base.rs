@@ -1,3 +1,4 @@
+use crate::cdc::types::{ChangeLog, PendingChange};
 use crate::compat::Arc;
 use crate::compat::Mutex;
 use crate::tree_store::page_store::compression::{
@@ -534,6 +535,8 @@ pub struct AccessGuardMut<'a, V: Value + 'static> {
     fixed_value_size: Option<usize>,
     compression: CompressionConfig,
     decompressed_value: Option<Box<[u8]>>,
+    // Boxed, because most guards have none
+    change_log: Option<Box<ChangeLog<'a>>>,
     _value_type: PhantomData<V>,
 }
 
@@ -606,8 +609,14 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
             fixed_value_size,
             compression,
             decompressed_value,
+            change_log: None,
             _value_type: Default::default(),
         })
+    }
+
+    /// Record all changes made with this guard.
+    pub(crate) fn record_changes(&mut self, log: ChangeLog<'a>) {
+        self.change_log = Some(Box::new(log));
     }
 
     /// Access the stored value
@@ -637,6 +646,8 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
                 LeafAccessor::new(self.page.memory(), self.key_width, self.fixed_value_size)?;
             accessor.key_unchecked(self.entry_index).to_vec()
         };
+        let old_value =
+            (self.change_log.as_ref()).map(|_| V::as_bytes(&self.value()).as_ref().to_vec());
 
         if LeafMutator::sufficient_insert_inplace_space(
             &self.page,
@@ -720,6 +731,10 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
             self.decompressed_value = None;
         }
 
+        if let (Some(log), Some(old_value)) = (&self.change_log, old_value) {
+            log.record_update(key_bytes, old_value, raw_value_bytes.as_ref().to_vec());
+        }
+
         Ok(())
     }
 }
@@ -728,6 +743,8 @@ pub struct AccessGuardMutInPlace<'a, V: Value + 'static> {
     page: PageMut,
     offset: usize,
     len: usize,
+    // Recorded with the value that is there in the end
+    change: Option<Box<PendingChange<'a>>>,
     _value_type: PhantomData<V>,
     // Used so that logical references into a Table respect the appropriate lifetime
     _lifetime: PhantomData<&'a ()>,
@@ -735,18 +752,29 @@ pub struct AccessGuardMutInPlace<'a, V: Value + 'static> {
 
 // See `AccessGuardMut`
 impl<V: Value + 'static> Drop for AccessGuardMutInPlace<'_, V> {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if let Some(change) = self.change.take() {
+            let value = &self.page.memory()[self.offset..(self.offset + self.len)];
+            change.record(value.to_vec());
+        }
+    }
 }
 
-impl<V: Value + 'static> AccessGuardMutInPlace<'_, V> {
+impl<'a, V: Value + 'static> AccessGuardMutInPlace<'a, V> {
     pub(crate) fn new(page: PageMut, offset: usize, len: usize) -> Self {
         AccessGuardMutInPlace {
             page,
             offset,
             len,
+            change: None,
             _value_type: Default::default(),
             _lifetime: Default::default(),
         }
+    }
+
+    /// Record the change when the guard is dropped, with the value that is there then.
+    pub(crate) fn record_change(&mut self, change: PendingChange<'a>) {
+        self.change = Some(Box::new(change));
     }
 
     /// Exclude the first `prefix` bytes, which belong to the storage format.

@@ -395,6 +395,65 @@ fn change_records_leave_space_for_deleting() {
 
 /// Pages that commits without durability have replaced while there was a reader
 /// must be released after a durable commit, too.
+/// The change records of a whole table need space. If there is too little, rows can still be
+/// deleted a few at a time.
+#[test]
+fn change_records_of_whole_tables() {
+    const OTHER: TableDefinition<u64, &[u8]> = TableDefinition::new("other");
+    let (mut fitted, mut failed) = (0, 0);
+    for pages in [128, 200, 256, 400] {
+        for rename in [false, true] {
+            let case = Case {
+                capacity: pages * PAGE,
+                reader: false,
+                durability: Durability::Immediate,
+                history: 0,
+                cdc: true,
+                quick_repair: false,
+            };
+            let disk = Disk::new(vec![]);
+            let db = case.open(&disk);
+            let mut content = fill(&case, &db);
+            loop {
+                let txn = db.begin_write().unwrap();
+                let changed = if rename {
+                    txn.rename_table(ITEMS, OTHER)
+                } else {
+                    txn.delete_table(ITEMS).map(|_| ())
+                };
+                let result = changed
+                    .map_err(Error::from)
+                    .and_then(|()| txn.commit().map_err(Error::from));
+                match result {
+                    Ok(()) => break,
+                    Err(Error::OutOfSpace) => failed += 1,
+                    Err(error) => panic!("{case:?}: {error}"),
+                }
+                content.check(&db, &case);
+                for _ in 0..2 {
+                    let key = *content.items.keys().next().unwrap();
+                    let changes = [Change::Remove(key)];
+                    assert!(case.write(&db, &mut content, &changes, false), "{case:?}");
+                }
+            }
+            fitted += content.items.len();
+            let mut db = case.open(&Disk::new(disk.after_power_cut(Loss::Nothing)));
+            assert!(db.check_integrity().unwrap());
+            let txn = db.begin_read().unwrap();
+            assert!(txn.open_table(ITEMS).is_err());
+            if rename {
+                let table = txn.open_table(OTHER).unwrap();
+                let rows: BTreeMap<_, _> = (table.iter().unwrap())
+                    .map(|row| row.unwrap())
+                    .map(|(key, value)| (key.value(), value.value().to_vec()))
+                    .collect();
+                assert!(rows == content.items);
+            }
+        }
+    }
+    assert!(failed > 0 && fitted > 0, "{failed} {fitted}");
+}
+
 #[test]
 fn mixed_durability_loses_no_pages() {
     let mut case = Case {

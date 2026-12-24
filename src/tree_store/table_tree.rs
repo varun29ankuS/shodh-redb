@@ -791,6 +791,20 @@ impl TableTreeMut<'_> {
         result
     }
 
+    /// All tables with their names. Those of a name can be of two types.
+    pub(crate) fn definitions(&self) -> Result<Vec<(String, InternalTableDefinition)>> {
+        let mut result = vec![];
+        for table_type in [TableType::Normal, TableType::Multimap] {
+            for name in self.list_tables(table_type)? {
+                let definition = self
+                    .get_table_untyped(&name, table_type)
+                    .map_err(|e| e.into_storage_error_or_internal("Internal corruption"))?;
+                result.extend(definition.map(|definition| (name, definition)));
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn rename_table(
         &mut self,
         name: &str,

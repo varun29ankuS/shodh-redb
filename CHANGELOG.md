@@ -74,6 +74,13 @@
   small changes go into a table first, and into the cluster together. Searches
   find exactly the same. Versions before 0.7 refuse to use an index that has such
   changes. Indexes in files of 0.6 work without being converted.
+* **Several handles for one vector index** in a transaction see each other's
+  changes. Before, a handle that was opened before another one trained the index
+  used the old centroids: it stored wrong codes, and the index lost vectors. The
+  number of vectors could also be wrong. A handle for reading that is used with a
+  later transaction had the same problem. `insert_batch` fails if its iterator
+  trains the index. The number of vectors is now stored by each operation, not
+  when the handle is dropped, and `flush` updates `config`.
 * `Database::salvage` no longer panics when the file has a vector index. The tables
   of the index are kept as raw bytes, like all tables that it recovers.
 * `train` keeps the vectors of an index that was not trained before.

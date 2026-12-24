@@ -389,9 +389,9 @@ fn read_codebook(
 ///
 /// Obtained via [`crate::WriteTransaction::open_ivfpq_index`].
 ///
-/// The index configuration (including `num_vectors` count) is persisted
-/// automatically when the index handle is dropped. You can also call
-/// [`flush`](Self::flush) to persist explicitly at any point.
+/// Every operation stores all that it changes, including the number of vectors. A
+/// transaction can have several handles for the same index, and each of them sees the
+/// changes of the others, even if one of them trains the index again.
 pub struct IvfPqIndex<'txn, T: StorageWrite> {
     pub(super) txn: &'txn T,
     pub(crate) config: IndexConfig,
@@ -402,8 +402,6 @@ pub struct IvfPqIndex<'txn, T: StorageWrite> {
     exact_limit: u64,
     centroids: Option<Vec<f32>>,
     codebooks: Option<Codebooks>,
-    /// Tracks whether config has been modified since last persist.
-    config_dirty: bool,
     observer: crate::observer::ObserverRef,
     #[cfg(feature = "metrics")]
     db_metrics: Arc<DbMetrics>,
@@ -475,28 +473,67 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             exact_limit: definition.exact_limit(),
             centroids: None,
             codebooks: None,
-            config_dirty: false,
             observer,
             #[cfg(feature = "metrics")]
             db_metrics,
         })
     }
 
-    /// Returns the current index configuration.
+    /// Returns the index configuration as it was after the last use of this handle.
+    /// If the transaction has several for the same index, call [`flush`](Self::flush)
+    /// first to include what the others have changed.
     pub fn config(&self) -> &IndexConfig {
         &self.config
     }
 
-    /// Persist any pending configuration changes to the meta table.
-    ///
-    /// This is called automatically on drop, but you can call it explicitly
-    /// if you need to guarantee the config is written at a specific point.
+    /// Make [`config`](Self::config) current. Everything that changes the index has
+    /// stored the configuration already.
     pub fn flush(&mut self) -> crate::Result<()> {
-        if self.config_dirty {
-            self.persist_config_inner()?;
-            self.config_dirty = false;
+        self.refresh()
+    }
+
+    /// Read the settings, which another handle of the same transaction can have
+    /// changed. The centroids and codebooks are read again only if they are others.
+    ///
+    /// Every operation begins with this, and stores the settings if it changes them.
+    fn refresh(&mut self) -> crate::Result<()> {
+        let tn = meta_name(&self.name);
+        let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
+        let table = self.txn.open_storage_table(def)?;
+        let config = table.st_with(&"config", |bytes| match bytes {
+            Some(bytes) => Ok(decode_index_config(bytes)),
+            None => Err(StorageError::Corrupted(alloc::format!(
+                "IVF-PQ '{}': missing config",
+                self.name
+            ))),
+        })?;
+        validate_config(&config)?;
+        if !self.config.has_same_model(&config) {
+            self.centroids = None;
+            self.codebooks = None;
         }
+        self.config = config;
         Ok(())
+    }
+
+    /// Like [`refresh`](Self::refresh), after calling an iterator of the application.
+    /// What was prepared before is worth nothing if that has trained the index.
+    fn refresh_after_iterator(&mut self) -> crate::Result<()> {
+        let before = self.config.clone();
+        self.refresh()?;
+        if self.config.has_same_model(&before) {
+            return Ok(());
+        }
+        Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ '{}': the index was trained while the vectors to insert were read",
+            self.name
+        )))
+    }
+
+    /// Store how many vectors there are.
+    fn set_num_vectors(&mut self, num_vectors: u64) -> crate::Result<()> {
+        self.config.num_vectors = num_vectors;
+        self.write_config()
     }
 
     // -----------------------------------------------------------------------
@@ -568,7 +605,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     where
         I: Iterator<Item = (u64, Vec<f32>)>,
     {
-        validate_config(&self.config)?;
         let dim = self.config.dim as usize;
         let mut flat: Vec<f32> = Vec::new();
         for (_id, mut vec) in training_vectors {
@@ -586,6 +622,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         event(&TrainProgress::CollectingVectors {
             count: flat.len() / dim,
         });
+        self.refresh()?;
 
         // Always use the definition's requested cluster count so re-training
         // doesn't get stuck at a previously clamped value.
@@ -616,6 +653,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     /// clusters. In a trained index the clusters mean nothing without the old
     /// centroids, so all vectors are removed.
     pub(super) fn install(&mut self, model: Model) -> crate::Result<()> {
+        // `event` can have used another handle
+        self.refresh()?;
         let dim = self.config.dim as usize;
         let keep = !self.config.has_model() && self.config.num_vectors > 0;
         let old_k = self.config.num_clusters;
@@ -624,6 +663,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         // don't try to read centroids that were never persisted.
         #[allow(clippy::cast_possible_truncation)]
         let new_k = (model.centroids.len() / dim) as u32;
+
+        let model_id = model.id();
 
         let guard = PanicGuard::new(self.txn);
         self.clear_stale_training_data(old_k as usize, new_k as usize, keep)?;
@@ -650,7 +691,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
             let mut table = self.txn.open_storage_table(def)?;
             if keep {
-                table.st_insert(&MODEL_KEY, &model.id().to_le_bytes().as_slice())?;
+                table.st_insert(&MODEL_KEY, &model_id.to_le_bytes().as_slice())?;
             } else {
                 table.st_remove(&MODEL_KEY)?;
             }
@@ -664,10 +705,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             self.config.state = STATE_TRAINED;
             self.config.num_vectors = 0;
         }
-        // Persist immediately since training is a major event.
+        self.config.model_hash = model_id;
         self.config.has_recent = false;
         self.write_config()?;
-        self.config_dirty = false;
         guard.disarm();
 
         self.centroids = Some(model.centroids);
@@ -699,6 +739,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             ));
         }
         validate_finite(vector, &self.name)?;
+        self.refresh()?;
 
         let vec_owned;
         let vec_ref = if self.config.metric == DistanceMetric::Cosine {
@@ -710,8 +751,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
         if !self.config.has_model() {
             if !self.put_vector(vector_id, vec_ref)? {
-                self.config.num_vectors = self.config.num_vectors.saturating_add(1);
-                self.config_dirty = true;
+                let guard = PanicGuard::new(self.txn);
+                self.set_num_vectors(self.config.num_vectors.saturating_add(1))?;
+                guard.disarm();
             }
             return Ok(());
         }
@@ -774,12 +816,11 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             let mut table = self.txn.open_storage_table(def)?;
             table.st_insert(&vector_id, &cluster_id)?;
         }
-        guard.disarm();
 
         if !existed {
-            self.config.num_vectors = self.config.num_vectors.saturating_add(1);
-            self.config_dirty = true;
+            self.set_num_vectors(self.config.num_vectors.saturating_add(1))?;
         }
+        guard.disarm();
         Ok(())
     }
 
@@ -798,6 +839,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     where
         I: Iterator<Item = (u64, Vec<f32>)>,
     {
+        self.refresh()?;
         if !self.config.has_model() {
             return self.put_vectors(vectors);
         }
@@ -850,6 +892,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
         drop(position);
+        self.refresh_after_iterator()?;
 
         // Phase 2: Record the new assignments and collect the changes of clusters.
         let mut changes: Vec<ClusterChange> = Vec::with_capacity(encoded.len());
@@ -918,17 +961,17 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 vt.st_insert(vid, &raw.as_slice())?;
             }
         }
-        guard.disarm();
 
         if new_count > 0 {
-            self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
-            self.config_dirty = true;
+            self.set_num_vectors(self.config.num_vectors.saturating_add(new_count))?;
         }
+        guard.disarm();
         Ok(new_count)
     }
 
     /// Remove a vector from the index. Returns `true` if found and removed.
     pub fn remove(&mut self, vector_id: u64) -> crate::Result<bool> {
+        self.refresh()?;
         let guard = PanicGuard::new(self.txn);
         let removed = self.remove_everywhere(vector_id)?;
         guard.disarm();
@@ -964,8 +1007,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
 
-        self.config.num_vectors = self.config.num_vectors.saturating_sub(1);
-        self.config_dirty = true;
+        self.set_num_vectors(self.config.num_vectors.saturating_sub(1))?;
 
         // Also remove associated metadata if present.
         {
@@ -1012,7 +1054,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         query: &[f32],
         params: &SearchParams,
     ) -> crate::Result<Vec<Neighbor<u64>>> {
-        self.flush()?;
+        self.refresh()?;
         let dim = self.config.dim as usize;
         if query.len() != dim {
             return Err(StorageError::dimension_mismatch(
@@ -1047,7 +1089,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             return Ok(exact);
         }
 
-        self.find_recent()?;
         let centroids = self.load_centroids()?;
         let codebooks = self.load_codebooks()?;
 
@@ -1172,6 +1213,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
             prepared.push((vector_id, vec));
         }
+        self.refresh_after_iterator()?;
 
         let vn = vectors_name(&self.name);
         let vdef = TableDefinition::<u64, &[u8]>::new_internal(&vn);
@@ -1184,11 +1226,11 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 new_count += 1;
             }
         }
-        guard.disarm();
+        drop(vt);
         if new_count > 0 {
-            self.config.num_vectors = self.config.num_vectors.saturating_add(new_count);
-            self.config_dirty = true;
+            self.set_num_vectors(self.config.num_vectors.saturating_add(new_count))?;
         }
+        guard.disarm();
         Ok(new_count)
     }
 
@@ -1249,14 +1291,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
     pub(super) fn set_state(&mut self, state: u8) -> crate::Result<()> {
         self.config.state = state;
-        self.persist_config_inner()?;
-        self.config_dirty = false;
-        Ok(())
-    }
-
-    fn persist_config_inner(&mut self) -> crate::Result<()> {
-        // Another handle may have set it
-        self.find_recent()?;
         self.write_config()
     }
 
@@ -1269,23 +1303,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         Ok(())
     }
 
-    /// Find out whether the table `recent` is in use. That can change while this
-    /// handle exists, because the transaction can have several for the same index.
-    fn find_recent(&mut self) -> crate::Result<()> {
-        if !self.config.has_recent && self.config.has_model() {
-            let tn = meta_name(&self.name);
-            let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
-            let table = self.txn.open_storage_table(def)?;
-            if let Some(stored) = table.st_get(&"config")? {
-                self.config.has_recent = decode_index_config(stored.value()).has_recent;
-            }
-        }
-        Ok(())
-    }
-
     /// Begin to use the table `recent`.
     fn use_recent(&mut self) -> crate::Result<()> {
-        self.find_recent()?;
         if !self.config.has_recent {
             // Rows of an earlier index of this name, if not all of its tables were deleted
             let tn = recent_name(&self.name);
@@ -1294,7 +1313,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 .st_drain_all()?;
             self.config.has_recent = true;
             self.write_config()?;
-            self.config_dirty = false;
         }
         Ok(())
     }
@@ -1306,7 +1324,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn change_clusters(&mut self, mut changes: Vec<ClusterChange>) -> crate::Result<()> {
         changes.sort_unstable_by_key(|change| (change.cluster, change.id));
-        self.find_recent()?;
         let dim = self.config.dim as usize;
         let pq_len = self.config.num_subvectors as u16;
         let cn = clusters_name(&self.name);
@@ -1445,18 +1462,6 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             num_subvectors: m,
             sub_dim: sd,
         })
-    }
-}
-
-impl<T: StorageWrite> Drop for IvfPqIndex<'_, T> {
-    fn drop(&mut self) {
-        if self.config_dirty {
-            // The error cannot be returned, but the number of vectors must not
-            // be wrong after a commit.
-            if self.persist_config_inner().is_err() {
-                self.txn.poison();
-            }
-        }
     }
 }
 
@@ -1766,7 +1771,10 @@ impl ReadOnlyIvfPqIndex {
         // The handle may be older or newer than this transaction, and vectors
         // may have been moved in between.
         let (config, model_id) = Self::read_config(txn, &self.name)?;
-        if config.state == self.config.state && model_id == self.model_id {
+        if config.state == self.config.state
+            && model_id == self.model_id
+            && config.has_same_model(&self.config)
+        {
             return self.search_current(txn, &config, query, params);
         }
         let current = Self::load(

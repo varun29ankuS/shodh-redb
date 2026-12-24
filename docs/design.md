@@ -354,6 +354,9 @@ Byte 20 of the settings is the state:
 In the states 0 to 3, the content of `recent` means nothing, and the table may be missing. It is emptied before a row is
 written and the state changes to 4, 5 or 6. Only training again leads back from these.
 
+Bytes 40 to 48 are a hash of the centroids and codebooks. An application can have several handles for an index, and
+each compares it before it uses those that it has in memory. It is 0 if the index was trained by an earlier version.
+
 Byte 32 is the format version: 1, and in the states 2 to 6 it is 0. Versions before 0.7 do not know the states from 2
 on. They do not search such an index. But they check only the format version when they open an index for writing, and
 would remove vectors from it incorrectly. They refuse a trained index with format version 0, which was that of an

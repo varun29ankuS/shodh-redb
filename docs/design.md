@@ -655,8 +655,9 @@ fit without this reserve, a removal changes as little as possible, and makes no 
 * If it has one kept link, it is deleted. If it has two, it is deleted, and the nodes they lead to get a kept link to
   each other instead. This changes few records. Links to it that are not kept stay.
 * If it has more, it stays. Each further removal looks at the removed nodes around the deleted ones again. In a tree
-  whose inner nodes have three links or more, more than half of the nodes are ends. So on each level there are always
-  fewer nodes left over than vectors, and none without vectors.
+  whose inner nodes have three links or more, more than half of the nodes are ends. So on the highest level there are
+  always fewer nodes left over than vectors. On a lower level, a node with fewer links stays only while it is also on
+  the level above. Without vectors, none is left on any level.
 
 An insert or a removal that finds a removed node next to it deletes it completely if there is enough space again.
 

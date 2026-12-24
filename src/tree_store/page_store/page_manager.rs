@@ -2300,6 +2300,41 @@ impl TransactionalMemory {
         }))
     }
 
+    /// How many values of `len` bytes can be stored, each on pages of its own, without
+    /// touching the pages that are kept for deleting, or `None` if the storage can grow.
+    pub(crate) fn values_without_reserve(&self, len: usize) -> Result<Option<u64>> {
+        let Some(unreserved) = self.unreserved_pages()? else {
+            return Ok(None);
+        };
+        let pages = (len as u64)
+            .div_ceil(u64::from(self.page_size))
+            .next_power_of_two();
+        Ok(Some(
+            (unreserved / pages).min(self.count_contiguous_pages(pages)?),
+        ))
+    }
+
+    /// How many allocations of so many pages, a power of two, will succeed if the
+    /// storage has a fixed capacity.
+    fn count_contiguous_pages(&self, pages: u64) -> Result<u64> {
+        let state = self.state.lock();
+        let layout = state.header.layout();
+        #[allow(clippy::cast_possible_truncation)]
+        let order = pages.ilog2() as u8;
+        let mut count = 0;
+        for region in 0..layout.num_regions() {
+            count += u64::from(state.get_region(region)?.count_free(order));
+        }
+        let (_, blob_len) = self.effective_blob_region(&state);
+        if let Some(max_usable) = self.max_usable_bytes(layout, blob_len) {
+            let growth =
+                max_usable.saturating_sub(layout.usable_bytes()) / u64::from(self.page_size);
+            // As in `has_contiguous_pages`
+            count += (growth / pages).saturating_sub(3);
+        }
+        Ok(count)
+    }
+
     /// Fails if storing `len` more bytes would use up the space that is kept
     /// for deleting and committing. Both need free pages, since nothing is
     /// overwritten in place, so without a reserve a full database would stay

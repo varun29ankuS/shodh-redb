@@ -338,6 +338,13 @@ impl BuddyAllocator {
         self.len() - self.count_free_pages()
     }
 
+    /// How many allocations of this order will succeed, if there are no others.
+    pub(crate) fn count_free(&self, order: u8) -> u32 {
+        (order..=self.max_order)
+            .map(|free| self.get_order_free(free).count_unset() << (free - order))
+            .sum()
+    }
+
     pub(crate) fn count_free_pages(&self) -> u32 {
         let mut pages = 0;
         for order in 0..=self.max_order {

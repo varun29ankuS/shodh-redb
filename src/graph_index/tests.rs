@@ -64,6 +64,29 @@ impl StorageBackend for Limited {
     }
 }
 
+const FILLER: TableDefinition<u64, &[u8]> = TableDefinition::new("filler");
+
+/// Inserts entries until none fits.
+fn fill(db: &Database) {
+    let mut failed = 0;
+    for key in 0.. {
+        let txn = db.begin_write().unwrap();
+        let result = (txn.open_table(FILLER).unwrap())
+            .insert(key, [0; 3000].as_slice())
+            .map(|_| ());
+        if result.is_ok() {
+            txn.commit().unwrap();
+            failed = 0;
+        } else {
+            failed += 1;
+            // Pages that the last commits have freed can only be used after one that failed
+            if failed == 3 {
+                return;
+            }
+        }
+    }
+}
+
 fn create(vectors: u64) -> Database {
     create_with_backend(vectors, InMemoryBackend::new())
 }
@@ -1165,29 +1188,12 @@ fn collecting_many_results_is_fast() {
 /// empty while their nodes have to stay on lower ones.
 #[test]
 fn removed_nodes_that_stay() {
-    const FILLER: TableDefinition<u64, &[u8]> = TableDefinition::new("filler");
     let is_removed = |record: &[u8]| Shape::new(&config()).read(record).unwrap().is_removed();
     // How often a node stayed, and how often its highest level was gone
     let (mut stayed, mut lower) = (0, 0);
     for vectors in [20, 30, 40, 50, 60] {
         let db = create_with_backend(vectors, Limited(InMemoryBackend::new()));
-        let mut full = 0;
-        for key in 0.. {
-            let txn = db.begin_write().unwrap();
-            let result = (txn.open_table(FILLER).unwrap())
-                .insert(key, [0; 3000].as_slice())
-                .map(|_| ());
-            if result.is_ok() {
-                txn.commit().unwrap();
-                full = 0;
-            } else {
-                full += 1;
-                if full == 3 {
-                    break;
-                }
-            }
-        }
-
+        fill(&db);
         let txn = db.begin_read().unwrap();
         let index = txn.open_graph_index(&SMALL).unwrap();
         assert_eq!(index.config().num_vectors, vectors);
@@ -1233,6 +1239,78 @@ fn removed_nodes_that_stay() {
         }
     }
     assert!(stayed > 0 && lower > 0, "{stayed} {lower}");
+}
+
+/// Vectors with the ids of removed ones whose nodes are still there
+#[test]
+fn ids_of_removed_nodes_that_stay() {
+    let db = create_with_backend(60, Limited(InMemoryBackend::new()));
+    fill(&db);
+    let mut stayed = BTreeSet::new();
+    for id in 0..30 {
+        let txn = db.begin_write().unwrap();
+        assert!(txn.open_graph_index(&SMALL).unwrap().remove(id).unwrap());
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        stayed = (records(&txn).iter())
+            .map(|(_, record)| Shape::new(&config()).read(record).unwrap())
+            .filter(|record| record.is_removed())
+            .map(|record| record.id())
+            .collect();
+        txn.abort().unwrap();
+    }
+    assert!(!stayed.is_empty());
+
+    let mut random = Random(77);
+    let mut vectors = BTreeMap::new();
+    let mut label = MetadataMap::new();
+    label.insert("n", MetadataValue::U64(2));
+    let filter = MetadataFilter::Eq("n".into(), MetadataValue::U64(2));
+    let mut still_there = false;
+    let txn = db.begin_write().unwrap();
+    txn.delete_table(FILLER).unwrap();
+    txn.commit().unwrap();
+    // Its pages can be used after further commits
+    for _ in 0..3 {
+        db.begin_write().unwrap().commit().unwrap();
+    }
+    let txn = db.begin_write().unwrap();
+    let mut index = txn.open_graph_index(&SMALL).unwrap();
+    for id in stayed {
+        let vector = random_vector(&mut random, 12);
+        index.insert(id, &vector).unwrap();
+        index.insert_metadata(id, &label).unwrap();
+        vectors.insert(id, vector);
+        index.verify().unwrap();
+        still_there |= (records(&txn).iter()).any(|(_, record)| {
+            let record = Shape::new(&config()).read(record).unwrap();
+            record.is_removed() && record.id() == id
+        });
+        assert_eq!(index.config().num_vectors, 30 + vectors.len() as u64);
+        let ids: Vec<u64> = vectors.keys().copied().collect();
+        for (id, vector) in &vectors {
+            assert_eq!(index.get(*id).unwrap().as_ref(), Some(vector));
+            for ef in [8, 100] {
+                let params = GraphSearchParams::top_k(8).with_ef(ef);
+                for found in [
+                    index.search(vector, &params),
+                    index.search_ids(vector, &params, &ids),
+                    index.search(vector, &params.clone().with_filter(filter.clone())),
+                ] {
+                    let found = found.unwrap();
+                    let different: BTreeSet<u64> = found.iter().map(|x| x.key).collect();
+                    assert_eq!(different.len(), found.len());
+                    for found in &found {
+                        if let Some(other) = vectors.get(&found.key) {
+                            let distance = euclidean_distance_sq(vector, other);
+                            assert!((found.distance - distance).abs() < 1e-5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(still_there);
 }
 
 #[test]

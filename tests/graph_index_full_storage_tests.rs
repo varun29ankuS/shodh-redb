@@ -488,6 +488,59 @@ fn insert_row(db: &Database, key: u64) -> bool {
     }
 }
 
+/// Free pages that are not next to each other cannot take a record of several pages.
+#[test]
+fn free_pages_apart() {
+    for (pages, dim, metric) in [
+        (512, 768, DistanceMetric::EuclideanSq),
+        (512, 1024, DistanceMetric::DotProduct),
+        (1024, 3072, DistanceMetric::EuclideanSq),
+        (2048, 6144, DistanceMetric::EuclideanSq),
+    ] {
+        let case = Case {
+            pages,
+            dim,
+            metric,
+            narrow: false,
+            vectors: Some(25),
+        };
+        let mut full = case.fill(false);
+        // Entries on a page each
+        let first = 1 << 40;
+        let txn = full.db.begin_write().unwrap();
+        (txn.open_table(FILLER).unwrap())
+            .retain(|key, _| key < 10)
+            .unwrap();
+        txn.commit().unwrap();
+        full.insert_filler(first, 3000);
+        let keys: Vec<u64> = {
+            let txn = full.db.begin_read().unwrap();
+            let table = txn.open_table(FILLER).unwrap();
+            let rows = table.range(first..).unwrap();
+            rows.map(|row| row.unwrap().0.value()).collect()
+        };
+        assert!(keys.len() > 50, "{}", keys.len());
+        for keys in keys.chunks(4) {
+            let txn = full.db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(FILLER).unwrap();
+                for key in keys.iter().step_by(2) {
+                    table.remove(key).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        for (i, id) in full.shuffled().into_iter().enumerate() {
+            if let Err(error) = full.remove(&[id]) {
+                panic!("{case:?}: {error}, {} left", full.ids.len());
+            }
+            if i % 6 == 0 {
+                full.check();
+            }
+        }
+    }
+}
+
 /// Once there is space again, what is left of removed vectors disappears.
 #[test]
 fn insert_after_removing() {

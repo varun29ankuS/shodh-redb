@@ -1073,8 +1073,8 @@ impl<T: StorageWrite, N: WriteTable<u64, &'static [u8]>> Editor<'_, T, N> {
     /// to this node that are not kept stay in the other records.
     ///
     /// Returns `None` if the node has to stay, because it connects many others.
-    /// There are fewer such nodes than vectors: each removed node has three links
-    /// of the tree or more, and only a vector can have a single one.
+    /// On the highest level, there are fewer such nodes than vectors: each has three
+    /// links of the tree or more, and only a vector can have a single one.
     fn delete_or_keep(&mut self, level: u8, node: u64) -> crate::Result<Option<Vec<u64>>> {
         let (mut around, kept) = self.around(level, node)?;
         if kept > MAX_SPLICED {

@@ -12,6 +12,7 @@ use shodh_redb::{
     GraphSearchParams, MetadataFilter, MetadataMap, MetadataValue, ReadableDatabase,
     StorageBackend, StorageError, TableDefinition, TableError, WriteTransaction,
 };
+#[cfg(not(target_os = "wasi"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const CAPACITY: u64 = 2 * 1024 * 1024;
@@ -292,6 +293,8 @@ fn clear_and_delete_fail() {
 
 /// The vectors are written while the iterator is read, so the transaction can no
 /// longer be committed.
+// Panics cannot be caught on WASI
+#[cfg(not(target_os = "wasi"))]
 #[test]
 fn iterator_panics() {
     let (db, _) = create();

@@ -12,6 +12,7 @@ use shodh_redb::{
     ReadableDatabase, SearchParams, StorageBackend, StorageError, TableDefinition,
     WriteTransaction,
 };
+#[cfg(not(target_os = "wasi"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const CAPACITY: u64 = 2 * 1024 * 1024;
@@ -271,6 +272,8 @@ fn remove_fails() {
 
 /// The iterator is read before anything changes, so what was done before it can
 /// still be committed.
+// Panics cannot be caught on WASI
+#[cfg(not(target_os = "wasi"))]
 #[test]
 fn iterator_panics() {
     for definition in [PLAIN, RAW] {

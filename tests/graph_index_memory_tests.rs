@@ -16,6 +16,14 @@ use vectors::Clusters;
 const INDEX: GraphIndexDefinition =
     GraphIndexDefinition::new("test", 32, DistanceMetric::EuclideanSq);
 
+fn create_tempfile() -> tempfile::NamedTempFile {
+    if cfg!(target_os = "wasi") {
+        tempfile::NamedTempFile::new_in("/tmp").unwrap()
+    } else {
+        tempfile::NamedTempFile::new().unwrap()
+    }
+}
+
 fn create(file: &tempfile::NamedTempFile, data: &mut Clusters, vectors: u64) -> Database {
     let db = Builder::new()
         .set_cache_size(256 * 1024)
@@ -56,7 +64,7 @@ fn search_memory(db: &Database, queries: &[Vec<f32>], every: u64) -> usize {
 fn search_memory_does_not_depend_on_the_size() {
     let mut data = Clusters::new(1, 32, 10);
     let queries: Vec<_> = (0..30).map(|_| data.next()).collect();
-    let files = [(); 2].map(|()| tempfile::NamedTempFile::new().unwrap());
+    let files = [create_tempfile(), create_tempfile()];
     let small = create(&files[0], &mut data, 500);
     let large = create(&files[1], &mut data, 4000);
     for every in [1, 5, 50] {

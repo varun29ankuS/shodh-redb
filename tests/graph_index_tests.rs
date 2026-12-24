@@ -702,6 +702,8 @@ fn power_cuts() {
     }
 }
 
+// proptest does not compile for WASI
+#[cfg(not(target_os = "wasi"))]
 mod model {
     use super::*;
     use proptest::prelude::*;

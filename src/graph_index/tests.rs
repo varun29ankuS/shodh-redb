@@ -304,7 +304,7 @@ fn a_circle_of_kept_links() {
 /// tables. It can still delete them, and read them after renaming them.
 #[test]
 fn tables_of_older_files_with_the_prefix() {
-    let file = tempfile::NamedTempFile::new().unwrap();
+    let file = crate::create_tempfile();
     let own = [
         "__graph:notes",
         "__graph:own:nodes",

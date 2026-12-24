@@ -3,13 +3,15 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use super::config::{GraphIndexConfig, code_bits};
 use super::index::{choose_level, ids_name, metadata_name, nodes_name, settings_name};
-use super::node::Shape;
+use super::node::{Record, Shape};
 use super::quantize::{Code, ProductTable, Random, Rotation, encode, estimate_cosine, signed_sum};
 use super::search::{
-    Filter, FilteredWalk, Found, Frontier, Nearest, Nodes, Results, Seen, Source, Target, descend,
+    Filter, FilteredWalk, Found, Frontier, Nearest, Nodes, Results, Seen, SeenNodes, Source,
+    Target, Visitor, descend, walk_with,
 };
 use super::{GraphIndexDefinition, GraphSearchParams};
 use crate::backends::InMemoryBackend;
@@ -721,20 +723,22 @@ fn a_limited_frontier() {
     }
 }
 
-/// An endless index, where each node has as many links as possible to new ones.
-struct Endless(Shape);
+/// An endless index, where each node has as many links as possible to new ones, or
+/// to those below a limit. Counts how often it is read.
+struct Endless(Shape, u64, Cell<u16>);
 
 impl Nodes for Endless {
     fn node(&self, key: u64) -> crate::Result<Option<Cow<'_, [u8]>>> {
+        self.2.set(self.2.get() + 1);
         let mut random = Random(key);
         let vector = random_vector(&mut random, self.0.dim);
         let mut record = self.0.new_record(key, 0, &vector);
         for _ in 0..self.0.max_degree {
-            let node = random.next() >> 20;
+            let node = (random.next() >> 20) % self.1;
             let code = Code {
                 factor: 0.01,
                 // Each node seems nearer than all before, so nothing ends early.
-                offset: -1000.0,
+                offset: -1000.0 * f32::from(self.2.get()),
                 signs: (0..self.0.bits / 8)
                     .map(|_| random.next().to_le_bytes()[0])
                     .collect(),
@@ -779,7 +783,7 @@ fn the_memory_of_a_filtered_walk() {
         config.max_degree = max_degree;
         config.num_vectors = 1 << 40;
         config.next_node = 1 << 44;
-        let source = Endless(Shape::new(&config));
+        let source = Endless(Shape::new(&config), u64::MAX, Cell::new(0));
         let predicate = |id| id % 40 == 0;
         let filter = Filter {
             metadata: None,
@@ -798,6 +802,71 @@ fn the_memory_of_a_filtered_walk() {
         let seen = walk.frontier.seen.capacity() * 8 / 7 * 9;
         println!("{} reads, {open} and {seen} bytes", walk.reads);
         assert!((open + seen) * 3 / 2 < limit, "{open} and {seen}");
+    }
+}
+
+struct Visited(Vec<u64>);
+
+impl Visitor for Visited {
+    fn visit(&mut self, node: u64, _: Record<'_>, _: f32) -> crate::Result<()> {
+        self.0.push(node);
+        Ok(())
+    }
+}
+
+/// Walk through an [`Endless`] index with links to nodes below `nodes`. Returns
+/// what was read, and the most memory for nodes that were seen.
+fn walk_endless(max_degree: u16, width: usize, nodes: u64, remembered: usize) -> (Vec<u64>, usize) {
+    let mut config = SMALL.to_config();
+    config.max_degree = max_degree;
+    let source = Endless(Shape::new(&config), nodes, Cell::new(0));
+    let query = vec![0.1; 12];
+    let rotated = Rotation::new(source.0.bits, config.seed).apply(&query);
+    let target = Target::new(query, &rotated, false);
+    let mut seen = SeenNodes::new(remembered);
+    let mut visited = Visited(Vec::new());
+    let start = (&[1u64][..], width);
+    walk_with(
+        &source,
+        source.0,
+        &target,
+        0,
+        start,
+        &mut visited,
+        &mut seen,
+    )
+    .unwrap();
+    assert_eq!(seen.read, visited.0);
+    // While a collection grows, the old one still exists.
+    let bytes = seen.seen.capacity() * 8 / 7 * 9 + seen.read.capacity() * 8;
+    (visited.0, bytes * 3 / 2)
+}
+
+/// Like [`the_memory_of_a_filtered_walk`], for a walk without a filter.
+#[test]
+fn the_memory_of_a_walk() {
+    for (max_degree, width, remembered, limit) in [
+        (36, 96, 4096, 128 * 1024),
+        (36, 96, 16384, 512 * 1024),
+        (256, 4096, 16384, 2 * 1024 * 1024),
+    ] {
+        let (read, bytes) = walk_endless(max_degree, width, u64::MAX, remembered);
+        println!("{} reads, {bytes} bytes", read.len());
+        // The most that a walk can read
+        assert!(read.len() >= 4 * width);
+        assert!(bytes < limit, "{bytes}");
+    }
+}
+
+/// A walk that forgets nodes sees them again, but reads none twice.
+#[test]
+fn a_walk_that_forgets() {
+    for nodes in [50, 1000, 20_000] {
+        for width in [1, 10, 200] {
+            let (read, _) = walk_endless(36, width, nodes, 0);
+            let different: BTreeSet<&u64> = read.iter().collect();
+            assert_eq!(different.len(), read.len());
+        }
     }
 }
 

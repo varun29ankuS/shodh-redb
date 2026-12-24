@@ -180,6 +180,47 @@ pub(super) trait Visitor {
     fn visit(&mut self, node: u64, record: Record<'_>, distance: f32) -> crate::Result<()>;
 }
 
+/// How many nodes a walk remembers at least before it forgets some.
+#[cfg(feature = "std")]
+const MIN_REMEMBERED: usize = 16384;
+#[cfg(not(feature = "std"))]
+const MIN_REMEMBERED: usize = 4096;
+
+/// The nodes that a walk has seen.
+///
+/// Those that it has read must stay, so that it reads none twice, and those that
+/// it may still read. It can forget the others: if it sees one again, it decides
+/// again whether it is near enough.
+pub(super) struct SeenNodes {
+    pub seen: HashSet<u64>,
+    pub read: Vec<u64>,
+    /// See [`MIN_REMEMBERED`]
+    min_remembered: usize,
+}
+
+impl SeenNodes {
+    pub(super) fn new(min_remembered: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            read: Vec::new(),
+            min_remembered,
+        }
+    }
+
+    /// Forget all but `candidates` and what was read, of which `candidates` can
+    /// contain some. Waits until about half can be forgotten, so that the time per
+    /// node stays the same.
+    fn limit(&mut self, candidates: impl ExactSizeIterator<Item = u64>) {
+        let needed = self.read.len() + candidates.len();
+        if self.seen.len() <= self.min_remembered.max(needed.saturating_mul(2)) {
+            return;
+        }
+        self.seen.clear();
+        self.seen.extend(self.read.iter().copied());
+        self.seen.extend(candidates);
+    }
+}
+
 /// Walk through one level of the graph: always read the node with the smallest
 /// estimated distance next, among the `width` best that were seen.
 pub(super) fn walk(
@@ -191,17 +232,38 @@ pub(super) fn walk(
     width: usize,
     visitor: &mut impl Visitor,
 ) -> crate::Result<()> {
+    let mut seen = SeenNodes::new(MIN_REMEMBERED);
+    walk_with(
+        nodes,
+        shape,
+        target,
+        level,
+        (starts, width),
+        visitor,
+        &mut seen,
+    )
+}
+
+/// [`walk`] with nothing in `seen` yet.
+pub(super) fn walk_with(
+    nodes: &impl Nodes,
+    shape: Shape,
+    target: &Target,
+    level: u8,
+    (starts, width): (&[u64], usize),
+    visitor: &mut impl Visitor,
+    seen: &mut SeenNodes,
+) -> crate::Result<()> {
     struct Candidate {
         estimate: f32,
         node: u64,
         read: bool,
     }
 
-    // Each node is seen once, so the walk ends whatever the links are.
-    let mut seen = HashSet::new();
+    // Each node is read once, so the walk ends whatever the links are.
     let mut candidates: Vec<Candidate> = Vec::new();
     for &node in starts {
-        if seen.insert(node) {
+        if seen.seen.insert(node) {
             candidates.push(Candidate {
                 estimate: f32::MIN,
                 node,
@@ -227,6 +289,7 @@ pub(super) fn walk(
         reads_left -= 1;
         candidate.read = true;
         let node = candidate.node;
+        seen.read.push(node);
         position += 1;
         let Some(bytes) = nodes.node(node_key(level, node))? else {
             // A damaged link
@@ -239,7 +302,7 @@ pub(super) fn walk(
         visitor.visit(node, record, distance)?;
 
         for link in record.links() {
-            if !seen.insert(link.node) {
+            if !seen.seen.insert(link.node) {
                 continue;
             }
             let estimate = target.estimate(distance, &link);
@@ -261,6 +324,7 @@ pub(super) fn walk(
             candidates.truncate(width.max(1));
             position = position.min(at);
         }
+        seen.limit(candidates.iter().map(|x| x.node));
     }
     if found_any {
         Ok(())

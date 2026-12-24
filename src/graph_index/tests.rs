@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
@@ -6,8 +7,10 @@ use alloc::vec::Vec;
 use super::config::{GraphIndexConfig, code_bits};
 use super::index::{choose_level, ids_name, metadata_name, nodes_name, settings_name};
 use super::node::Shape;
-use super::quantize::{ProductTable, Random, Rotation, encode, estimate_cosine, signed_sum};
-use super::search::{Filter, FilteredWalk, Found, Nearest, Results, Target, descend};
+use super::quantize::{Code, ProductTable, Random, Rotation, encode, estimate_cosine, signed_sum};
+use super::search::{
+    Filter, FilteredWalk, Found, Frontier, Nearest, Nodes, Results, Seen, Source, Target, descend,
+};
 use super::{GraphIndexDefinition, GraphSearchParams};
 use crate::backends::InMemoryBackend;
 use crate::ivfpq::{MetadataFilter, MetadataMap, MetadataValue};
@@ -505,6 +508,123 @@ fn the_longest_filtered_walk() {
         }
     }
     assert!(complete > 10, "{complete}");
+}
+
+/// Forgetting nodes only leaves out what would not be taken anyway.
+#[test]
+fn a_limited_frontier() {
+    let mut random = Random(8);
+    for limit in [1, 5, 100] {
+        let mut limited = Frontier::new();
+        let mut all = Frontier::new();
+        let mut node = 0;
+        for left in (0..limit).rev() {
+            for _ in 0..below(&mut random, 40) + 1 {
+                node += 1;
+                for frontier in [&mut limited, &mut all] {
+                    frontier.add(Seen {
+                        #[allow(clippy::cast_precision_loss)]
+                        estimate: (node * 7919 % 101) as f32,
+                        is_start: false,
+                        node,
+                        id: 0,
+                    });
+                }
+            }
+            limited.limit(left + 1);
+            assert!(limited.open.len() <= 2 * (left + 1));
+            assert_eq!(limited.take().map(|x| x.node), all.take().map(|x| x.node));
+        }
+        assert!(limited.seen.len() <= 3 * limit);
+        // What was taken stays known, what was forgotten does not.
+        assert!(
+            limited
+                .open
+                .iter()
+                .all(|x| limited.seen.contains(&x.0.node))
+        );
+        assert_eq!(limited.seen.len(), limited.open.len() + limit);
+    }
+}
+
+/// An endless index, where each node has as many links as possible to new ones.
+struct Endless(Shape);
+
+impl Nodes for Endless {
+    fn node(&self, key: u64) -> crate::Result<Option<Cow<'_, [u8]>>> {
+        let mut random = Random(key);
+        let vector = random_vector(&mut random, self.0.dim);
+        let mut record = self.0.new_record(key, 0, &vector);
+        for _ in 0..self.0.max_degree {
+            let node = random.next() >> 20;
+            let code = Code {
+                factor: 0.01,
+                // Each node seems nearer than all before, so nothing ends early.
+                offset: -1000.0,
+                signs: (0..self.0.bits / 8)
+                    .map(|_| random.next().to_le_bytes()[0])
+                    .collect(),
+            };
+            Shape::add_link(&mut record, node, node, false, &code);
+        }
+        Ok(Some(Cow::Owned(record)))
+    }
+}
+
+impl Source for Endless {
+    fn find(&self, id: u64) -> crate::Result<Option<u64>> {
+        Ok(Some(id))
+    }
+    fn metadata(&self, _: u64) -> crate::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn each_id(&self, _: &mut dyn FnMut(u64, u64) -> crate::Result<()>) -> crate::Result<()> {
+        Ok(())
+    }
+    fn each_node(&self, _: &mut dyn FnMut(u64, &[u8]) -> crate::Result<()>) -> crate::Result<()> {
+        Ok(())
+    }
+    fn each_metadata(
+        &self,
+        _: &mut dyn FnMut(u64, &[u8]) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// The memory of a filtered walk follows from its settings, however large the
+/// index is and however many links the nodes have.
+#[test]
+fn the_memory_of_a_filtered_walk() {
+    for (max_degree, ef, max_reads, limit) in [
+        (36, 192, 512, 256 * 1024),
+        (36, 192, 2048, 1024 * 1024),
+        (256, 4096, 8192, 4 * 1024 * 1024),
+    ] {
+        let mut config = SMALL.to_config();
+        config.max_degree = max_degree;
+        config.num_vectors = 1 << 40;
+        config.next_node = 1 << 44;
+        let source = Endless(Shape::new(&config));
+        let predicate = |id| id % 40 == 0;
+        let filter = Filter {
+            metadata: None,
+            predicate: Some(&predicate),
+            allowed: None,
+        };
+        let query = vec![0.1; 12];
+        let rotated = Rotation::new(source.0.bits, config.seed).apply(&query);
+        let target = Target::new(query, &rotated, false);
+        let mut walk = FilteredWalk::new(&source, &config, &target, &filter, (10, ef), max_reads);
+        let mut results = Results::new(10, false);
+        walk.run(0, &[1], &mut results).unwrap();
+        assert_eq!(walk.reads, max_reads);
+        // While a collection grows, the old one still exists.
+        let open = walk.frontier.open.capacity() * size_of::<Seen>();
+        let seen = walk.frontier.seen.capacity() * 8 / 7 * 9;
+        println!("{} reads, {open} and {seen} bytes", walk.reads);
+        assert!((open + seen) * 3 / 2 < limit, "{open} and {seen}");
+    }
 }
 
 /// How many nodes of a level cannot be reached from the others.

@@ -22,9 +22,12 @@ use crate::vector_ops::{
 pub(super) const STARTS: usize = 4;
 
 /// The most nodes a search with a filter reads during the walk through a level,
-/// unless `ef` is larger. Bounds its memory. Beyond it, all matching vectors are
-/// compared.
+/// unless `ef` is larger. Bounds its memory, see [`Frontier`]. Beyond it, all
+/// matching vectors are compared, which needs less.
+#[cfg(feature = "std")]
 const MAX_FILTERED_READS: usize = 2048;
+#[cfg(not(feature = "std"))]
+const MAX_FILTERED_READS: usize = 512;
 
 /// A search with a filter reads all nodes that match, and of the others, which
 /// it only needs to find more, the nearest ones and then one in this many.
@@ -443,12 +446,12 @@ impl Visitor for Results {
 /// A node that a walk has seen as the target of a link. Orders by estimated
 /// distance, and the newest first among equal ones, to get through many equal
 /// vectors.
-struct Seen {
-    estimate: f32,
+pub(super) struct Seen {
+    pub estimate: f32,
     /// Then `id` is not known.
-    is_start: bool,
-    node: u64,
-    id: u64,
+    pub is_start: bool,
+    pub node: u64,
+    pub id: u64,
 }
 
 impl Ord for Seen {
@@ -471,6 +474,48 @@ impl PartialEq for Seen {
 
 impl Eq for Seen {}
 
+/// The nodes that a filtered walk has seen.
+pub(super) struct Frontier {
+    /// Those it may still read
+    pub open: BinaryHeap<Reverse<Seen>>,
+    /// The nodes in `open`, and all that were taken from it
+    pub seen: HashSet<u64>,
+}
+
+impl Frontier {
+    pub(super) fn new() -> Self {
+        Self {
+            open: BinaryHeap::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    pub(super) fn add(&mut self, new: Seen) {
+        if self.seen.insert(new.node) {
+            self.open.push(Reverse(new));
+        }
+    }
+
+    /// Returns the nearest one. It cannot be added again.
+    pub(super) fn take(&mut self) -> Option<Seen> {
+        self.open.pop().map(|Reverse(nearest)| nearest)
+    }
+
+    /// Forget all but the `count` nearest ones. Waits until there are twice as
+    /// many, so that the time per node stays the same.
+    pub(super) fn limit(&mut self, count: usize) {
+        if self.open.len() <= count.saturating_mul(2) {
+            return;
+        }
+        let mut open = core::mem::take(&mut self.open).into_vec();
+        open.select_nth_unstable_by(count, |Reverse(a), Reverse(b)| a.cmp(b));
+        for Reverse(farther) in open.drain(count..) {
+            self.seen.remove(&farther.node);
+        }
+        self.open = open.into();
+    }
+}
+
 /// A walk that looks for vectors that match a filter.
 ///
 /// A link has the id of the vector it leads to, so most of those that do not
@@ -487,7 +532,8 @@ pub(super) struct FilteredWalk<'a, S> {
     max_reads: usize,
     checked: usize,
     matched: usize,
-    reads: usize,
+    pub(super) reads: usize,
+    pub(super) frontier: Frontier,
 }
 
 impl<'a, S: Source> FilteredWalk<'a, S> {
@@ -511,6 +557,7 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
             checked: 0,
             matched: 0,
             reads: 0,
+            frontier: Frontier::new(),
         }
     }
 
@@ -538,24 +585,21 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
         starts: &[u64],
         results: &mut Results,
     ) -> crate::Result<bool> {
-        let mut seen = HashSet::new();
-        let mut open = BinaryHeap::new();
+        self.frontier = Frontier::new();
         for &node in starts {
-            if seen.insert(node) {
-                open.push(Reverse(Seen {
-                    estimate: f32::MIN,
-                    is_start: true,
-                    node,
-                    id: 0,
-                }));
-            }
+            self.frontier.add(Seen {
+                estimate: f32::MIN,
+                is_start: true,
+                node,
+                id: 0,
+            });
         }
         let mut vector = vec![0.0; self.shape.dim];
         let mut found_any = false;
         let mut reads = 0;
         let mut guides = 0;
         let mut skipped = 0;
-        while let Some(Reverse(next)) = open.pop() {
+        while let Some(next) = self.frontier.take() {
             if reads >= self.ef + self.ef / 2
                 && results.nearest.is_full()
                 && (results.nearest.found.peek()).is_some_and(|x| next.estimate >= x.distance)
@@ -609,15 +653,17 @@ impl<'a, S: Source> FilteredWalk<'a, S> {
                 results.insert(found);
             }
             for link in record.links() {
-                if seen.insert(link.node) {
-                    open.push(Reverse(Seen {
-                        estimate: self.target.estimate(found.distance, &link),
-                        is_start: false,
-                        node: link.node,
-                        id: link.id,
-                    }));
-                }
+                self.frontier.add(Seen {
+                    estimate: self.target.estimate(found.distance, &link),
+                    is_start: false,
+                    node: link.node,
+                    id: link.id,
+                });
             }
+            // The walk ends before it takes more than these: at least one in
+            // `guide_stride` is read.
+            let reads_left = self.max_reads - self.reads;
+            (self.frontier).limit((reads_left + 1) * self.target.guide_stride);
         }
         if !found_any {
             return Err(corrupted("the node where searches begin is missing"));

@@ -82,6 +82,8 @@
 
 - **Some inserts take longer**: Small changes of a trained index are collected, and written into their cluster when there are more than a 32nd of its vectors (at least 16, at most 1024). The `insert`, `insert_batch` or `remove` call that reaches this writes the whole cluster, `8 + num_subvectors` bytes for each vector in it. With enough clusters, these stay small.
 
+- **Very large clusters on a full storage of fixed capacity**: Removing vectors writes their cluster again, in one piece, once enough removals are collected or to make room. At most 256 pages (1 MiB) are kept for deleting. A cluster of more than about 512 KiB, which is 9,000 vectors with 48 subvectors, may not fit into them. Removals are then only recorded, which takes a little space instead of freeing it, unless the index also stores the full vectors, whose space is freed. So removing vectors could stop working in the end. This was calculated, not tested. Choose enough clusters that each stays well below this size.
+
 - **Distances for cosine**: Results that are not re-ranked have the negative cosine as their distance, others one minus the cosine. This depends on the index and on `SearchParams::rerank`, not on whether the index is trained.
 
 - **Savepoint reverts training**: Restoring a savepoint taken before training will revert the index to its pre-training state.

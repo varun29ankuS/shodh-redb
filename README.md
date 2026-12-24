@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-shodh-redb = "0.6"
+shodh-redb = "0.7"
 ```
 
 ---
@@ -374,7 +374,7 @@ Value-level compression is built in via two algorithms, off by default and selec
 
 ```toml
 [dependencies]
-shodh-redb = { version = "0.6", features = ["compression_lz4"] }
+shodh-redb = { version = "0.7", features = ["compression_lz4"] }
 # or: features = ["compression_zstd"]
 # or: features = ["compression"]    # both
 ```

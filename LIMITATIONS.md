@@ -44,7 +44,7 @@
 
 ## TTL
 
-- **Lazy eviction**: Expired entries are not removed automatically. Call `purge_expired()` on each TTL table to reclaim space from expired entries. Purge frequency should be proportional to write rate — high-throughput tables may need purging every few seconds, low-write tables every few minutes. The cost of `purge_expired()` is O(expired entries), not O(total entries). File size grows monotonically until expired entries are purged and `compact()` is called.
+- **Lazy eviction**: Expired entries are not returned, but stay in the file until `purge_expired()` is called for their TTL table. It reads the whole table, so its cost depends on all entries, not only on the expired ones: call it more rarely for a large table. The space of purged entries is used again. `compact()` makes the file smaller.
 
 - **`no_std`**: TTL is not available without the `std` feature (requires system clock).
 

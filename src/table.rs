@@ -1096,6 +1096,15 @@ impl<K: Key + 'static, V: Value + 'static> crate::storage_traits::WriteTable<K, 
         })
     }
 
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = ReadableTable::get(self, key)?;
+        read(value.as_ref().map(AccessGuard::value))
+    }
+
     fn st_insert(
         &mut self,
         key: &K::SelfType<'_>,
@@ -1207,6 +1216,15 @@ impl<K: Key + 'static, V: Value + 'static> crate::storage_traits::ReadTable<K, V
                 OwnedKv::new(bytes)
             })
         })
+    }
+
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = self.get(key)?;
+        read(value.as_ref().map(AccessGuard::value))
     }
 
     fn st_range<'a>(

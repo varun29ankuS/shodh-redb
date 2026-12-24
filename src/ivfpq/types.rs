@@ -1,26 +1,27 @@
+use super::config::{
+    FORMAT_V0_LEGACY, FORMAT_V1_BLOBS, STATE_RELEASING, STATE_TRAINED, STATE_UNTRAINED,
+};
 use crate::types::{Key, TypeName, Value};
 use core::cmp::Ordering;
 use core::fmt;
 
 // ---------------------------------------------------------------------------
-// PostingKey -- composite key for the IVF posting list table
+// PostingKey -- composite key for vectors in clusters
 // ---------------------------------------------------------------------------
 
-/// Composite key `(cluster_id, vector_id)` for the IVF posting list.
+/// Composite key `(cluster_id, vector_id)` of the table `recent`.
 ///
 /// Serialized as **big-endian** so that B-tree byte ordering matches the
 /// logical `(cluster_id, vector_id)` ordering. This makes range scans over a
 /// single cluster a contiguous B-tree region.
 ///
 /// Fixed width: 12 bytes (4 + 8).
-#[allow(dead_code)] // Retained for potential migration tooling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PostingKey {
     pub cluster_id: u32,
     pub vector_id: u64,
 }
 
-#[allow(dead_code)]
 impl PostingKey {
     pub const SERIALIZED_SIZE: usize = 12;
 
@@ -159,7 +160,16 @@ impl Key for PostingKey {
 /// [metric:1][store_raw:1][default_nprobe:4][state:1][_pad:3]
 /// [num_vectors:8][_reserved:16]
 /// ```
+///
+/// Versions before 0.7 know the states 0 and 1. They do not search an index in
+/// another state, but would remove vectors from it, and miss those in tables they do
+/// not know. They refuse to open an index for writing only if it is trained and its
+/// format version is 0, so that is stored with all later states.
 pub const INDEX_CONFIG_SIZE: usize = 48;
+
+/// Added to the state of a trained index if the table `recent` may contain changes
+/// of its clusters.
+const WITH_RECENT: u8 = 3;
 
 /// Encode an [`super::config::IndexConfig`] into a fixed-width byte array.
 pub fn encode_index_config(cfg: &super::config::IndexConfig) -> [u8; INDEX_CONFIG_SIZE] {
@@ -171,10 +181,18 @@ pub fn encode_index_config(cfg: &super::config::IndexConfig) -> [u8; INDEX_CONFI
     buf[14] = cfg.metric_byte();
     buf[15] = u8::from(cfg.store_raw_vectors);
     buf[16..20].copy_from_slice(&cfg.default_nprobe.to_le_bytes());
-    buf[20] = cfg.state;
+    buf[20] = match cfg.state {
+        STATE_UNTRAINED => STATE_UNTRAINED,
+        state if cfg.has_recent => state + WITH_RECENT,
+        state => state,
+    };
     // bytes 21..24 padding
     buf[24..32].copy_from_slice(&cfg.num_vectors.to_le_bytes());
-    buf[32] = cfg.format_version;
+    buf[32] = if buf[20] > STATE_TRAINED {
+        FORMAT_V0_LEGACY
+    } else {
+        cfg.format_version
+    };
     // bytes 33..48 reserved
     buf
 }
@@ -238,9 +256,17 @@ pub fn decode_index_config(data: &[u8]) -> super::config::IndexConfig {
     };
     let store_raw_vectors = read_byte(data, 15) != 0;
     let default_nprobe = read_u32_le(data, 16);
-    let state = read_byte(data, 20);
+    let stored_state = read_byte(data, 20);
+    let (state, has_recent) = match stored_state.checked_sub(WITH_RECENT) {
+        Some(state @ STATE_TRAINED..=STATE_RELEASING) => (state, true),
+        _ => (stored_state, false),
+    };
     let num_vectors = read_u64_le(data, 24);
-    let format_version = read_byte(data, 32);
+    let format_version = if stored_state > STATE_TRAINED {
+        FORMAT_V1_BLOBS
+    } else {
+        read_byte(data, 32)
+    };
     // bytes 33..48 reserved
 
     IndexConfig {
@@ -252,6 +278,7 @@ pub fn decode_index_config(data: &[u8]) -> super::config::IndexConfig {
         store_raw_vectors,
         default_nprobe,
         state,
+        has_recent,
         num_vectors,
         format_version,
     }

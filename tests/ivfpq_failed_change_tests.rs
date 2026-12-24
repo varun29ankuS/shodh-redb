@@ -9,8 +9,8 @@ mod common;
 use common::{Disk, Loss};
 use shodh_redb::{
     BackendError, Builder, CommitError, Database, DistanceMetric, IvfPqIndexDefinition,
-    ReadableDatabase, SearchParams, StorageBackend, StorageError, TableDefinition,
-    WriteTransaction,
+    ReadableDatabase, ReadableTableMetadata, SearchParams, StorageBackend, StorageError,
+    TableDefinition, TableHandle, WriteTransaction,
 };
 #[cfg(not(target_os = "wasi"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -106,6 +106,10 @@ fn content(db: &Database, definition: &IvfPqIndexDefinition) -> Content {
 /// Removes everything that is known to the index, which needs the assignments.
 fn remove_all(db: &Database, definition: &IvfPqIndexDefinition, context: &str) {
     let (count, _) = content(db, definition);
+    // Removing a vector from the index needs some space
+    let txn = db.begin_write().unwrap();
+    txn.delete_table(FILLER).unwrap();
+    txn.commit().unwrap();
     let txn = db.begin_write().unwrap();
     let mut index = txn.open_ivfpq_index(definition).unwrap();
     let removed = (0..1000).filter(|id| index.remove(*id).unwrap()).count();
@@ -115,6 +119,16 @@ fn remove_all(db: &Database, definition: &IvfPqIndexDefinition, context: &str) {
     let (count, found) = content(db, definition);
     assert_eq!(count, 0, "{context}");
     assert!(found.iter().all(Vec::is_empty), "{context}");
+}
+
+/// Whether there are changes that are not in the clusters
+fn has_unmerged(db: &Database) -> bool {
+    let txn = db.begin_read().unwrap();
+    let tables: Vec<_> = txn.list_tables().unwrap().collect();
+    tables
+        .into_iter()
+        .find(|table| table.name() == "__ivfpq:vectors:recent")
+        .is_some_and(|table| !txn.open_untyped_table(table).unwrap().is_empty().unwrap())
 }
 
 type Change = fn(&WriteTransaction, &IvfPqIndexDefinition) -> Result<(), StorageError>;
@@ -146,7 +160,12 @@ fn fill(db: &Database, pages: u64) -> u64 {
 /// Makes the change with every amount of free space from too little to enough, and
 /// commits even if it has failed. Returns how often the commit was refused because
 /// of that.
-fn fails_anywhere(definition: &IvfPqIndexDefinition, trained: bool, change: Change) -> usize {
+fn fails_anywhere(
+    definition: &IvfPqIndexDefinition,
+    trained: bool,
+    single: bool,
+    change: Change,
+) -> usize {
     let disk = Disk::new(vec![]);
     let db = open(&disk);
     let txn = db.begin_write().unwrap();
@@ -155,7 +174,7 @@ fn fails_anywhere(definition: &IvfPqIndexDefinition, trained: bool, change: Chan
         if trained {
             index.train(vectors(0..100), 5).unwrap();
         }
-        index.insert_batch(vectors(0..300)).unwrap();
+        index.insert_batch(vectors(0..600)).unwrap();
     }
     txn.commit().unwrap();
     let before = content(&db, definition);
@@ -167,6 +186,8 @@ fn fails_anywhere(definition: &IvfPqIndexDefinition, trained: bool, change: Chan
     change(&txn, definition).unwrap();
     txn.commit().unwrap();
     let after = content(&db, definition);
+    // One vector is not written into its cluster at once, but many are
+    assert_eq!(has_unmerged(&db), trained && single);
     drop(db);
     let mut pages = fill(&open(&Disk::new(image.clone())), u64::MAX);
 
@@ -209,13 +230,13 @@ fn insert_fails() {
     for definition in [PLAIN, RAW] {
         for trained in [false, true] {
             // New, and replaced
-            let poisoned = fails_anywhere(&definition, trained, |txn, definition| {
+            let poisoned = fails_anywhere(&definition, trained, true, |txn, definition| {
                 txn.open_ivfpq_index(definition)
                     .unwrap()
                     .insert(700, &vector(700))
             });
             assert!(poisoned > 0);
-            let poisoned = fails_anywhere(&definition, trained, |txn, definition| {
+            let poisoned = fails_anywhere(&definition, trained, true, |txn, definition| {
                 txn.open_ivfpq_index(definition)
                     .unwrap()
                     .insert(3, &vector(500))
@@ -230,10 +251,10 @@ fn insert_fails() {
 fn insert_batch_fails() {
     for definition in [PLAIN, RAW] {
         for trained in [false, true] {
-            let poisoned = fails_anywhere(&definition, trained, |txn, definition| {
+            let poisoned = fails_anywhere(&definition, trained, false, |txn, definition| {
                 txn.open_ivfpq_index(definition)
                     .unwrap()
-                    .insert_batch((250..350).map(|id| (id, vector(id + 500))))
+                    .insert_batch((550..650).map(|id| (id, vector(id + 500))))
                     .map(|_| ())
             });
             assert!(poisoned > 0);
@@ -245,7 +266,7 @@ fn insert_batch_fails() {
 fn train_fails() {
     for definition in [PLAIN, RAW] {
         for trained in [false, true] {
-            let poisoned = fails_anywhere(&definition, trained, |txn, definition| {
+            let poisoned = fails_anywhere(&definition, trained, false, |txn, definition| {
                 txn.open_ivfpq_index(definition)
                     .unwrap()
                     .train(vectors(400..500), 5)
@@ -259,8 +280,7 @@ fn train_fails() {
 fn remove_fails() {
     for definition in [PLAIN, RAW] {
         for trained in [false, true] {
-            // Deleting has pages of its own, so this may always succeed
-            fails_anywhere(&definition, trained, |txn, definition| {
+            fails_anywhere(&definition, trained, true, |txn, definition| {
                 txn.open_ivfpq_index(definition)
                     .unwrap()
                     .remove(3)

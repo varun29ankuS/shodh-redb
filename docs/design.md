@@ -308,6 +308,57 @@ Allocated pages may be of two types: b-tree branch pages, or b-tree leaf pages. 
 
 `value alignment padding` optional padding so that the value data begins at a multiple of the value type's required alignment
 
+# Vector index (IVF-PQ)
+An index `<name>` consists of tables in the user table tree. Applications cannot open them, since table names that
+begin with `__ivfpq:` are reserved. Integers in values are little-endian.
+
+| Table `__ivfpq:<name>:...` | Key | Value |
+|---|---|---|
+| `meta` | `"config"` | Settings, 48 bytes, see below |
+| | `"model"` | Only in the states 2, 3, 5 and 6: hash of centroids and codebooks, 8 bytes |
+| `centroids` | cluster (u32) | `dim` f32 |
+| `codebooks` | subvector (u32) | 256 codewords of `dim / subvectors` f32 |
+| `clusters` | cluster (u32) | The ids of the vectors in the cluster, sorted, followed by their PQ codes ("blob") |
+| `recent` | cluster (u32), id (u64), both big-endian | PQ codes, or empty |
+| `assignments` | id (u64) | cluster (u32) |
+| `vectors` | id (u64) | `dim` f32 |
+| `vector_meta` | id (u64) | Metadata |
+
+## Recent changes
+A blob is always written as a whole. With 1000 vectors of 48 codes that is 64 KiB, so small changes go into the
+table `recent` instead:
+
+* A vector that comes into a cluster, or is replaced there, gets a row with its codes.
+* A vector that leaves a cluster gets a row with an empty value. This does not depend on whether the blob contains it,
+  which is not looked up.
+
+The row decides: what the blob says about a vector that has a row in the same cluster does not count. So no vector is
+found twice, or in an earlier version. Searches read the blob and the rows side by side, both in the order of the ids,
+and get exactly the results that they would get from a merged blob.
+
+A change of a cluster merges the rows into the blob, and deletes them, if there would be more rows than a 32nd of the
+vectors in the blob (but at least 16 and at most 1024), or if the new blob has at most 2 KiB. A larger batch is
+therefore written directly.
+
+## State and format version
+Byte 20 of the settings is the state:
+
+| State | Meaning |
+|---|---|
+| 0 | Not trained. All vectors are in `vectors` |
+| 1 | Trained. All vectors are in `clusters` |
+| 2 | Being converted. Vectors without a row in `assignments` are only in `vectors` |
+| 3 | Being converted. `vectors` still has rows that are not needed |
+| 4, 5, 6 | Like 1, 2, 3, and `recent` may contain changes of the clusters |
+
+In the states 0 to 3, the content of `recent` means nothing, and the table may be missing. It is emptied before a row is
+written and the state changes to 4, 5 or 6. Only training again leads back from these.
+
+Byte 32 is the format version: 1, and in the states 2 to 6 it is 0. Versions before 0.7 do not know the states from 2
+on. They do not search such an index. But they check only the format version when they open an index for writing, and
+would remove vectors from it incorrectly. They refuse a trained index with format version 0, which was that of an
+earlier format. Files with version 1 in the states 2 and 3 are read as well.
+
 # Commit strategies
 
 All data is checksumed when written, using a non-cryptographic Merkle tree with XXH3_128. This

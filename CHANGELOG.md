@@ -53,8 +53,8 @@
   to keep other writers waiting for at most 20 ms at a time.
   `Database::ivfpq_training_due` says when that is worth it. Trained indexes and
   their files stay as they are. Versions before 0.7 report an index that is not
-  or not completely trained as not trained. Calling `train` there removes its
-  vectors.
+  or not completely trained as not trained. Calling `train` there on one that is
+  not trained removes its vectors. They refuse to change one that is being trained.
 * **Vector searches with a filter no longer return vectors without metadata.** Before,
   these matched every filter. To find them, give them metadata.
 * **A vector index that could not be changed completely is no longer committed.**
@@ -69,6 +69,11 @@
   error.
 * Tables can no longer be renamed to the reserved names that begin with
   `__ivfpq:`. Change data capture would silently leave them out.
+* **Small changes of a trained vector index write much less.** `insert`,
+  `insert_batch` and `remove` wrote every cluster they changed as a whole. Now
+  small changes go into a table first, and into the cluster together. Searches
+  find exactly the same. Versions before 0.7 refuse to use an index that has such
+  changes. Indexes in files of 0.6 work without being converted.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

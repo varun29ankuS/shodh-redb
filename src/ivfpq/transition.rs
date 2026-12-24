@@ -7,7 +7,7 @@
 //!    in one yet (`STATE_CONVERTING`).
 //! 4. Those are assigned and encoded with no write transaction open, and are put
 //!    into the clusters by many small ones. Sorting them by cluster first saves
-//!    writes, because a cluster is always written as a whole. They stay in the
+//!    writes, because a larger change writes the whole cluster. They stay in the
 //!    `vectors` table, so adding a row to `assignments` is what moves a vector
 //!    from one search to the other, in the same transaction as the cluster.
 //! 5. If the index does not store raw vectors, small write transactions empty the
@@ -31,7 +31,6 @@ use crate::{
     StorageError, TableDefinition, TableError, WriteTransaction,
 };
 
-use super::cluster_blob::{ClusterBlobRef, merge_into_blob};
 use super::config::{
     IndexConfig, IvfPqIndexDefinition, STATE_CONVERTING, STATE_RELEASING, STATE_TRAINED,
     STATE_UNTRAINED, TRAINING_POINTS,
@@ -39,9 +38,10 @@ use super::config::{
 use super::exact::{Unassigned, read_vector};
 use super::index::{
     IvfPqIndex, MODEL_KEY, Model, ReadOnlyIvfPqIndex, TrainProgress, assignments_name,
-    clusters_name, decode_model_id, meta_name, subtract_centroid, vectors_name,
+    decode_model_id, meta_name, subtract_centroid, vectors_name,
 };
 use super::kmeans::Xorshift64;
+use super::recent::ClusterChange;
 
 /// Rows read in one read transaction while looking for vectors to move. Bounds
 /// how long the snapshot keeps other transactions from reusing freed space.
@@ -311,47 +311,30 @@ impl<T: StorageWrite> IvfPqIndex<'_, T> {
     /// Put vectors that are not in a cluster into one. Leaves out those that
     /// were moved, replaced or removed since they were planned. Returns how many
     /// were moved.
-    ///
-    /// `entries` are sorted by cluster.
-    #[allow(clippy::cast_possible_truncation)]
     fn assign_planned(&mut self, entries: &[Planned], codes: &[u8]) -> crate::Result<usize> {
-        let dim = self.config.dim as usize;
-        let pq_len = self.config.num_subvectors as u16;
+        let pq_len = self.config.num_subvectors as usize;
         let vn = vectors_name(&self.name);
         let vectors = self.txn.open_storage_table(vectors_table(&vn))?;
         let an = assignments_name(&self.name);
         let mut assignments = self.txn.open_storage_table(assignments_table(&an))?;
-        let cn = clusters_name(&self.name);
-        let cdef = TableDefinition::<u32, &[u8]>::new_internal(&cn);
-        let mut clusters = self.txn.open_storage_table(cdef)?;
 
-        let mut moved = 0;
-        for entries in entries.chunk_by(|a, b| a.cluster == b.cluster) {
-            let cluster = entries[0].cluster;
-            let mut new = Vec::new();
-            for entry in entries {
-                let current = assignments.st_get(&entry.id)?.is_none()
-                    && vectors
-                        .st_get(&entry.id)?
-                        .is_some_and(|bytes| row_hash(bytes.value()) == entry.hash);
-                if current {
-                    assignments.st_insert(&entry.id, &cluster)?;
-                    let codes = &codes[entry.codes..entry.codes + pq_len as usize];
-                    new.push((entry.id, codes.to_vec(), None));
-                }
+        let mut changes = Vec::new();
+        for entry in entries {
+            let current = assignments.st_get(&entry.id)?.is_none()
+                && vectors
+                    .st_get(&entry.id)?
+                    .is_some_and(|bytes| row_hash(bytes.value()) == entry.hash);
+            if current {
+                assignments.st_insert(&entry.id, &entry.cluster)?;
+                changes.push(ClusterChange {
+                    cluster: entry.cluster,
+                    id: entry.id,
+                    codes: Some(codes[entry.codes..entry.codes + pq_len].to_vec()),
+                });
             }
-            if new.is_empty() {
-                continue;
-            }
-            moved += new.len();
-            let existing = clusters.st_get(&cluster)?;
-            let existing_ref = match existing {
-                Some(ref bytes) => Some(ClusterBlobRef::new(bytes.value(), pq_len, dim)?),
-                None => None,
-            };
-            let merged = merge_into_blob(existing_ref.as_ref(), &mut new, pq_len);
-            clusters.st_insert(&cluster, &merged.as_slice())?;
         }
+        let moved = changes.len();
+        self.change_clusters(changes)?;
         Ok(moved)
     }
 

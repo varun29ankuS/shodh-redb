@@ -32,17 +32,11 @@ use alloc::vec::Vec;
 
 const MAGIC: u32 = 0x504F_5354; // "POST" in LE
 const VERSION: u32 = 1;
-const HEADER_SIZE: usize = 16;
+pub(super) const HEADER_SIZE: usize = 16;
 const FLAG_HAS_RAW_VECTORS: u16 = 1;
 
 /// Entry with f32 raw vectors (for encoding from caller data).
 type BlobEntryF32<'a> = (u64, &'a [u8], Option<&'a [f32]>);
-
-/// Entry with pre-serialized raw vector bytes (for merge/remove from existing blobs).
-type BlobEntryBytes<'a> = (u64, &'a [u8], Option<&'a [u8]>);
-
-/// Owned entry for merge input (caller-provided new vectors).
-type OwnedBlobEntry = (u64, Vec<u8>, Option<Vec<u8>>);
 
 // ---------------------------------------------------------------------------
 // Encoding
@@ -103,50 +97,6 @@ pub fn encode_cluster_blob(entries: &[BlobEntryF32<'_>], pq_len: u16) -> Vec<u8>
     }
 
     debug_assert_eq!(buf.len(), total_size);
-    buf
-}
-
-/// Encode a cluster blob where raw vectors are already serialized as bytes.
-///
-/// Used by merge/remove helpers that work with blob-sourced raw data (already LE bytes).
-#[allow(clippy::cast_possible_truncation)]
-fn encode_cluster_blob_raw_bytes(entries: &[BlobEntryBytes<'_>], pq_len: u16) -> Vec<u8> {
-    let n = entries.len();
-    let has_raw = !entries.is_empty() && entries[0].2.is_some();
-    let raw_vec_bytes = if has_raw {
-        entries[0].2.map_or(0, |r| r.len())
-    } else {
-        0
-    };
-
-    let total_size =
-        HEADER_SIZE + n * 8 + n * pq_len as usize + if has_raw { n * raw_vec_bytes } else { 0 };
-
-    let mut buf = Vec::with_capacity(total_size);
-
-    buf.extend_from_slice(&MAGIC.to_le_bytes());
-    buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&(n as u32).to_le_bytes());
-    buf.extend_from_slice(&pq_len.to_le_bytes());
-    let flags: u16 = if has_raw { FLAG_HAS_RAW_VECTORS } else { 0 };
-    buf.extend_from_slice(&flags.to_le_bytes());
-
-    for &(vid, _, _) in entries {
-        buf.extend_from_slice(&vid.to_le_bytes());
-    }
-
-    for &(_, pq, _) in entries {
-        buf.extend_from_slice(pq);
-    }
-
-    if has_raw {
-        for &(_, _, raw_opt) in entries {
-            if let Some(raw) = raw_opt {
-                buf.extend_from_slice(raw);
-            }
-        }
-    }
-
     buf
 }
 
@@ -351,26 +301,39 @@ impl<'a> ClusterBlobRef<'a> {
         Some(unsafe { self.data.get_unchecked(start..end) })
     }
 
-    /// Binary search for a vector ID. Returns the index if found.
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn find_vector(&self, vid: u64) -> Option<u32> {
-        let n = self.count as usize;
-        if n == 0 {
-            return None;
-        }
-        // Binary search over the sorted ID array.
-        let mut lo = 0usize;
-        let mut hi = n;
+    /// The stored IDs of the vectors at positions `start..end`.
+    fn ids_between(&self, start: u32, end: u32) -> &[u8] {
+        let position = |i: u32| self.ids_offset + i as usize * 8;
+        &self.data[position(start)..position(end)]
+    }
+
+    /// The PQ codes of the vectors at positions `start..end`.
+    pub(crate) fn pq_codes_between(&self, start: u32, end: u32) -> &[u8] {
+        let position = |i: u32| self.pq_offset + i as usize * self.pq_len as usize;
+        &self.data[position(start)..position(end)]
+    }
+
+    /// The position of the first vector, not before `start`, whose ID is not less than
+    /// `vid`, or `count` if there is none.
+    #[inline]
+    pub(crate) fn first_from(&self, start: u32, vid: u64) -> u32 {
+        let mut lo = start.min(self.count);
+        let mut hi = self.count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let mid_id = self.vector_id(mid as u32);
-            match mid_id.cmp(&vid) {
-                core::cmp::Ordering::Equal => return Some(mid as u32),
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
+            if self.vector_id(mid) < vid {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        None
+        lo
+    }
+
+    /// Binary search for a vector ID. Returns the index if found.
+    pub fn find_vector(&self, vid: u64) -> Option<u32> {
+        let i = self.first_from(0, vid);
+        (i < self.count && self.vector_id(i) == vid).then_some(i)
     }
 }
 
@@ -386,106 +349,61 @@ impl core::fmt::Debug for ClusterBlobRef<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// Merge helper for insert
+// Changing a blob
 // ---------------------------------------------------------------------------
 
-/// Merge existing blob entries with new entries, producing a new sorted blob.
+/// The blob that results from changes, or `None` if no vector is left.
 ///
-/// `existing` is the current cluster blob (or `None` for a new cluster).
-/// `new_entries` are `(vector_id, pq_codes, optional_raw_vec_bytes)`, not necessarily sorted.
-/// Raw vectors in `new_entries` must be pre-serialized as LE f32 bytes.
-/// Duplicate `vector_ids` in `new_entries` replace existing entries (upsert).
-///
-/// Returns the encoded blob bytes.
-pub fn merge_into_blob(
+/// `existing` is the current blob (or `None` for a new cluster). `changes` are sorted
+/// by vector ID, without duplicates: the new PQ codes of a vector, whether the blob
+/// contains it or not, or `None` to remove it. The result has no raw vectors, which
+/// are in a table of their own.
+#[allow(clippy::cast_possible_truncation)]
+pub fn rewrite_blob(
     existing: Option<&ClusterBlobRef<'_>>,
-    new_entries: &mut [OwnedBlobEntry],
+    changes: &[(u64, Option<&[u8]>)],
     pq_len: u16,
-) -> Vec<u8> {
-    // Sort new entries by vector_id for merge.
-    new_entries.sort_unstable_by_key(|e| e.0);
-
-    // Collect all entries: existing (minus any being replaced) + new.
-    let mut merged: Vec<BlobEntryBytes<'_>> = Vec::new();
-
-    if let Some(blob) = existing {
-        let mut new_idx = 0;
-        for i in 0..blob.count() {
-            let vid = blob.vector_id(i);
-            while new_idx < new_entries.len() && new_entries[new_idx].0 < vid {
-                let e = &new_entries[new_idx];
-                merged.push((e.0, &e.1, e.2.as_deref()));
-                new_idx += 1;
-            }
-            if new_idx < new_entries.len() && new_entries[new_idx].0 == vid {
-                // Replace existing with new.
-                let e = &new_entries[new_idx];
-                merged.push((e.0, &e.1, e.2.as_deref()));
-                new_idx += 1;
-            } else {
-                // Keep existing entry (raw vector stays as bytes).
-                let raw = if blob.has_raw_vectors() {
-                    blob.raw_vector_bytes(i)
-                } else {
-                    None
-                };
-                merged.push((vid, blob.pq_codes(i), raw));
-            }
+) -> Option<Vec<u8>> {
+    let count = existing.map_or(0, ClusterBlobRef::count);
+    let most = count as usize + changes.len();
+    let mut ids: Vec<u8> = Vec::with_capacity(HEADER_SIZE + most * (8 + pq_len as usize));
+    ids.resize(HEADER_SIZE, 0);
+    let mut codes: Vec<u8> = Vec::with_capacity(most * pq_len as usize);
+    let keep = |start: u32, end: u32, codes: &mut Vec<u8>, ids: &mut Vec<u8>| {
+        if let Some(blob) = existing {
+            ids.extend_from_slice(blob.ids_between(start, end));
+            codes.extend_from_slice(blob.pq_codes_between(start, end));
         }
-        for e in &new_entries[new_idx..] {
-            merged.push((e.0, &e.1, e.2.as_deref()));
-        }
-    } else {
-        for e in new_entries.iter() {
-            merged.push((e.0, &e.1, e.2.as_deref()));
-        }
-    }
-
-    encode_cluster_blob_raw_bytes(&merged, pq_len)
-}
-
-/// Outcome of removing one vector from a cluster blob.
-///
-/// "Not found" and "now empty" are separate variants because they demand
-/// opposite actions: the first must leave the stored cluster untouched, the
-/// second must delete it. Folding them together deletes every other vector in
-/// the cluster whenever the id is absent.
-#[derive(Debug, PartialEq, Eq)]
-pub enum BlobRemoval {
-    /// The vector is not in this cluster. The stored blob is already correct.
-    NotFound,
-    /// The vector was the only entry. The cluster no longer has a blob.
-    Emptied,
-    /// The vector was removed. These are the new blob bytes.
-    Rewritten(Vec<u8>),
-}
-
-/// Remove a vector from a cluster blob.
-pub fn remove_from_blob(blob: &ClusterBlobRef<'_>, vector_id: u64, pq_len: u16) -> BlobRemoval {
-    let Some(idx) = blob.find_vector(vector_id) else {
-        return BlobRemoval::NotFound;
     };
-    let n = blob.count();
-    if n == 1 {
-        return BlobRemoval::Emptied;
-    }
 
-    let mut entries: Vec<BlobEntryBytes<'_>> = Vec::with_capacity((n - 1) as usize);
-    for i in 0..n {
-        if i == idx {
-            continue;
+    let mut next = 0;
+    for &(id, new_codes) in changes {
+        let end = existing.map_or(0, |blob| blob.first_from(next, id));
+        keep(next, end, &mut codes, &mut ids);
+        next = end;
+        if existing.is_some_and(|blob| next < count && blob.vector_id(next) == id) {
+            next += 1;
         }
-        let vid = blob.vector_id(i);
-        let pq = blob.pq_codes(i);
-        let raw = if blob.has_raw_vectors() {
-            blob.raw_vector_bytes(i)
-        } else {
-            None
-        };
-        entries.push((vid, pq, raw));
+        if let Some(new_codes) = new_codes {
+            debug_assert_eq!(new_codes.len(), pq_len as usize);
+            ids.extend_from_slice(&id.to_le_bytes());
+            codes.extend_from_slice(new_codes);
+        }
     }
+    keep(next, count, &mut codes, &mut ids);
 
-    BlobRemoval::Rewritten(encode_cluster_blob_raw_bytes(&entries, pq_len))
+    let mut blob = ids;
+    let vectors = (blob.len() - HEADER_SIZE) / 8;
+    if vectors == 0 {
+        return None;
+    }
+    blob[..4].copy_from_slice(&MAGIC.to_le_bytes());
+    blob[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    blob[8..12].copy_from_slice(&(vectors as u32).to_le_bytes());
+    blob[12..14].copy_from_slice(&pq_len.to_le_bytes());
+    // No flags
+    blob.extend_from_slice(&codes);
+    Some(blob)
 }
 
 // ---------------------------------------------------------------------------
@@ -657,12 +575,12 @@ mod tests {
 
     #[test]
     fn merge_into_empty() {
-        let mut new_entries: Vec<(u64, Vec<u8>, Option<Vec<u8>>)> = vec![
-            (30, vec![3, 4], None),
-            (10, vec![1, 2], None),
-            (20, vec![2, 3], None),
+        let new: [(u64, Option<&[u8]>); 3] = [
+            (10, Some(&[1, 2])),
+            (20, Some(&[2, 3])),
+            (30, Some(&[3, 4])),
         ];
-        let blob = merge_into_blob(None, &mut new_entries, 2);
+        let blob = rewrite_blob(None, &new, 2).unwrap();
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
         assert_eq!(view.count(), 3);
         assert_eq!(view.vector_id(0), 10);
@@ -680,9 +598,8 @@ mod tests {
         let existing_blob = encode_cluster_blob(&entries, 2);
         let existing_ref = ClusterBlobRef::new(&existing_blob, 2, 0).unwrap();
 
-        let mut new_entries: Vec<(u64, Vec<u8>, Option<Vec<u8>>)> =
-            vec![(15, vec![9, 9], None), (20, vec![8, 8], None)];
-        let merged_blob = merge_into_blob(Some(&existing_ref), &mut new_entries, 2);
+        let new: [(u64, Option<&[u8]>); 2] = [(15, Some(&[9, 9])), (20, Some(&[8, 8]))];
+        let merged_blob = rewrite_blob(Some(&existing_ref), &new, 2).unwrap();
         let view = ClusterBlobRef::new(&merged_blob, 2, 0).unwrap();
 
         assert_eq!(view.count(), 4);
@@ -704,9 +621,7 @@ mod tests {
         let blob = encode_cluster_blob(&entries, 2);
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
 
-        let BlobRemoval::Rewritten(new_blob) = remove_from_blob(&view, 20, 2) else {
-            panic!("removing one of three vectors must rewrite the blob");
-        };
+        let new_blob = rewrite_blob(Some(&view), &[(20, None)], 2).unwrap();
         let new_view = ClusterBlobRef::new(&new_blob, 2, 0).unwrap();
         assert_eq!(new_view.count(), 2);
         assert_eq!(new_view.vector_id(0), 10);
@@ -718,7 +633,8 @@ mod tests {
         let entries: Vec<BlobEntryF32<'_>> = vec![(10, &[1, 1], None)];
         let blob = encode_cluster_blob(&entries, 2);
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
-        assert_eq!(remove_from_blob(&view, 10, 2), BlobRemoval::Emptied);
+        assert_eq!(rewrite_blob(Some(&view), &[(10, None)], 2), None);
+        assert_eq!(rewrite_blob(None, &[(10, None)], 2), None);
     }
 
     #[test]
@@ -726,6 +642,9 @@ mod tests {
         let entries: Vec<BlobEntryF32<'_>> = vec![(10, &[1, 1], None)];
         let blob = encode_cluster_blob(&entries, 2);
         let view = ClusterBlobRef::new(&blob, 2, 0).unwrap();
-        assert_eq!(remove_from_blob(&view, 999, 2), BlobRemoval::NotFound);
+        assert_eq!(
+            rewrite_blob(Some(&view), &[(999, None)], 2),
+            Some(blob.clone())
+        );
     }
 }

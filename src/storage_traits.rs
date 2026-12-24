@@ -107,6 +107,18 @@ pub trait WriteTable<K: Key + 'static, V: Value + 'static> {
     /// Returns `Ok(Some(guard))` if found, `Ok(None)` if not found.
     fn st_get(&self, key: &K::SelfType<'_>) -> crate::Result<Option<OwnedKv<V>>>;
 
+    /// Pass the value for a key, or `None`, to a function.
+    ///
+    /// Implement this if it is possible without copying the value.
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = self.st_get(key)?;
+        read(value.as_ref().map(OwnedKv::value))
+    }
+
     /// Insert a key-value pair. Returns the previous value if the key existed.
     fn st_insert(
         &mut self,
@@ -145,6 +157,18 @@ pub trait ReadTable<K: Key + 'static, V: Value + 'static> {
 
     /// Read the value for a key.
     fn st_get(&self, key: &K::SelfType<'_>) -> crate::Result<Option<OwnedKv<V>>>;
+
+    /// Pass the value for a key, or `None`, to a function.
+    ///
+    /// Implement this if it is possible without copying the value.
+    fn st_with<R>(
+        &self,
+        key: &K::SelfType<'_>,
+        read: impl FnOnce(Option<V::SelfType<'_>>) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        let value = self.st_get(key)?;
+        read(value.as_ref().map(OwnedKv::value))
+    }
 
     /// Range scan.
     fn st_range<'a>(

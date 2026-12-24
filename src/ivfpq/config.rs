@@ -51,6 +51,9 @@ pub struct IndexConfig {
     pub default_nprobe: u32,
     /// 0 = never trained, 1 = trained, 2 and 3 = being converted.
     pub(crate) state: u8,
+    /// Whether the table `recent` may contain changes of the clusters. If not, its
+    /// content means nothing.
+    pub(crate) has_recent: bool,
     /// Total number of vectors currently in the index.
     pub num_vectors: u64,
     /// Storage format version. 0 = legacy per-entry posting lists,
@@ -147,6 +150,7 @@ impl fmt::Debug for IndexConfig {
             .field("store_raw", &self.store_raw_vectors)
             .field("nprobe", &self.default_nprobe)
             .field("state", &self.state)
+            .field("has_recent", &self.has_recent)
             .field("num_vectors", &self.num_vectors)
             .field("format_version", &self.format_version)
             .finish()
@@ -408,6 +412,7 @@ impl IvfPqIndexDefinition {
             store_raw_vectors: self.store_raw_vectors,
             default_nprobe: self.default_nprobe,
             state: STATE_UNTRAINED,
+            has_recent: false,
             num_vectors: 0,
             format_version: FORMAT_V1_BLOBS,
         }

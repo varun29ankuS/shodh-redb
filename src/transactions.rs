@@ -5521,6 +5521,14 @@ impl crate::storage_traits::StorageWrite for WriteTransaction {
         self.mem.space_for_removal(len)
     }
 
+    fn values_without_reserve(&self, len: usize) -> Result<Option<usize>> {
+        let pages = (len.div_ceil(self.mem.get_page_size()).max(1)).next_power_of_two();
+        Ok(self
+            .mem
+            .unreserved_pages()?
+            .map(|free| usize::try_from(free).unwrap_or(usize::MAX) / pages))
+    }
+
     fn poison(&self) {
         WriteTransaction::poison(self);
     }

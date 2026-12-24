@@ -64,6 +64,8 @@
 
 - **Reproducible only on the same kind of processor**: The same seed and the same operations give the same graph, but the distances can differ in the last bits with other SIMD instructions.
 
+- **Removing on a full storage of fixed capacity**: Vectors can still be removed, and `clear()` works, but with little space left, a removed vector that connects three or more others keeps its space until enough of them are removed too, or until a later insert or removal near it has space for deleting it. So removing a few vectors may free nothing. Searches do not return such vectors, but still read them. How many vectors one transaction can remove depends on the pages that are kept for deleting: in tests with storages of 128 and 256 pages, 2 and 4 of them. If it fails, nothing is changed, and the next one can remove fewer. On a storage of only 512 KiB, a vector of 3072 dimensions could not be removed, but one of 2048 could, and on 1 MiB also one of 3072.
+
 - **Damage**: If a record is damaged, operations that need it fail. `verify()` checks an index, also that every vector can be reached, and `clear()` empties it to be filled again. If the settings are damaged, delete it with `delete_graph_index()`.
 
 - **Failed changes**: If an insert or removal cannot be written completely, for example because the storage is full, or if the iterator given to `insert_batch` or `remove_batch` panics, the transaction can no longer be committed. Use a transaction of its own if other changes must not be lost.

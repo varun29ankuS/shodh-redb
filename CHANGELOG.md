@@ -79,6 +79,10 @@
   may now use some of the pages that are kept for deleting. `StorageWrite` and
   `WriteTable` have new methods for this, with default implementations:
   `space_for_removal` and `st_insert_for_removal`.
+* This also works for a graph index. If there is too little space for connecting
+  everything around a removed vector anew, only what is necessary is changed.
+  `StorageWrite::values_without_reserve`, with a default implementation, tells
+  the index when.
 * **Several handles for one vector index** in a transaction see each other's
   changes. Before, a handle that was opened before another one trained the index
   used the old centroids: it stored wrong codes, and the index lost vectors. The

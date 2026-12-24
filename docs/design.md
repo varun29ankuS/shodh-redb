@@ -613,7 +613,8 @@ of the index. All numbers are little-endian.
 The record of a node:
 * 8 bytes: id of the vector
 * 1 byte: highest level of the node. It has a record on each level up to this one
-* 7 bytes: zero
+* 1 byte: 1 if the vector was removed, and the node only stays for its links
+* 6 bytes: zero
 * 4 bytes per dimension: the vector, `f32`. Normalized for the cosine distance
 * repeating for each link:
 * * 6 bytes: node number. The highest bit is 1 if the link is kept
@@ -629,10 +630,12 @@ distance of a query `q` from `b`, without reading `b`: `|q - a|^2 + offset - 2 *
 Changing it, or how the seed is used, needs a new layout version.
 
 **Invariants**, which `verify` checks:
-* A link from `a` to `b` exists if and only if one from `b` to `a` does. Removing a node therefore finds all links
-  to it.
+* A link from `a` to `b` exists if and only if one from `b` to `a` does, or `b` was deleted while there was little
+  space. Such a link is not kept. It leads nowhere, because node numbers are not used again.
 * On both sides, it is either kept or not. The kept links of a level are a tree of all its nodes, so there is a way
   between any two of them.
+* A node that is marked as removed belongs to no vector. On the highest level that it still has, it has at least three
+  kept links.
 * All node numbers are below the next one in the settings.
 
 A new vector for an existing id gets a new node with the next number, so no code is ever outdated. Only after `clear()`,
@@ -644,6 +647,18 @@ as a whole. So one link of each new node is kept, which makes a tree. Only links
 If a node is removed, the parts of the tree around it are connected again: by links that exist already, or else by the
 shortest new ones, for which a full node gives up a link that is not kept. If all links of a node are kept already,
 another node of its part has room: following kept links without turning back ends at a node with only one.
+
+**Removing on a full storage.** Removing a node changes the records of all nodes around it, up to 40 by default, and
+each can be on another page. A full storage of fixed capacity keeps fewer pages than that for deleting. If they do not
+fit without this reserve, a removal changes as little as possible, and makes no record longer:
+* The node is marked as removed. Searches still go through it, but do not return it.
+* If it has one kept link, it is deleted. If it has two, it is deleted, and the nodes they lead to get a kept link to
+  each other instead. This changes few records. Links to it that are not kept stay.
+* If it has more, it stays. Each further removal looks at the removed nodes around the deleted ones again. In a tree
+  whose inner nodes have three links or more, more than half of the nodes are ends. So on each level there are always
+  fewer nodes left over than vectors, and none without vectors.
+
+An insert or a removal that finds a removed node next to it deletes it completely if there is enough space again.
 
 **Filters.** A link has the id of the vector it leads to, so a search with a filter reads all vectors near the query
 that match, but of the others only the nearest ones and then one in four (one in two for the dot product), to see where to go on. It compares all that

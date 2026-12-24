@@ -255,6 +255,17 @@ pub trait StorageWrite {
         Ok(SpaceForRemoval::Plenty)
     }
 
+    /// How many values of `len` bytes can be stored, each on pages of its own, without
+    /// using the space that is kept for deleting. `None` if the storage can grow.
+    ///
+    /// For removals that can do with fewer changes, at the expense of later searches.
+    ///
+    /// Implement this if the backend keeps space for deleting.
+    fn values_without_reserve(&self, len: usize) -> crate::Result<Option<usize>> {
+        let _ = len;
+        Ok(None)
+    }
+
     /// Make it impossible to commit this transaction.
     ///
     /// Called when a change of several tables has failed half way, so that they

@@ -6,7 +6,7 @@
 [![CI](https://github.com/varun29ankuS/shodh-redb/actions/workflows/ci.yml/badge.svg)](https://github.com/varun29ankuS/shodh-redb/actions)
 [![no_std](https://img.shields.io/badge/no__std-compatible-green)](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute)
 
-**Embedded multi-modal database engine for edge AI, from microcontrollers to servers.** Key-value, vector search (IVF-PQ), blob storage, TTL, merge operators, CDC, composite queries -- all in one ACID-transactional file, or directly on raw flash without an operating system.
+**Embedded multi-modal database engine for edge AI, from microcontrollers to servers.** Key-value, vector search (graph and IVF-PQ indexes), blob storage, TTL, merge operators, CDC, composite queries -- all in one ACID-transactional file, or directly on raw flash without an operating system.
 
 95% recall@1 at 1,000+ QPS on SIFT1M. 1.6--3x faster writes than LMDB, 2.9x faster random reads than RocksDB. Single-threaded. 8 GB RAM. No GPU.
 
@@ -15,7 +15,7 @@
 | | shodh-redb | SQLite + sqlite-vec | LMDB | RocksDB | Qdrant |
 |---|:---:|:---:|:---:|:---:|:---:|
 | KV transactions | ACID | ACID | ACID | ACID (`TransactionDB`) | -- |
-| Vector search | IVF-PQ | flat scan; ANN in alpha | -- | -- | HNSW |
+| Vector search | graph, IVF-PQ | flat scan; ANN in alpha | -- | -- | HNSW |
 | Blob storage | built-in | BLOB columns | -- | BlobDB | -- |
 | TTL / expiration | per-key | manual | -- | TTL CF | -- |
 | CDC | built-in | triggers | -- | -- | -- |
@@ -46,7 +46,7 @@ shodh-redb occupies a specific niche: **embedded Rust applications that need KV 
 **Choose something else when:**
 - **You need RocksDB's write-optimized LSM**: shodh-redb is a B-tree. For sustained 100K+ writes/sec at multi-terabyte scale, RocksDB's LSM architecture wins by design.
 - **You need multiple writer processes** or shared-database concurrency. shodh-redb is single-process, single-writer (`try_lock` enforced). Use a server database (Postgres, Qdrant, MongoDB) instead.
-- **You need state-of-the-art ANN recall**. IVF-PQ is a solid baseline; for graph indexes (HNSW, DiskANN) at the recall/latency frontier, use Qdrant, Milvus, or FAISS directly.
+- **You need the highest vector search throughput on a server**, or an index that several threads build. The indexes here are made for one device with little memory.
 - **You need a query language** (SQL, Cypher). shodh-redb is a programmatic API.
 - **You require Jepsen-grade crash-safety evidence**. The B-tree engine inherits redb's COW + checksum design, but no formal linearizability tests have been published.
 
@@ -58,7 +58,7 @@ The published benchmark numbers (1.6–3× writes vs LMDB, 2.9× random reads vs
 
 Key-value data, vectors and blobs share one B-tree engine, so a single transaction covers all of them, and the same code runs on a server and on a microcontroller:
 
-- **Vector search** -- IVF-PQ with integer ADC, SIMD distance, and ACID-transactional index updates
+- **Vector search** -- a graph index that needs no training, and IVF-PQ with integer ADC, SIMD distance, and ACID-transactional index updates
 - **Blob storage** -- optional content-addressed dedup, chunked writes, causal lineage graph
 - **TTL tables** -- per-key expiration for sessions, caches, and ephemeral agent state
 - **CDC** -- row-level change capture for replication and reactive pipelines
@@ -116,7 +116,7 @@ assert_eq!(table.get("task_count")?.unwrap().value(), 42);
 
 ## Vector search
 
-Native IVF-PQ index with integer ADC, residual encoding, and per-vector metadata filtering.
+Two indexes, both with per-vector metadata filtering: a graph index, and IVF-PQ with integer ADC and residual encoding.
 
 ```rust
 use shodh_redb::{FixedVec, DistanceMetric, nearest_k, TableDefinition};
@@ -137,7 +137,7 @@ Three quantization levels:
 | `ScalarQuantized<N>` | ~4x (u8) | Approximate L2 |
 | `BinaryQuantized<N>` | 32x (1-bit) | Hamming |
 
-For anything that grows, use the **vector index**. It works from the first vector and searches exactly while it is small. When it has grown, `train_ivfpq_index` changes it to IVF-PQ -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors -- while others keep reading and writing.
+For anything that grows, use the **IVF-PQ index**. It works from the first vector and searches exactly while it is small. When it has grown, `train_ivfpq_index` changes it to IVF-PQ -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors -- while others keep reading and writing.
 
 ```rust
 use shodh_redb::{DistanceMetric, IvfPqIndexDefinition, IvfPqTrainingOptions, SearchParams};
@@ -164,6 +164,32 @@ let rtxn = db.begin_read()?;
 let index = rtxn.open_ivfpq_index(&INDEX)?;
 let nearest = index.search(&rtxn, &query, &SearchParams::top_k(10))?;
 ```
+
+The **graph index** never needs training, and at the usual recall it reads less per search than IVF-PQ. But it writes 2 to 6 times as much per insert and takes twice the space. Choose it for collections that are searched much more often than they change, and IVF-PQ for devices that record all the time:
+
+```rust
+use shodh_redb::{DistanceMetric, GraphIndexDefinition, GraphSearchParams};
+
+const INDEX: GraphIndexDefinition =
+    GraphIndexDefinition::new("embeddings", 384, DistanceMetric::Cosine);
+
+let wtxn = db.begin_write()?;
+{
+    let mut index = wtxn.open_graph_index(&INDEX)?;
+    index.insert(1, &embedding)?;
+    index.insert_batch(many)?; // (id, vector) pairs; writes much less than single inserts
+    index.remove(1)?;
+}
+wtxn.commit()?;
+
+let rtxn = db.begin_read()?;
+let index = rtxn.open_graph_index(&INDEX)?;
+let results = index.search(&rtxn, &query, &GraphSearchParams::top_k(10))?;
+// Only some vectors: by metadata, by a list of ids, or by a predicate
+let results = index.search_ids(&rtxn, &query, &GraphSearchParams::top_k(10), &allowed)?;
+```
+
+If fewer than `k` vectors match, or only few of many, it compares all that match, so `k` results come back whenever that many match. [BENCHMARKS.md](BENCHMARKS.md#graph-index) compares both indexes.
 
 ### Blob store
 
@@ -390,8 +416,8 @@ Compression operates at the value level: each value is compressed *before* enter
         +-----+------+ +----+-----+ +------+------+
         | Key-Value  | | Blob     | | Vector      |
         | Tables     | | Store    | | Index       |
-        | TTL, Merge | | CDC,     | | IVF-PQ,     |
-        | Multimap   | | dedup,   | | int ADC,    |
+        | TTL, Merge | | CDC,     | | graph,      |
+        | Multimap   | | dedup,   | | IVF-PQ,     |
         |            | | causal   | | SIMD        |
         +-----+------+ +----+-----+ +------+------+
               |              |              |

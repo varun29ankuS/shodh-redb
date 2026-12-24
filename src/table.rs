@@ -202,7 +202,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     where
         KR: Borrow<K::SelfType<'a>> + 'a,
     {
-        if self.transaction.cdc_log.is_some() {
+        if self.transaction.captures(&self.name) {
             // Route through extract_from_if so CDC events are recorded for each removal
             for result in self.extract_from_if(range, move |k, v| !predicate(k, v))? {
                 result?;
@@ -271,7 +271,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let result = self.tree.insert(key.borrow(), value.borrow());
         guard.disarm();
         let result = result?;
-        if self.transaction.cdc_log.is_some() {
+        if self.transaction.captures(&self.name) {
             let old_value = result
                 .as_ref()
                 .map(|g| V::as_bytes(&g.value()).as_ref().to_vec());
@@ -301,7 +301,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let result = self.tree.remove(key.borrow());
         guard.disarm();
         let result = result?;
-        if self.transaction.cdc_log.is_some() && result.is_some() {
+        if result.is_some() && self.transaction.captures(&self.name) {
             let old_value = result
                 .as_ref()
                 .map(|g| V::as_bytes(&g.value()).as_ref().to_vec());
@@ -459,13 +459,17 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for Table<'_, K, 
 
 impl<K: Key, V: Value> Sealed for Table<'_, K, V> {}
 
-/// Makes it impossible to commit the transaction, unless `disarm` is called. It is
-/// held while a tree is modified: that calls code of the key and value types, and
-/// if it panics, the tree may be half modified.
-pub(crate) struct PanicGuard<'a>(&'a WriteTransaction);
+/// Makes it impossible to commit the transaction, unless `disarm` is called.
+///
+/// It is held while a tree is modified: that calls code of the key and value types,
+/// and if it panics, the tree may be half modified. It is also held while several
+/// tables that belong together are modified, since each of the changes can fail.
+/// Create it before the first change, and after everything that may fail without
+/// harm, such as checking arguments and calling an iterator of the application.
+pub(crate) struct PanicGuard<'a, T: StorageWrite>(&'a T);
 
-impl<'a> PanicGuard<'a> {
-    pub(crate) fn new(transaction: &'a WriteTransaction) -> Self {
+impl<'a, T: StorageWrite> PanicGuard<'a, T> {
+    pub(crate) fn new(transaction: &'a T) -> Self {
         Self(transaction)
     }
 
@@ -474,7 +478,7 @@ impl<'a> PanicGuard<'a> {
     }
 }
 
-impl Drop for PanicGuard<'_> {
+impl<T: StorageWrite> Drop for PanicGuard<'_, T> {
     fn drop(&mut self) {
         self.0.poison();
     }
@@ -884,7 +888,7 @@ impl<
         transaction: &'a WriteTransaction,
         table_name: &str,
     ) -> Self {
-        if transaction.cdc_log.is_some() {
+        if transaction.captures(table_name) {
             Self::with_cdc(inner, transaction, table_name.to_string())
         } else {
             Self::new(inner, Some(transaction))
@@ -1053,7 +1057,7 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, K, 
 // storage_traits::WriteTable implementation for legacy Table
 // ---------------------------------------------------------------------------
 
-use crate::storage_traits::OwnedKv;
+use crate::storage_traits::{OwnedKv, StorageWrite};
 
 /// Iterator adapter that converts `(AccessGuard<K>, AccessGuard<V>)` pairs
 /// into `(OwnedKv<K>, OwnedKv<V>)` pairs for the storage trait interface.

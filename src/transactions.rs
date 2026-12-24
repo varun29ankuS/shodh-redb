@@ -1076,6 +1076,24 @@ pub struct WriteTransaction {
     db_metrics: Arc<crate::observer::DbMetrics>,
 }
 
+/// Prefixes of the names of tables that belong to vector indexes.
+const GRAPH_INDEX_PREFIX: &str = "__graph:";
+const IVFPQ_INDEX_PREFIX: &str = "__ivfpq:";
+
+fn is_index_table(name: &str) -> bool {
+    name.starts_with(GRAPH_INDEX_PREFIX) || name.starts_with(IVFPQ_INDEX_PREFIX)
+}
+
+/// Change data capture would leave out a table with such a name.
+fn check_not_reserved(name: &str) -> Result<(), TableError> {
+    if is_index_table(name) {
+        return Err(TableError::Storage(StorageError::invalid_index_config(
+            alloc::format!("the name '{name}' is reserved for the tables of vector indexes"),
+        )));
+    }
+    Ok(())
+}
+
 impl WriteTransaction {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -1799,6 +1817,21 @@ impl WriteTransaction {
         .map_err(TableError::Storage)
     }
 
+    /// Open or create a graph vector index for writing.
+    #[track_caller]
+    pub fn open_graph_index(
+        &self,
+        definition: &crate::graph_index::GraphIndexDefinition,
+    ) -> Result<crate::graph_index::GraphIndex<'_, Self>, TableError> {
+        crate::graph_index::GraphIndex::open(
+            self,
+            definition,
+            #[cfg(feature = "metrics")]
+            Arc::clone(&self.db_metrics),
+        )
+        .map_err(TableError::Storage)
+    }
+
     /// Open the given table
     ///
     /// The table will be created if it does not exist
@@ -1808,6 +1841,43 @@ impl WriteTransaction {
         definition: MultimapTableDefinition<K, V>,
     ) -> Result<MultimapTable<'txn, K, V>, TableError> {
         self.tables.lock().open_multimap_table(self, definition)
+    }
+
+    /// Delete a graph vector index with all vectors and metadata.
+    ///
+    /// Returns a bool indicating whether the index existed. Also works if the index is damaged.
+    pub fn delete_graph_index(&self, name: &str) -> Result<bool, TableError> {
+        let mut tables = self.tables.lock();
+        let mut existed = false;
+        for table in crate::graph_index::table_names(name) {
+            // Without some of its tables, the rest of the index is damaged.
+            existed |= (tables.delete_table(self, &table)).inspect_err(|_| {
+                if existed {
+                    self.poison();
+                }
+            })?;
+        }
+        Ok(existed)
+    }
+
+    /// A graph index without one of its tables would be damaged.
+    fn check_not_in_graph_index(&self, name: &str) -> Result<(), TableError> {
+        if name.starts_with(GRAPH_INDEX_PREFIX) && crate::graph_index::has_table(self, name)? {
+            return Err(TableError::Storage(StorageError::invalid_index_config(
+                alloc::format!(
+                    "the table '{name}' is part of a graph index, see delete_graph_index()"
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the changes of a table are recorded.
+    ///
+    /// The tables of vector indexes are left out. Their content cannot be applied to another
+    /// database, and one insert changes many of their records.
+    pub(crate) fn captures(&self, table: &str) -> bool {
+        self.cdc_log.is_some() && !is_index_table(table)
     }
 
     pub(crate) fn close_table<K: Key + 'static, V: Value + 'static>(
@@ -1828,6 +1898,8 @@ impl WriteTransaction {
         let name = definition.name().to_string();
         // Drop the definition so that callers can pass in a `Table` to rename, without getting a TableAlreadyOpen error
         drop(definition);
+        self.check_not_in_graph_index(&name)?;
+        check_not_reserved(new_name.name())?;
         self.tables
             .lock()
             .rename_table(self, &name, new_name.name())
@@ -1842,6 +1914,7 @@ impl WriteTransaction {
         let name = definition.name().to_string();
         // Drop the definition so that callers can pass in a `MultimapTable` to rename, without getting a TableAlreadyOpen error
         drop(definition);
+        check_not_reserved(new_name.name())?;
         self.tables
             .lock()
             .rename_multimap_table(self, &name, new_name.name())
@@ -1854,6 +1927,7 @@ impl WriteTransaction {
         let name = definition.name().to_string();
         // Drop the definition so that callers can pass in a `Table` or `MultimapTable` to delete, without getting a TableAlreadyOpen error
         drop(definition);
+        self.check_not_in_graph_index(&name)?;
         self.tables.lock().delete_table(self, &name)
     }
 
@@ -4433,6 +4507,25 @@ impl ReadTransaction {
         .map_err(TableError::Storage)
     }
 
+    /// Open a graph vector index for reading.
+    ///
+    /// Returns [`TableError::TableDoesNotExist`] if the index does not exist.
+    pub fn open_graph_index(
+        &self,
+        definition: &crate::graph_index::GraphIndexDefinition,
+    ) -> Result<crate::graph_index::ReadOnlyGraphIndex, TableError> {
+        crate::graph_index::ReadOnlyGraphIndex::open(
+            self,
+            definition,
+            #[cfg(feature = "metrics")]
+            Arc::clone(&self.db_metrics),
+        )
+        .map_err(|error| match error {
+            StorageError::TableDoesNotExist(name) => TableError::TableDoesNotExist(name),
+            error => TableError::Storage(error),
+        })
+    }
+
     /// Open the given table without a type
     pub fn open_untyped_table(
         &self,
@@ -5414,6 +5507,19 @@ impl crate::storage_traits::StorageWrite for WriteTransaction {
         self.open_table(definition)
             .map_err(|e| e.into_storage_error_or_internal("open_storage_table"))
     }
+
+    fn storage_table_exists(&self, name: &str) -> Result<bool> {
+        let tables = self.tables.lock();
+        match (tables.table_tree).get_table_untyped(name, TableType::Normal) {
+            Ok(table) => Ok(table.is_some()),
+            Err(TableError::TableIsMultimap(_)) => Ok(false),
+            Err(error) => Err(error.into_storage_error_or_internal("storage_table_exists")),
+        }
+    }
+
+    fn poison(&self) {
+        WriteTransaction::poison(self);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5430,8 +5536,10 @@ impl crate::storage_traits::StorageRead for ReadTransaction {
         &self,
         definition: TableDefinition<K, V>,
     ) -> Result<Self::Table<'_, K, V>> {
-        self.open_table(definition)
-            .map_err(|e| e.into_storage_error_or_internal("open_storage_table"))
+        self.open_table(definition).map_err(|e| match e {
+            TableError::TableDoesNotExist(name) => StorageError::TableDoesNotExist(name),
+            e => e.into_storage_error_or_internal("open_storage_table"),
+        })
     }
 }
 

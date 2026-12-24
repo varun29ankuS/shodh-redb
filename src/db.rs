@@ -234,12 +234,16 @@ impl<'a, K: Key + 'static, V: Value + 'static> TableDefinition<'a, K, V> {
     ///
     /// ## Invariant
     ///
-    /// `name` must not be empty and must not use the reserved `__ivfpq:` prefix.
+    /// `name` must not be empty and must not use the reserved prefixes `__ivfpq:` and `__graph:`.
     pub const fn new(name: &'a str) -> Self {
         assert!(!name.is_empty());
         assert!(
             !const_starts_with(name.as_bytes(), b"__ivfpq:"),
             "table names starting with \"__ivfpq:\" are reserved for internal use"
+        );
+        assert!(
+            !const_starts_with(name.as_bytes(), b"__graph:"),
+            "table names starting with \"__graph:\" are reserved for internal use"
         );
         Self {
             name,
@@ -308,6 +312,10 @@ impl<'a, K: Key + 'static, V: Key + 'static> MultimapTableDefinition<'a, K, V> {
         assert!(
             !const_starts_with(name.as_bytes(), b"__ivfpq:"),
             "table names starting with \"__ivfpq:\" are reserved for internal use"
+        );
+        assert!(
+            !const_starts_with(name.as_bytes(), b"__graph:"),
+            "table names starting with \"__graph:\" are reserved for internal use"
         );
         Self {
             name,

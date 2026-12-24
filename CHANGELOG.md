@@ -16,6 +16,20 @@
   verify them. Files of the earlier format cannot be read. `export_incremental`,
   `import_incremental`, `apply_incremental_backup`, `IncrementalSnapshot` and
   `IncrementalImportReport` were removed.
+* **Graph vector index** (`open_graph_index`), a second kind of vector index. It
+  needs no training, and vectors can be inserted, replaced and removed at any
+  time. Searches can be limited by metadata, a list of ids, a predicate, or a
+  maximum distance, and return `k` results if so many vectors match. A vector
+  without metadata does not match a filter. `delete_graph_index` deletes an
+  index. Table names that begin with `__graph:` are now reserved, and the
+  tables of an index cannot be deleted or renamed one by one. If an application
+  has such a table of its own in an older file, it can still delete it, or rename
+  it to open it again: `list_tables` returns the handle for that. If a change of
+  the index cannot be written completely, for lack of space for example, the
+  transaction can no longer be committed.
+* Change data capture leaves out the internal tables of vector indexes, also of
+  IVF-PQ. They could not be used anywhere else, and one insert changes many of
+  their records, which were all held in memory until the commit.
 * **Blobs written by 0.4 are readable again.** 0.5.0 changed where blobs are
   stored without converting existing ones: 0.5 and 0.6 report them as corrupted,
   and may replace them, because they number new blobs from zero. Opening a
@@ -43,6 +57,18 @@
   vectors.
 * **Vector searches with a filter no longer return vectors without metadata.** Before,
   these matched every filter. To find them, give them metadata.
+* **A vector index that could not be changed completely is no longer committed.**
+  When `insert`, `insert_batch`, `remove` or `train` fails half way, for example
+  because the storage is full, `commit` now returns `TransactionPoisoned`. Before,
+  the application could commit an index whose tables did not match: vectors that
+  were counted but not found, or found but impossible to remove. The trait
+  `StorageWrite` has two new methods for this and the graph index, `poison` and
+  `storage_table_exists`.
+* A vector index that does not exist is reported as
+  `StorageError::TableDoesNotExist`, which is new, and no longer as an internal
+  error.
+* Tables can no longer be renamed to the reserved names that begin with
+  `__ivfpq:`. Change data capture would silently leave them out.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

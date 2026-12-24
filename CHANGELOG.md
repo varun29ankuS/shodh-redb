@@ -74,6 +74,8 @@
   small changes go into a table first, and into the cluster together. Searches
   find exactly the same. Versions before 0.7 refuse to use an index that has such
   changes. Indexes in files of 0.6 work without being converted.
+* `Database::salvage` no longer panics when the file has a vector index. The tables
+  of the index are kept as raw bytes, like all tables that it recovers.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

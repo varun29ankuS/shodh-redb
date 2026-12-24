@@ -60,7 +60,7 @@
 
 - **Metrics**: Euclidean, cosine and dot product, not Manhattan. The dot product needs more reads for the same recall if the lengths of the vectors differ much.
 
-- **Memory**: A search remembers the nodes it has seen. This does not grow with the number of vectors, but with `ef`, and was at most 0.5 MB in measurements with default settings, also with a filter. An insert holds `ef_construction` vectors, and `verify()` needs up to 32 bytes per vector.
+- **Memory**: A search remembers the nodes it has seen. With a filter, the limit for this depends only on the settings: about 1 MB with the default ones, 0.25 MB without `std`, and 4 MB with the largest ones (`ef` 4096 and 256 links per vector). In measurements with 100,000 vectors and default settings, a search needed at most 0.5 MB with a filter, and 0.1 MB without one. Without a filter it can be up to 4 * `ef` times the number of links, which matters only for the largest settings and large indexes: with 30,000 vectors it was 0.7 MB. `search_ids` also copies the list, with 8 bytes per id. An insert holds `ef_construction` vectors, and `verify()` needs up to 32 bytes per vector.
 
 - **Reproducible only on the same kind of processor**: The same seed and the same operations give the same graph, but the distances can differ in the last bits with other SIMD instructions.
 

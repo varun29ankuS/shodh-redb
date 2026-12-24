@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+* **Backups no longer stop writes.** `Database::backup` held the write lock
+  while it copied the file. Now it copies the last durable commit while writes
+  continue. It verifies every page, and an existing backup is only replaced by a
+  complete one. Opening a backup reads all of it once.
+* After a long read transaction or backup, commits release the pages that it kept
+  in steps. Before, the next commit released all of them, and took longer the
+  more had been written.
+* **Breaking: new incremental backups.** The earlier ones silently left out
+  blobs, multimap tables, TTL tables and other data. `backup_incremental` now
+  takes a full backup instead of a transaction id, and has everything.
+  `restore_incremental` and `restore_backup` create a database from backups and
+  verify them. Files of the earlier format cannot be read. `export_incremental`,
+  `import_incremental`, `apply_incremental_backup`, `IncrementalSnapshot` and
+  `IncrementalImportReport` were removed.
 * **Blobs written by 0.4 are readable again.** 0.5.0 changed where blobs are
   stored without converting existing ones: 0.5 and 0.6 report them as corrupted,
   and may replace them, because they number new blobs from zero. Opening a
@@ -12,12 +26,54 @@
   the firmware now selects the `portable-atomic` strategy, usually through its
   HAL. Before, builds for the ESP32-C2 and C3 with `esp-hal` failed. See the
   comment in `Cargo.toml`.
+* **Prefix scans:** `prefix` of normal, multimap and TTL tables iterates, in both
+  directions, over all keys that start with a byte string or string, or whose
+  first elements are those of a shorter tuple. It does not compile for keys such
+  as integers, whose order is not that of their bytes. `drain_prefix` and
+  `extract_prefix_if` remove such entries.
+* `get_many` returns the values of many keys at once, in the order of the keys.
+* **Vector indexes work without training.** `insert` and `search` no longer fail
+  with `IndexNotTrained`: the index compares the query with every vector until it
+  is trained. `Database::train_ivfpq_index` changes it to IVF-PQ in small steps
+  while others read and write, and continues after a crash. With `std`, it aims
+  to keep other writers waiting for at most 20 ms at a time.
+  `Database::ivfpq_training_due` says when that is worth it. Trained indexes and
+  their files stay as they are. Versions before 0.7 report an index that is not
+  or not completely trained as not trained. Calling `train` there removes its
+  vectors.
+* **Vector searches with a filter no longer return vectors without metadata.** Before,
+  these matched every filter. To find them, give them metadata.
+* `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.
+* **Compaction in steps of limited time.** `CompactionHandle::step_for` takes a
+  time limit, and `step_pages` a number of pages, also without std. Before, one
+  step could copy the entire database. The time no longer depends on the size of
+  the database, waiting writers go before the next step, and a step tells what
+  blocks it (`CompactionProgress::blocked`). Also:
+  * `CompactionProgress` is `#[non_exhaustive]`. It and the metrics now contain
+    the real number of pages, and `on_compaction_complete` gets their total.
+  * A loop that calls `step` until `complete` must now also look at `blocked`.
+    Otherwise it goes on for as long as a reader, a savepoint or a history
+    snapshot is in the way.
+  * `run` returns when readers are in the way, and has no limit of 10,000 steps.
+  * Compaction in steps reports damaged pages instead of copying them.
+* `compact()` also reports damaged pages. Before, it copied them and gave them a
+  valid checksum, so that the damage could no longer be found.
 * On storage of fixed capacity, space that was freed can be used at once.
 * **Deleting many entries no longer makes the file grow.** `retain`, `drain`,
   `extract_if`, `purge_expired` and similar kept every page they replaced until
   they were done. Purging 20,000 small entries made a file of 2 MB grow to 249 MB.
+* **Vector distances use NEON on 64-bit ARM** (Raspberry Pi 3 to 5, phones, Apple
+  silicon), also without `std`. Before, only x86_64 had SIMD code. The last
+  digits of results can differ from those of earlier versions.
+* A commit that does not fit on storage of fixed capacity is now aborted with
+  `OutOfSpace`. Before, it could end with `RecoveryRequired`, and the database
+  had to be reopened. Deleting also works when there is no free page left, and
+  removing old change records (CDC) no longer needs many free pages. A full
+  storage cannot get stuck because of history snapshots or a persistent
+  savepoint: there are always enough pages left to remove these, and if history
+  snapshots prevent writing, the oldest of them are removed.
 * `Builder::set_region_size` sets the region size. On `no_std` the default is
   now 16 MiB, for new databases only.
 * **Fixed for commits with `Durability::None`:**
@@ -26,6 +82,11 @@
   * After `check_integrity`, the next such commit could fail.
   * `compact` and `compact_blobs` returned `TransactionInProgress` while such
     commits were pending.
+* `Builder::set_max_loss_window` limits what a power cut can undo to the commits
+  of, for example, the last second, without a sync at every commit. It also
+  works when writes stop. `Durability::Immediate` still syncs at once. On
+  `no_std`, use `set_max_loss_window_with_clock`.
+* `Database::make_durable` makes all earlier commits durable.
 * **Fixed data loss:**
   * A commit that failed could damage data that later commits relied on.
   * `insert_batch` of a vector index deleted a cluster when it did not find an
@@ -58,6 +119,9 @@
   * `compact` reports open transactions and savepoints instead of blocking, and
     no longer makes the file larger.
   * Aborted transactions with savepoints no longer leak pages.
+  * `verify_backup` failed for valid compressed databases with multimap tables.
+  * With a read transaction open during non-durable commits, pages could stay
+    unused until the next repair.
   * The storage backend is closed exactly once, also after an I/O error.
 * **Types:** a tuple, `Option`, `Vec` or array of a user-defined type no longer
   matches the one of a built-in type with the same name. Existing tables still

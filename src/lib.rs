@@ -78,12 +78,12 @@
 
 extern crate alloc;
 
+pub use compaction::{CompactionBlocker, CompactionHandle, CompactionProgress};
 pub use db::{
-    BlobCompactionHandle, BlobCompactionProgress, Builder, CacheStats, CompactionHandle,
-    CompactionProgress, CorruptPageInfo, Database, MultimapTableDefinition, MultimapTableHandle,
-    ReadOnlyDatabase, ReadVerification, ReadVerificationAction, ReadableDatabase, RepairSession,
-    StorageBackend, TableDefinition, TableHandle, TransactionInfo, UntypedMultimapTableHandle,
-    UntypedTableHandle, VerifyLevel,
+    BlobCompactionHandle, BlobCompactionProgress, Builder, CacheStats, CorruptPageInfo, Database,
+    MultimapTableDefinition, MultimapTableHandle, ReadOnlyDatabase, ReadVerification,
+    ReadVerificationAction, ReadableDatabase, RepairSession, StorageBackend, TableDefinition,
+    TableHandle, TransactionInfo, UntypedMultimapTableHandle, UntypedTableHandle, VerifyLevel,
 };
 #[cfg(feature = "std")]
 pub use db::{SalvageReport, VerifyReport};
@@ -94,10 +94,12 @@ pub use error::{
 #[cfg(feature = "std")]
 pub use group_commit::{GroupCommitError, WriteBatch};
 #[cfg(feature = "std")]
-pub use incremental::{IncrementalBackupReport, IncrementalImportReport, IncrementalSnapshot};
+pub use incremental::IncrementalBackupReport;
 #[cfg(feature = "std")]
 pub use integrity_scanner::{IntegrityScannerConfig, IntegrityScannerHandle, ScanCycleResult};
+pub use key_prefix::KeyPrefix;
 pub use legacy_tuple_types::Legacy;
+pub use loss_window::LossWindowStatus;
 pub use multimap_table::{
     MultimapRange, MultimapTable, MultimapValue, ReadOnlyMultimapTable,
     ReadOnlyUntypedMultimapTable, ReadableMultimapTable,
@@ -123,8 +125,9 @@ pub use blob_store::{
 pub use cdc::{CdcConfig, CdcKey, CdcRecord, ChangeOp, ChangeStream};
 pub use composite::{BlobQueryProvider, CompositeQuery, ScoredBlob, SignalScores, SignalWeights};
 pub use ivfpq::{
-    Codebooks, IndexConfig, IvfPqIndex, IvfPqIndexDefinition, MetadataFilter, MetadataMap,
-    MetadataValue, ReadOnlyIvfPqIndex, SearchParams,
+    Codebooks, IndexConfig, IvfPqIndex, IvfPqIndexDefinition, IvfPqTrainingOptions,
+    IvfPqTrainingOutcome, IvfPqTrainingProgress, MetadataFilter, MetadataMap, MetadataValue,
+    ReadOnlyIvfPqIndex, SearchParams,
 };
 pub use merge::{
     BitwiseOr, BytesAppend, FloatAdd, FnMergeOperator, MergeOperator, NumericAdd, NumericMax,
@@ -168,9 +171,14 @@ pub mod fuzzing {
     }
 }
 
+#[cfg(feature = "std")]
+mod atomic_file;
 pub mod backends;
+#[cfg(feature = "std")]
+mod backup;
 pub mod blob_store;
 pub mod cdc;
+mod compaction;
 mod compat;
 mod complex_types;
 pub mod composite;
@@ -179,11 +187,13 @@ pub mod error;
 #[cfg(feature = "std")]
 pub mod group_commit;
 #[cfg(feature = "std")]
-pub mod incremental;
+mod incremental;
 #[cfg(feature = "std")]
 pub mod integrity_scanner;
 pub mod ivfpq;
+mod key_prefix;
 mod legacy_tuple_types;
+mod loss_window;
 pub mod merge;
 mod multimap_table;
 pub mod observer;

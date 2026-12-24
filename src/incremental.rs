@@ -1,1117 +1,378 @@
-//! Incremental backup and portable snapshot export/import.
+//! Incremental backups.
 //!
-//! Computes a logical delta between two transaction snapshots using the `CoW`
-//! B-tree checksum fast-path: if a table's root checksum is unchanged, its
-//! entire tree is skipped with zero I/O. Changed tables are diffed at the
-//! key/value level via `iter()`.
+//! An incremental backup has the pages of a commit that differ from an earlier
+//! full backup. It is made from pages rather than from tables, so it has
+//! everything that a full backup has, whatever the types of the tables.
 //!
-//! Requires `Builder::set_history_retention()` greater than zero so that
-//! historical snapshots are available for comparison.
+//! # Format
+//!
+//! All numbers are little endian.
+//!
+//! ```text
+//! magic (8 bytes), version (u32), reserved (u32)
+//! header of the full backup (320 bytes), length of the full backup (u64)
+//! length of the database (u64)
+//! any number of: offset (u64), length (u32), data
+//! u64::MAX, 0u32
+//! SHA-256 of everything before
+//! ```
+//!
+//! The header of the full backup has the checksums of the roots of its trees,
+//! which depend on all of its content.
 
-use crate::db::Database;
-use crate::transactions::ReadTransaction;
-use crate::tree_store::{InternalTableDefinition, TableType, hash128_with_seed};
-use crate::{ReadableDatabase, StorageError, TableDefinition, TableHandle, UntypedTableHandle};
-use alloc::string::{String, ToString};
+use crate::atomic_file::{before_change, io_error, write_atomically};
+use crate::backup::{file_len, open_backup, read_at, verify_and_repair_header, write_at};
+use crate::tree_store::{SnapshotHeader, visit_snapshot_pages};
+use crate::{Database, StorageError};
+use alloc::vec;
 use alloc::vec::Vec;
-#[cfg(feature = "std")]
+use core::cell::Cell;
+use core::ops::Range;
 use sha2::{Digest, Sha256};
-#[cfg(feature = "std")]
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-const DELTA_MAGIC: [u8; 8] = *b"shdbdelt";
-const DELTA_VERSION: u8 = 1;
-const HEADER_SIZE: usize = 40;
-const SHA256_SIZE: usize = 32;
-const XXH3_SEED: u64 = 0x1337_CAFE_DEAD_BEEF;
+const MAGIC: [u8; 8] = *b"shdbincr";
+const VERSION: u32 = 1;
+const END: u64 = u64::MAX;
+const HASH_SIZE: usize = 32;
+const CHUNK_SIZE: usize = 256 * 1024;
 
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
-/// A logical delta of all key/value changes between two transaction snapshots.
-///
-/// Produced by [`Database::export_incremental()`] and consumed by
-/// [`Database::import_incremental()`]. Can be serialized to a portable byte
-/// buffer with [`to_bytes()`](IncrementalSnapshot::to_bytes) and deserialized
-/// with [`from_bytes()`](IncrementalSnapshot::from_bytes).
-#[derive(Clone, Debug)]
-pub struct IncrementalSnapshot {
-    /// Transaction ID of the base (older) snapshot.
-    pub base_txn: u64,
-    /// Transaction ID of the current (newer) snapshot.
-    pub current_txn: u64,
-    tables: Vec<TableDelta>,
-    dropped_tables: Vec<String>,
-}
-
-/// Summary of an incremental file backup operation.
-#[cfg(feature = "std")]
+/// Summary of an incremental backup.
 #[derive(Clone, Debug)]
 pub struct IncrementalBackupReport {
-    pub base_txn: u64,
-    pub current_txn: u64,
-    pub tables_included: u64,
-    pub tables_skipped: u64,
-    pub entries_upserted: u64,
-    pub entries_deleted: u64,
+    /// Size of the database file.
+    pub database_bytes: u64,
+    /// How much of the database differs from the full backup.
+    pub changed_bytes: u64,
+    /// Size of the incremental backup.
     pub bytes_written: u64,
+    /// How long it took.
     pub duration: Duration,
 }
 
-/// Summary of an incremental import operation.
-#[derive(Clone, Debug)]
-pub struct IncrementalImportReport {
-    pub entries_upserted: u64,
-    pub entries_deleted: u64,
-    pub tables_created: u64,
-    pub tables_dropped: u64,
+fn format_error(message: &str) -> StorageError {
+    StorageError::Corrupted(alloc::format!("incremental backup: {message}"))
 }
 
-// ---------------------------------------------------------------------------
-// Internal types
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct TableDelta {
-    name: String,
-    upserts: Vec<(Vec<u8>, Vec<u8>)>,
-    deletes: Vec<Vec<u8>>,
+fn wrong_full_backup() -> StorageError {
+    format_error("the full backup is not the one it was made from, or was modified since")
 }
 
-// ---------------------------------------------------------------------------
-// Checksum fast-path helper
-// ---------------------------------------------------------------------------
-
-/// Sentinel for "table not found or not a Normal table".
-const NO_CHECKSUM: (u128, u64) = (u128::MAX, u64::MAX);
-/// Sentinel for "table exists but is empty (no root)".
-const EMPTY_CHECKSUM: (u128, u64) = (0, 0);
-
-fn table_checksum(txn: &ReadTransaction, name: &str) -> Result<(u128, u64), StorageError> {
-    match txn.table_tree().get_table_untyped(name, TableType::Normal) {
-        Ok(Some(InternalTableDefinition::Normal {
-            table_root: Some(hdr),
-            ..
-        })) => Ok((hdr.checksum, hdr.length)),
-        Ok(Some(InternalTableDefinition::Normal {
-            table_root: None, ..
-        })) => Ok(EMPTY_CHECKSUM),
-        Ok(Some(InternalTableDefinition::Multimap { .. }) | None) => Ok(NO_CHECKSUM),
-        Err(e) => Err(e.into_storage_error_or_internal("get table root header")),
-    }
+/// Everything written here is part of the hash at the end.
+struct DeltaWriter<W: Write> {
+    out: BufWriter<W>,
+    hash: Sha256,
+    bytes_written: u64,
+    changed_bytes: u64,
 }
 
-fn checksums_match(base: (u128, u64), current: (u128, u64)) -> bool {
-    base != NO_CHECKSUM && current != NO_CHECKSUM && base == current
-}
-
-// ---------------------------------------------------------------------------
-// Core diff engine
-// ---------------------------------------------------------------------------
-
-fn collect_table_names(txn: &ReadTransaction) -> Result<Vec<String>, StorageError> {
-    let handles: Vec<UntypedTableHandle> = txn.list_tables()?.collect();
-    let mut names: Vec<String> = handles.iter().map(|h| h.name().to_string()).collect();
-    names.sort();
-    Ok(names)
-}
-
-fn compute_table_delta(
-    base_txn: &ReadTransaction,
-    current_txn: &ReadTransaction,
-    name: &str,
-) -> Result<Option<TableDelta>, StorageError> {
-    let base_cksum = table_checksum(base_txn, name)?;
-    let current_cksum = table_checksum(current_txn, name)?;
-
-    // Fast path: identical checksum means identical content
-    if checksums_match(base_cksum, current_cksum) {
-        return Ok(None);
+impl<W: Write> DeltaWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.hash.update(bytes);
+        self.bytes_written += bytes.len() as u64;
+        before_change()
+            .and_then(|()| self.out.write_all(bytes))
+            .map_err(io_error)
     }
 
-    // Collect current entries
-    let mut current_map: alloc::collections::BTreeMap<Vec<u8>, Vec<u8>> =
-        alloc::collections::BTreeMap::new();
-    if let Ok(table) = current_txn.open_untyped_table(UntypedTableHandle::new(name.to_string())) {
-        for entry in table.iter_raw()? {
-            let entry = entry?;
-            current_map.insert(entry.key().to_vec(), entry.value().to_vec());
+    fn write_run(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        // A page may have more than a `u32` can count
+        let mut offset = offset;
+        for part in data.chunks(1 << 30) {
+            #[allow(clippy::cast_possible_truncation)]
+            let len = part.len() as u32;
+            self.write(&offset.to_le_bytes())?;
+            self.write(&len.to_le_bytes())?;
+            self.write(part)?;
+            self.changed_bytes += u64::from(len);
+            offset += u64::from(len);
         }
+        Ok(())
     }
 
-    // Collect base entries
-    let mut base_map: alloc::collections::BTreeMap<Vec<u8>, Vec<u8>> =
-        alloc::collections::BTreeMap::new();
-    if base_cksum != NO_CHECKSUM
-        && let Ok(table) = base_txn.open_untyped_table(UntypedTableHandle::new(name.to_string()))
-    {
-        for entry in table.iter_raw()? {
-            let entry = entry?;
-            base_map.insert(entry.key().to_vec(), entry.value().to_vec());
-        }
+    fn finish(mut self) -> Result<(u64, u64), StorageError> {
+        self.write(&END.to_le_bytes())?;
+        self.write(&0u32.to_le_bytes())?;
+        let hash = self.hash.finalize();
+        before_change()
+            .and_then(|()| self.out.write_all(&hash))
+            .and_then(|()| self.out.flush())
+            .map_err(io_error)?;
+        Ok((self.bytes_written + HASH_SIZE as u64, self.changed_bytes))
     }
-
-    // Deletes: keys in base but not in current
-    let deletes: Vec<Vec<u8>> = base_map
-        .keys()
-        .filter(|k| !current_map.contains_key(k.as_slice()))
-        .cloned()
-        .collect();
-
-    // Upserts: entries in current that are new or have changed values
-    let upserts: Vec<(Vec<u8>, Vec<u8>)> = current_map
-        .into_iter()
-        .filter(|(k, v)| base_map.get(k).is_none_or(|bv| bv != v))
-        .collect();
-
-    if upserts.is_empty() && deletes.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(TableDelta {
-        name: name.to_string(),
-        upserts,
-        deletes,
-    }))
 }
 
-// ---------------------------------------------------------------------------
-// Export
-// ---------------------------------------------------------------------------
-
-pub(crate) fn export_incremental(
-    db: &Database,
-    since_txn: u64,
-) -> Result<IncrementalSnapshot, StorageError> {
-    let current_txn = db.begin_read().map_err(|e| e.into_storage_error())?;
-    let base_txn = db
-        .begin_read_at(since_txn)
-        .map_err(|e| e.into_storage_error())?;
-
-    let current_txn_id = db
-        .get_memory()
-        .get_last_committed_transaction_id()?
-        .raw_id();
-
-    let current_names = collect_table_names(&current_txn)?;
-    let base_names = collect_table_names(&base_txn)?;
-
-    // Compute deltas for each table in current snapshot
-    let mut tables = Vec::new();
-    for name in &current_names {
-        if let Some(delta) = compute_table_delta(&base_txn, &current_txn, name)? {
-            tables.push(delta);
-        }
-    }
-
-    // Find dropped tables (in base but not in current)
-    let current_name_set: alloc::collections::BTreeSet<&str> =
-        current_names.iter().map(|s| s.as_str()).collect();
-    let dropped_tables: Vec<String> = base_names
-        .into_iter()
-        .filter(|n| !current_name_set.contains(n.as_str()))
-        .collect();
-
-    Ok(IncrementalSnapshot {
-        base_txn: since_txn,
-        current_txn: current_txn_id,
-        tables,
-        dropped_tables,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Import
-// ---------------------------------------------------------------------------
-
-pub(crate) fn import_incremental(
-    db: &Database,
-    snapshot: &IncrementalSnapshot,
-) -> Result<IncrementalImportReport, StorageError> {
-    let txn = db.begin_write().map_err(|e| e.into_storage_error())?;
-    let mut report = IncrementalImportReport {
-        entries_upserted: 0,
-        entries_deleted: 0,
-        tables_created: 0,
-        tables_dropped: 0,
-    };
-
-    for delta in &snapshot.tables {
-        // Check if this is a new table
-        let table_exists = txn.list_tables()?.any(|h| h.name() == delta.name);
-        if !table_exists {
-            report.tables_created += 1;
-        }
-
-        {
-            let def = TableDefinition::<&[u8], &[u8]>::new(&delta.name);
-            let mut table = txn
-                .open_table(def)
-                .map_err(|e| e.into_storage_error_or_internal("open table during import"))?;
-            for (key, value) in &delta.upserts {
-                table.insert(key.as_slice(), value.as_slice())?;
-                report.entries_upserted += 1;
-            }
-            for key in &delta.deletes {
-                table.remove(key.as_slice())?;
-                report.entries_deleted += 1;
+/// The parts of `new` that differ from `old`, as ranges of whole blocks.
+/// Everything after the end of `old` differs.
+fn changed_ranges(new: &[u8], old: &[u8], block_size: usize) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut start = 0;
+    for block in new.chunks(block_size) {
+        let end = start + block.len();
+        if old.get(start..end) != Some(block) {
+            match ranges.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => ranges.push(start..end),
             }
         }
+        start = end;
+    }
+    ranges
+}
+
+struct FullBackup {
+    file: File,
+    len: u64,
+    header: [u8; SnapshotHeader::SIZE],
+}
+
+impl FullBackup {
+    fn open(path: &Path) -> Result<Self, StorageError> {
+        let file = open_backup(path)?;
+        let len = file_len(&file)?;
+        let read = |offset: u64, buffer: &mut [u8]| read_at(&file, offset, buffer);
+        // Refuse anything that is not a backup
+        SnapshotHeader::from_file(len, read)?;
+        let mut header = [0; SnapshotHeader::SIZE];
+        read(0, &mut header)?;
+        Ok(Self { file, len, header })
     }
 
-    for name in &snapshot.dropped_tables {
-        let handle = UntypedTableHandle::new(name.clone());
-        let deleted = txn
-            .delete_table(handle)
-            .map_err(|e| e.into_storage_error_or_internal("delete table during import"))?;
-        if deleted {
-            report.tables_dropped += 1;
+    /// Reads less if the file is shorter.
+    fn read_up_to(
+        &self,
+        offset: u64,
+        buffer: &mut Vec<u8>,
+        len: usize,
+    ) -> Result<(), StorageError> {
+        let available = self.len.saturating_sub(offset);
+        let len = usize::try_from(available).map_or(len, |available| available.min(len));
+        buffer.resize(len, 0);
+        read_at(&self.file, offset, buffer)
+    }
+}
+
+/// Reads an incremental backup, whose hash is right.
+struct DeltaReader<R: Read>(R);
+
+impl<R: Read> DeltaReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read_exact(buffer).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                format_error("the file is incomplete")
+            } else {
+                io_error(error)
+            }
+        })
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], StorageError> {
+        let mut array = [0; N];
+        self.read(&mut array)?;
+        Ok(array)
+    }
+
+    fn u64(&mut self) -> Result<u64, StorageError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, StorageError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    /// Checks that it was made from this backup, and returns the length of the
+    /// database.
+    fn file_header(&mut self, full: &FullBackup) -> Result<u64, StorageError> {
+        if self.array()? != MAGIC {
+            return Err(format_error("this is not an incremental backup"));
         }
+        if self.u32()? != VERSION {
+            return Err(format_error("unsupported version"));
+        }
+        self.u32()?;
+        if self.array()? != full.header || self.u64()? != full.len {
+            return Err(wrong_full_backup());
+        }
+        self.u64()
     }
 
-    txn.commit().map_err(|e| e.into_storage_error())?;
-    Ok(report)
-}
-
-// ---------------------------------------------------------------------------
-// Snapshot inspection
-// ---------------------------------------------------------------------------
-
-impl IncrementalSnapshot {
-    /// Number of tables that have at least one upsert or delete.
-    pub fn tables_changed(&self) -> usize {
-        self.tables.len()
-    }
-
-    /// Names of tables that were dropped between the base and current snapshots.
-    pub fn dropped_table_names(&self) -> &[String] {
-        &self.dropped_tables
-    }
-
-    /// Total number of upserted entries across all tables.
-    pub fn total_upserts(&self) -> usize {
-        self.tables.iter().map(|d| d.upserts.len()).sum()
-    }
-
-    /// Total number of deleted keys across all tables.
-    pub fn total_deletes(&self) -> usize {
-        self.tables.iter().map(|d| d.deletes.len()).sum()
+    /// Where the next run belongs, or `None` after the last one.
+    fn run_header(&mut self, database_len: u64) -> Result<Option<Range<u64>>, StorageError> {
+        let offset = self.u64()?;
+        let len = u64::from(self.u32()?);
+        if offset == END && len == 0 {
+            return Ok(None);
+        }
+        offset
+            .checked_add(len)
+            .filter(|end| len > 0 && *end <= database_len)
+            .map(|end| Some(offset..end))
+            .ok_or_else(|| format_error("invalid position"))
     }
 }
 
-// ---------------------------------------------------------------------------
-// Binary serialization
-// ---------------------------------------------------------------------------
-
-/// Verify that `payload[pos..pos+need]` is in bounds, returning a descriptive
-/// error when the payload is truncated.
-#[cfg(feature = "std")]
-fn check_bounds(payload: &[u8], pos: usize, need: usize) -> Result<(), StorageError> {
-    if pos.checked_add(need).is_none_or(|end| end > payload.len()) {
-        return Err(StorageError::format_error(alloc::format!(
-            "incremental snapshot truncated: need {} bytes at offset {}, have {}",
-            need,
-            pos,
-            payload.len()
-        )));
+fn verify_hash(delta: &File) -> Result<(), StorageError> {
+    let mut remaining = file_len(delta)?
+        .checked_sub(HASH_SIZE as u64)
+        .ok_or_else(|| format_error("the file is incomplete"))?;
+    let mut reader = DeltaReader(delta);
+    if reader.array()? != MAGIC {
+        return Err(format_error("this is not an incremental backup"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(MAGIC);
+    remaining = remaining
+        .checked_sub(MAGIC.len() as u64)
+        .ok_or_else(|| format_error("the file is incomplete"))?;
+    let mut buffer = vec![0; CHUNK_SIZE];
+    while remaining > 0 {
+        #[allow(clippy::cast_possible_truncation)]
+        let n = remaining.min(CHUNK_SIZE as u64) as usize;
+        reader.read(&mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    if reader.array::<HASH_SIZE>()?[..] != hash.finalize()[..] {
+        return Err(format_error("the file is damaged"));
     }
     Ok(())
 }
 
-/// Convert a byte slice to a fixed-size array, returning a descriptive error
-/// on length mismatch instead of panicking.
-#[cfg(feature = "std")]
-fn try_into_array<const N: usize>(slice: &[u8], field: &str) -> Result<[u8; N], StorageError> {
-    slice.try_into().map_err(|_| {
-        StorageError::Corrupted(alloc::format!(
-            "incremental snapshot: invalid {field} bytes (expected {N}, got {})",
-            slice.len()
-        ))
-    })
+fn restore(full: &FullBackup, delta: &File, out: &mut File) -> Result<(), StorageError> {
+    let mut delta_file = delta;
+    delta_file.rewind().map_err(io_error)?;
+    let mut delta = DeltaReader(BufReader::new(delta));
+    let database_len = delta.file_header(full)?;
+
+    let mut full_file = &full.file;
+    full_file.rewind().map_err(io_error)?;
+    before_change()
+        .and_then(|()| io::copy(&mut full_file.take(database_len), out))
+        .and_then(|_| before_change())
+        .and_then(|()| out.set_len(database_len))
+        .map_err(io_error)?;
+    let mut buffer = vec![0; CHUNK_SIZE];
+    while let Some(run) = delta.run_header(database_len)? {
+        let mut position = run.start;
+        while position < run.end {
+            #[allow(clippy::cast_possible_truncation)]
+            let n = (run.end - position).min(CHUNK_SIZE as u64) as usize;
+            delta.read(&mut buffer[..n])?;
+            write_at(out, position, &buffer[..n])?;
+            position += n as u64;
+        }
+    }
+    // Detects damage to the full backup, as far as it is still used
+    verify_and_repair_header(out)
 }
 
-impl IncrementalSnapshot {
-    /// Encode this snapshot into a portable byte buffer.
+impl Database {
+    /// Write what has changed since the full backup `full_backup`, which
+    /// [`backup`](Self::backup) has written, to the file `dest`.
     ///
-    /// The format includes per-entry xxh3-128 checksums and a SHA-256 footer
-    /// for whole-buffer integrity verification.
-    #[cfg(feature = "std")]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-
-        // Header
-        buf.extend_from_slice(&DELTA_MAGIC);
-        buf.push(DELTA_VERSION);
-        buf.extend_from_slice(&[0u8; 3]); // padding
-        buf.extend_from_slice(&self.base_txn.to_le_bytes());
-        buf.extend_from_slice(&self.current_txn.to_le_bytes());
-        buf.extend_from_slice(&(self.tables.len() as u64).to_le_bytes());
-
-        // Per-table sections
-        for delta in &self.tables {
-            let name_bytes = delta.name.as_bytes();
-            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            buf.extend_from_slice(name_bytes);
-            buf.extend_from_slice(&(delta.upserts.len() as u64).to_le_bytes());
-            buf.extend_from_slice(&(delta.deletes.len() as u64).to_le_bytes());
-
-            for (key, value) in &delta.upserts {
-                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                buf.extend_from_slice(key);
-                buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
-                buf.extend_from_slice(value);
-                let mut combined = Vec::with_capacity(key.len() + value.len());
-                combined.extend_from_slice(key);
-                combined.extend_from_slice(value);
-                let checksum = hash128_with_seed(&combined, XXH3_SEED);
-                buf.extend_from_slice(&checksum.to_le_bytes());
-            }
-
-            for key in &delta.deletes {
-                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                buf.extend_from_slice(key);
-            }
-        }
-
-        // Dropped tables section
-        buf.extend_from_slice(&(self.dropped_tables.len() as u64).to_le_bytes());
-        for name in &self.dropped_tables {
-            let name_bytes = name.as_bytes();
-            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            buf.extend_from_slice(name_bytes);
-        }
-
-        // SHA-256 footer
-        let hash = Sha256::digest(&buf);
-        buf.extend_from_slice(&hash);
-
-        buf
-    }
-
-    /// Decode a snapshot from a byte buffer produced by [`to_bytes()`](Self::to_bytes).
+    /// Together, the two files have the same content as a new full backup. To
+    /// restore it, only they are needed, not other incremental backups. An
+    /// incremental backup grows with the number of changes, so make a new full
+    /// backup from time to time. Making one reads all of the database and most of
+    /// the full backup.
     ///
-    /// Verifies the SHA-256 footer and per-entry xxh3-128 checksums.
-    #[cfg(feature = "std")]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn from_bytes(data: &[u8]) -> Result<Self, StorageError> {
-        if data.len() < HEADER_SIZE + SHA256_SIZE {
-            return Err(StorageError::format_error("incremental delta too short"));
-        }
+    /// The full backup must not be modified afterwards. [`Database::open`]
+    /// modifies it, so open a copy instead, for example one that
+    /// [`restore_backup`](Self::restore_backup) has made.
+    ///
+    /// What [`backup`](Self::backup) says about concurrency and failures applies
+    /// here too.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), shodh_redb::StorageError> {
+    /// # let db = shodh_redb::Database::create("my.db").unwrap();
+    /// use shodh_redb::Database;
+    ///
+    /// db.backup("sunday.backup")?;
+    /// // later
+    /// db.backup_incremental("monday.delta", "sunday.backup")?;
+    /// db.backup_incremental("tuesday.delta", "sunday.backup")?;
+    ///
+    /// Database::restore_incremental("sunday.backup", "tuesday.delta", "restored.db")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn backup_incremental(
+        &self,
+        dest: impl AsRef<Path>,
+        full_backup: impl AsRef<Path>,
+    ) -> Result<IncrementalBackupReport, StorageError> {
+        let start = Instant::now();
+        let full = FullBackup::open(full_backup.as_ref())?;
+        let snapshot = self.hold_snapshot()?;
+        let database_bytes = snapshot.header.file_len();
+        let sizes = Cell::new((0, 0));
 
-        // Verify SHA-256 footer
-        let payload = &data[..data.len() - SHA256_SIZE];
-        let stored_hash = &data[data.len() - SHA256_SIZE..];
-        let computed_hash = Sha256::digest(payload);
-        if computed_hash.as_slice() != stored_hash {
-            return Err(StorageError::format_error(
-                "incremental delta SHA-256 mismatch",
-            ));
-        }
+        // Drops the snapshot before the file is synced, which may take long
+        let sizes_ref = &sizes;
+        write_atomically(dest.as_ref(), &[full_backup.as_ref()], move |file| {
+            let header = &snapshot.header;
+            let block_size = header.page_size() as usize;
+            let mut delta = DeltaWriter {
+                out: BufWriter::with_capacity(CHUNK_SIZE, file),
+                hash: Sha256::new(),
+                bytes_written: 0,
+                changed_bytes: 0,
+            };
+            delta.write(&MAGIC)?;
+            delta.write(&VERSION.to_le_bytes())?;
+            delta.write(&0u32.to_le_bytes())?;
+            delta.write(&full.header)?;
+            delta.write(&full.len.to_le_bytes())?;
+            delta.write(&header.file_len().to_le_bytes())?;
 
-        let mut pos = 0;
-
-        // Header
-        check_bounds(payload, pos, 8)?;
-        let magic = &payload[pos..pos + 8];
-        if magic != DELTA_MAGIC {
-            return Err(StorageError::format_error("incremental delta bad magic"));
-        }
-        pos += 8;
-
-        check_bounds(payload, pos, 4)?;
-        let version = payload[pos];
-        if version != DELTA_VERSION {
-            return Err(StorageError::format_error(
-                "incremental delta unsupported version",
-            ));
-        }
-        pos += 1 + 3; // version + padding
-
-        check_bounds(payload, pos, 8)?;
-        let base_txn = u64::from_le_bytes(try_into_array(&payload[pos..pos + 8], "base_txn")?);
-        pos += 8;
-        check_bounds(payload, pos, 8)?;
-        let current_txn =
-            u64::from_le_bytes(try_into_array(&payload[pos..pos + 8], "current_txn")?);
-        pos += 8;
-        check_bounds(payload, pos, 8)?;
-        let table_count =
-            u64::from_le_bytes(try_into_array(&payload[pos..pos + 8], "table_count")?);
-        pos += 8;
-
-        let mut tables = Vec::new();
-        for _ in 0..table_count {
-            check_bounds(payload, pos, 2)?;
-            let name_len =
-                u16::from_le_bytes(try_into_array(&payload[pos..pos + 2], "table name length")?)
-                    as usize;
-            pos += 2;
-            check_bounds(payload, pos, name_len)?;
-            let name = core::str::from_utf8(&payload[pos..pos + name_len])
-                .map_err(|_| StorageError::format_error("incremental delta invalid table name"))?;
-            pos += name_len;
-
-            check_bounds(payload, pos, 8)?;
-            let upsert_count =
-                u64::from_le_bytes(try_into_array(&payload[pos..pos + 8], "upsert count")?)
-                    as usize;
-            pos += 8;
-            check_bounds(payload, pos, 8)?;
-            let delete_count =
-                u64::from_le_bytes(try_into_array(&payload[pos..pos + 8], "delete count")?)
-                    as usize;
-            pos += 8;
-
-            let mut upserts = Vec::with_capacity(upsert_count);
-            for _ in 0..upsert_count {
-                check_bounds(payload, pos, 4)?;
-                let key_len = u32::from_le_bytes(try_into_array(
-                    &payload[pos..pos + 4],
-                    "upsert key length",
-                )?) as usize;
-                pos += 4;
-                check_bounds(payload, pos, key_len)?;
-                let key = payload[pos..pos + key_len].to_vec();
-                pos += key_len;
-
-                check_bounds(payload, pos, 4)?;
-                let val_len = u32::from_le_bytes(try_into_array(
-                    &payload[pos..pos + 4],
-                    "upsert value length",
-                )?) as usize;
-                pos += 4;
-                check_bounds(payload, pos, val_len)?;
-                let value = payload[pos..pos + val_len].to_vec();
-                pos += val_len;
-
-                check_bounds(payload, pos, 16)?;
-                let stored_checksum =
-                    u128::from_le_bytes(try_into_array(&payload[pos..pos + 16], "entry checksum")?);
-                pos += 16;
-
-                let mut combined = Vec::with_capacity(key_len + val_len);
-                combined.extend_from_slice(&key);
-                combined.extend_from_slice(&value);
-                let computed_checksum = hash128_with_seed(&combined, XXH3_SEED);
-                if stored_checksum != computed_checksum {
-                    return Err(StorageError::format_error(
-                        "incremental delta entry checksum mismatch",
-                    ));
+            let mut old = vec![];
+            let mut write_changes = |offset: u64, new: &[u8]| {
+                full.read_up_to(offset, &mut old, new.len())?;
+                for range in changed_ranges(new, &old, block_size) {
+                    delta.write_run(offset + range.start as u64, &new[range])?;
                 }
+                Ok(())
+            };
+            visit_snapshot_pages(
+                header,
+                |offset, buffer| snapshot.read(offset, buffer),
+                &mut write_changes,
+            )?;
+            write_changes(header.mirror_offset(), &header.mirror())?;
+            write_changes(0, &header.to_bytes())?;
+            sizes_ref.set(delta.finish()?);
+            Ok(())
+        })?;
 
-                upserts.push((key, value));
-            }
-
-            let mut deletes = Vec::with_capacity(delete_count);
-            for _ in 0..delete_count {
-                check_bounds(payload, pos, 4)?;
-                let key_len = u32::from_le_bytes(try_into_array(
-                    &payload[pos..pos + 4],
-                    "delete key length",
-                )?) as usize;
-                pos += 4;
-                check_bounds(payload, pos, key_len)?;
-                let key = payload[pos..pos + key_len].to_vec();
-                pos += key_len;
-                deletes.push(key);
-            }
-
-            tables.push(TableDelta {
-                name: name.to_string(),
-                upserts,
-                deletes,
-            });
-        }
-
-        // Dropped tables
-        check_bounds(payload, pos, 8)?;
-        let dropped_count = u64::from_le_bytes(try_into_array(
-            &payload[pos..pos + 8],
-            "dropped table count",
-        )?) as usize;
-        pos += 8;
-        let mut dropped_tables = Vec::with_capacity(dropped_count);
-        for _ in 0..dropped_count {
-            check_bounds(payload, pos, 2)?;
-            let name_len = u16::from_le_bytes(try_into_array(
-                &payload[pos..pos + 2],
-                "dropped table name length",
-            )?) as usize;
-            pos += 2;
-            check_bounds(payload, pos, name_len)?;
-            let name = core::str::from_utf8(&payload[pos..pos + name_len]).map_err(|_| {
-                StorageError::format_error("incremental delta invalid dropped table name")
-            })?;
-            pos += name_len;
-            dropped_tables.push(name.to_string());
-        }
-
-        Ok(Self {
-            base_txn,
-            current_txn,
-            tables,
-            dropped_tables,
+        let (bytes_written, changed_bytes) = sizes.get();
+        Ok(IncrementalBackupReport {
+            database_bytes,
+            changed_bytes,
+            bytes_written,
+            duration: start.elapsed(),
         })
     }
-}
 
-// ---------------------------------------------------------------------------
-// File backup / apply
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "std")]
-pub(crate) fn backup_incremental(
-    db: &Database,
-    dest: &std::path::Path,
-    since_txn: u64,
-) -> Result<IncrementalBackupReport, StorageError> {
-    let start = Instant::now();
-    let snapshot = export_incremental(db, since_txn)?;
-
-    let mut tables_included = 0u64;
-    let mut entries_upserted = 0u64;
-    let mut entries_deleted = 0u64;
-    for delta in &snapshot.tables {
-        tables_included += 1;
-        entries_upserted += delta.upserts.len() as u64;
-        entries_deleted += delta.deletes.len() as u64;
-    }
-
-    // Count tables that were skipped (in current but not in delta)
-    let skip_txn = db.begin_read().map_err(|e| e.into_storage_error())?;
-    let total_tables = collect_table_names(&skip_txn)?.len() as u64;
-    let tables_skipped =
-        total_tables.saturating_sub(tables_included + snapshot.dropped_tables.len() as u64);
-
-    let bytes = snapshot.to_bytes();
-    let bytes_written = bytes.len() as u64;
-
-    std::fs::write(dest, &bytes).map_err(|e| StorageError::Io(crate::BackendError::Io(e)))?;
-
-    Ok(IncrementalBackupReport {
-        base_txn: snapshot.base_txn,
-        current_txn: snapshot.current_txn,
-        tables_included,
-        tables_skipped,
-        entries_upserted,
-        entries_deleted,
-        bytes_written,
-        duration: start.elapsed(),
-    })
-}
-
-#[cfg(feature = "std")]
-pub(crate) fn apply_incremental_backup(
-    db: &Database,
-    path: &std::path::Path,
-) -> Result<IncrementalImportReport, StorageError> {
-    let data = std::fs::read(path).map_err(|e| StorageError::Io(crate::BackendError::Io(e)))?;
-    let snapshot = IncrementalSnapshot::from_bytes(&data)?;
-    import_incremental(db, &snapshot)
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Builder, Database, TableDefinition};
-
-    const TABLE_A: TableDefinition<&str, u64> = TableDefinition::new("table_a");
-    const TABLE_B: TableDefinition<&str, u64> = TableDefinition::new("table_b");
-
-    fn create_db_with_history(retention: u64) -> (tempfile::NamedTempFile, Database) {
-        let file = crate::create_tempfile();
-        let db = Builder::new()
-            .set_history_retention(retention)
-            .create(file.path())
-            .unwrap();
-        (file, db)
-    }
-
-    fn get_txn_id(db: &Database) -> u64 {
-        db.get_memory()
-            .get_last_committed_transaction_id()
-            .unwrap()
-            .raw_id()
-    }
-
-    #[test]
-    fn incremental_no_changes() {
-        let (_file, db) = create_db_with_history(10);
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k1", &1u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        // No changes after this point -- just commit an empty txn to advance ID
-        let txn = db.begin_write().unwrap();
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&db, base_id).unwrap();
-        assert!(snapshot.tables.is_empty());
-        assert!(snapshot.dropped_tables.is_empty());
-    }
-
-    #[test]
-    fn incremental_basic_upserts() {
-        let (_file, db) = create_db_with_history(10);
-
-        // Base: insert keys 1-10
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 0u64..10 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        // Insert 10-19 and update key_000
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 10u64..20 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-            t.insert("key_000", &999u64).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&db, base_id).unwrap();
-        assert_eq!(snapshot.tables.len(), 1);
-        let delta = &snapshot.tables[0];
-        assert_eq!(delta.name, "table_a");
-        // 10 new keys + 1 updated = 11 upserts
-        assert_eq!(delta.upserts.len(), 11);
-        assert!(delta.deletes.is_empty());
-    }
-
-    #[test]
-    fn incremental_delete_tracking() {
-        let (_file, db) = create_db_with_history(10);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 0u64..10 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        // Delete keys 0-4, insert 10-14
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 0u64..5 {
-                let key = alloc::format!("key_{i:03}");
-                t.remove(key.as_str()).unwrap();
-            }
-            for i in 10u64..15 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&db, base_id).unwrap();
-        assert_eq!(snapshot.tables.len(), 1);
-        let delta = &snapshot.tables[0];
-        assert_eq!(delta.upserts.len(), 5);
-        assert_eq!(delta.deletes.len(), 5);
-    }
-
-    #[test]
-    fn incremental_unchanged_table_skipped() {
-        let (_file, db) = create_db_with_history(10);
-
-        // Write to both tables
-        let txn = db.begin_write().unwrap();
-        {
-            let mut a = txn.open_table(TABLE_A).unwrap();
-            a.insert("a1", &1u64).unwrap();
-            let mut b = txn.open_table(TABLE_B).unwrap();
-            b.insert("b1", &1u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        // Only modify table_b
-        let txn = db.begin_write().unwrap();
-        {
-            let mut b = txn.open_table(TABLE_B).unwrap();
-            b.insert("b2", &2u64).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&db, base_id).unwrap();
-        // Only table_b should appear in delta
-        assert_eq!(snapshot.tables.len(), 1);
-        assert_eq!(snapshot.tables[0].name, "table_b");
-    }
-
-    #[test]
-    fn incremental_export_import_roundtrip() {
-        let (_file_src, src_db) = create_db_with_history(10);
-
-        // Base data
-        let txn = src_db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 0u64..10 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&src_db);
-
-        // Changes
-        let txn = src_db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("key_000", &999u64).unwrap();
-            t.insert("new_key", &42u64).unwrap();
-            t.remove("key_001").unwrap();
-        }
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&src_db, base_id).unwrap();
-        assert_eq!(snapshot.tables.len(), 1);
-        let delta = &snapshot.tables[0];
-        assert_eq!(delta.upserts.len(), 2); // key_000 updated + new_key
-        assert_eq!(delta.deletes.len(), 1); // key_001
-
-        // Import into a fresh DB (creates raw-typed tables)
-        let file_dst = crate::create_tempfile();
-        let dst_db = Database::create(file_dst.path()).unwrap();
-
-        let report = import_incremental(&dst_db, &snapshot).unwrap();
-        assert_eq!(report.entries_upserted, 2);
-        assert_eq!(report.entries_deleted, 1); // delete operation is applied even on fresh DB
-        assert_eq!(report.tables_created, 1);
-
-        // Verify via untyped read
-        let rtxn = dst_db.begin_read().unwrap();
-        let t = rtxn
-            .open_untyped_table(UntypedTableHandle::new("table_a".into()))
-            .unwrap();
-        let entries: Vec<_> = t
-            .iter_raw()
-            .unwrap()
-            .collect::<core::result::Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(entries.len(), 2); // only the upserts (key_000, new_key)
-    }
-
-    #[test]
-    fn incremental_base_not_in_history() {
-        let (_file, db) = create_db_with_history(0); // no history retention
-        let txn = db.begin_write().unwrap();
-        txn.commit().unwrap();
-
-        let result = export_incremental(&db, 999);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn incremental_snapshot_bytes_roundtrip() {
-        let (_file, db) = create_db_with_history(10);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("hello", &42u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("world", &99u64).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&db, base_id).unwrap();
-        let bytes = snapshot.to_bytes();
-        let restored = IncrementalSnapshot::from_bytes(&bytes).unwrap();
-
-        assert_eq!(restored.base_txn, snapshot.base_txn);
-        assert_eq!(restored.current_txn, snapshot.current_txn);
-        assert_eq!(restored.tables.len(), snapshot.tables.len());
-        assert_eq!(
-            restored.tables[0].upserts.len(),
-            snapshot.tables[0].upserts.len()
-        );
-        assert_eq!(restored.dropped_tables.len(), snapshot.dropped_tables.len());
-    }
-
-    #[test]
-    fn incremental_chain() {
-        let (_file, db) = create_db_with_history(10);
-
-        // txn1: insert 0-9
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 0u64..10 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-        let txn1_id = get_txn_id(&db);
-
-        // txn2: insert 10-19
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 10u64..20 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-        let txn2_id = get_txn_id(&db);
-
-        // txn3: insert 20-29
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            for i in 20u64..30 {
-                let key = alloc::format!("key_{i:03}");
-                t.insert(key.as_str(), &i).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-
-        // delta1 captures changes from txn1 -> txn3 (keys 10-29)
-        let delta1 = export_incremental(&db, txn1_id).unwrap();
-        // delta2 captures changes from txn2 -> txn3 (keys 20-29)
-        let delta2 = export_incremental(&db, txn2_id).unwrap();
-
-        // Apply delta1 to a fresh DB -- should contain 20 upserts
-        let file_dst = crate::create_tempfile();
-        let dst_db = Database::create(file_dst.path()).unwrap();
-
-        let r1 = import_incremental(&dst_db, &delta1).unwrap();
-        assert_eq!(r1.entries_upserted, 20);
-
-        // Apply delta2 (keys 20-29) on top -- already present, but re-applied
-        let r2 = import_incremental(&dst_db, &delta2).unwrap();
-        assert_eq!(r2.entries_upserted, 10);
-
-        // Total unique entries: keys 10-29 = 20
-        let rtxn = dst_db.begin_read().unwrap();
-        let t = rtxn
-            .open_untyped_table(UntypedTableHandle::new("table_a".into()))
-            .unwrap();
-        let count = t.iter_raw().unwrap().count();
-        assert_eq!(count, 20);
-    }
-
-    #[test]
-    fn incremental_file_backup_and_apply() {
-        let (_file, db) = create_db_with_history(10);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k1", &1u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k2", &2u64).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let backup_file = crate::create_tempfile();
-        let report = backup_incremental(&db, backup_file.path(), base_id).unwrap();
-        assert_eq!(report.tables_included, 1);
-        assert_eq!(report.entries_upserted, 1);
-
-        // Apply to a fresh DB (no pre-seeding)
-        let file_dst = crate::create_tempfile();
-        let dst_db = Database::create(file_dst.path()).unwrap();
-
-        let import_report = apply_incremental_backup(&dst_db, backup_file.path()).unwrap();
-        assert_eq!(import_report.entries_upserted, 1);
-        assert_eq!(import_report.tables_created, 1);
-
-        // Verify via untyped read
-        let rtxn = dst_db.begin_read().unwrap();
-        let t = rtxn
-            .open_untyped_table(UntypedTableHandle::new("table_a".into()))
-            .unwrap();
-        assert_eq!(t.iter_raw().unwrap().count(), 1);
-    }
-
-    #[test]
-    fn incremental_file_integrity_check() {
-        let (_file, db) = create_db_with_history(10);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k1", &1u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k2", &2u64).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let backup_file = crate::create_tempfile();
-        backup_incremental(&db, backup_file.path(), base_id).unwrap();
-
-        // Corrupt one byte in the middle
-        let mut data = std::fs::read(backup_file.path()).unwrap();
-        if data.len() > HEADER_SIZE + 10 {
-            data[HEADER_SIZE + 5] ^= 0xFF;
-            std::fs::write(backup_file.path(), &data).unwrap();
-        }
-
-        let dst_file = crate::create_tempfile();
-        let dst_db = Database::create(dst_file.path()).unwrap();
-        let result = apply_incremental_backup(&dst_db, backup_file.path());
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn incremental_dropped_table() {
-        let (_file, db) = create_db_with_history(10);
-
-        // Create two tables
-        let txn = db.begin_write().unwrap();
-        {
-            let mut ta = txn.open_table(TABLE_A).unwrap();
-            ta.insert("a1", &1u64).unwrap();
-            let mut tb = txn.open_table(TABLE_B).unwrap();
-            tb.insert("b1", &10u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        // Drop TABLE_B
-        let txn = db.begin_write().unwrap();
-        txn.delete_table(TABLE_B).unwrap();
-        txn.commit().unwrap();
-
-        let snap = export_incremental(&db, base_id).unwrap();
-        assert_eq!(snap.dropped_table_names().len(), 1);
-        assert_eq!(snap.dropped_table_names()[0], "table_b");
-        assert_eq!(snap.total_upserts(), 0);
-        assert_eq!(snap.total_deletes(), 0);
-
-        // Roundtrip through bytes
-        let bytes = snap.to_bytes();
-        let snap2 = IncrementalSnapshot::from_bytes(&bytes).unwrap();
-        assert_eq!(snap2.dropped_table_names().len(), 1);
-        assert_eq!(snap2.dropped_table_names()[0], "table_b");
-
-        // Import into fresh DB that has TABLE_B pre-created via untyped path
-        let dst_file = crate::create_tempfile();
-        let dst_db = Database::create(dst_file.path()).unwrap();
-        {
-            let txn = dst_db.begin_write().unwrap();
-            {
-                let def = TableDefinition::<&[u8], &[u8]>::new("table_b");
-                let mut t = txn.open_table(def).unwrap();
-                t.insert(b"x".as_slice(), b"y".as_slice()).unwrap();
-            }
-            txn.commit().unwrap();
-        }
-
-        let report = import_incremental(&dst_db, &snap2).unwrap();
-        assert_eq!(report.tables_dropped, 1);
-
-        // Verify TABLE_B no longer exists
-        let rtxn = dst_db.begin_read().unwrap();
-        let result = rtxn.open_untyped_table(UntypedTableHandle::new("table_b".into()));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn incremental_from_bytes_truncated_payload() {
-        let (_file, db) = create_db_with_history(10);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k1", &1u64).unwrap();
-        }
-        txn.commit().unwrap();
-        let base_id = get_txn_id(&db);
-
-        let txn = db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(TABLE_A).unwrap();
-            t.insert("k2", &2u64).unwrap();
-        }
-        txn.commit().unwrap();
-
-        let snapshot = export_incremental(&db, base_id).unwrap();
-        let bytes = snapshot.to_bytes();
-
-        // Truncate at various points within the payload (before the SHA-256
-        // footer) and re-append a valid SHA-256 so the footer check passes but
-        // the structural parse hits the bounds check.
-        let payload_len = bytes.len() - SHA256_SIZE;
-        let truncation_points = [
-            HEADER_SIZE + 1,  // inside table section header
-            HEADER_SIZE + 10, // inside upsert data
-            HEADER_SIZE + 20, // deeper inside upsert data
-            payload_len / 2,  // midpoint
-        ];
-
-        for &trunc in &truncation_points {
-            if trunc >= payload_len {
-                continue;
-            }
-            let truncated_payload = &bytes[..trunc];
-            let hash = Sha256::digest(truncated_payload);
-            let mut tampered = truncated_payload.to_vec();
-            tampered.extend_from_slice(&hash);
-
-            let result = IncrementalSnapshot::from_bytes(&tampered);
-            assert!(
-                result.is_err(),
-                "expected error for truncation at byte {trunc}, got Ok"
-            );
-            let err_msg = alloc::format!("{}", result.unwrap_err());
-            assert!(
-                err_msg.contains("truncated"),
-                "expected 'truncated' in error message for truncation at byte {trunc}, got: {err_msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn incremental_from_bytes_too_short() {
-        // A payload shorter than HEADER_SIZE + SHA256_SIZE should fail immediately
-        let result = IncrementalSnapshot::from_bytes(&[0u8; HEADER_SIZE + SHA256_SIZE - 1]);
-        assert!(result.is_err());
+    /// Create the database file `dest` from a full backup and an incremental
+    /// backup that was made from it.
+    ///
+    /// Verifies all of the result, and fails without creating or changing `dest`
+    /// if one of the files is damaged, or if they do not belong together.
+    pub fn restore_incremental(
+        full_backup: impl AsRef<Path>,
+        incremental_backup: impl AsRef<Path>,
+        dest: impl AsRef<Path>,
+    ) -> Result<(), StorageError> {
+        let (full_path, delta_path) = (full_backup.as_ref(), incremental_backup.as_ref());
+        let delta = File::open(delta_path).map_err(io_error)?;
+        verify_hash(&delta)?;
+        let full = FullBackup::open(full_path)?;
+        write_atomically(dest.as_ref(), &[full_path, delta_path], |out| {
+            restore(&full, &delta, out)
+        })
     }
 }

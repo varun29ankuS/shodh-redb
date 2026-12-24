@@ -1,7 +1,8 @@
-use crate::compat::HashMap;
 #[cfg(not(feature = "std"))]
 use crate::compat::Mutex;
 use crate::error::StorageError;
+#[cfg(feature = "std")]
+use crate::tree_store::SnapshotHeader;
 use crate::tree_store::TransactionalMemory;
 use crate::{Key, Result, Savepoint, TypeName, Value};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -10,6 +11,8 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::mem;
 use core::mem::size_of;
+#[cfg(feature = "std")]
+use core::sync::atomic::{self, AtomicBool};
 #[cfg(feature = "logging")]
 use log::debug;
 #[cfg(feature = "std")]
@@ -103,16 +106,28 @@ struct State {
     // We need to make sure that the freed-table does not get processed for these, since they are not durable yet
     // Therefore, we hold a read transaction on their nearest durable ancestor
     //
-    // Maps non-durable transaction id -> durable ancestor
-    pending_non_durable_commits: HashMap<TransactionId, TransactionId>,
+    // The number of these commits for each durable ancestor. There can be thousands, and
+    // every commit needs to know this, so they are not stored one by one
+    pending_non_durable_commits: BTreeMap<TransactionId, u64>,
+    num_pending_non_durable_commits: usize,
     // Non-durable commits which have NOT been processed in the freed table
     unprocessed_freed_non_durable_commits: BTreeSet<TransactionId>,
+    /// Threads that wait to begin a write transaction, without compaction steps
+    #[cfg(feature = "std")]
+    waiting_writers: u64,
+    /// Write transactions begun by those
+    #[cfg(feature = "std")]
+    writers_begun: u64,
 }
 
 pub(crate) struct TransactionTracker {
     state: Mutex<State>,
     #[cfg(feature = "std")]
     live_write_transaction_available: Condvar,
+    /// The same for compaction steps, which wait separately so that they cannot
+    /// receive a notification that a writer needs
+    #[cfg(feature = "std")]
+    compaction_step_available: Condvar,
 }
 
 impl TransactionTracker {
@@ -126,30 +141,88 @@ impl TransactionTracker {
                 valid_savepoints: Default::default(),
                 persistent_savepoints: Default::default(),
                 pending_non_durable_commits: Default::default(),
+                num_pending_non_durable_commits: 0,
                 unprocessed_freed_non_durable_commits: Default::default(),
+                #[cfg(feature = "std")]
+                waiting_writers: 0,
+                #[cfg(feature = "std")]
+                writers_begun: 0,
             }),
             #[cfg(feature = "std")]
             live_write_transaction_available: Condvar::new(),
+            #[cfg(feature = "std")]
+            compaction_step_available: Condvar::new(),
         }
     }
 
     #[cfg(feature = "std")]
     pub(crate) fn start_write_transaction(&self) -> Result<TransactionId> {
+        self.start_write_transaction_unless(&AtomicBool::new(false))?
+            .ok_or_else(|| {
+                StorageError::Internal("Waiting for a write transaction was interrupted".into())
+            })
+    }
+
+    /// Like `start_write_transaction`, but returns `None` instead of waiting for
+    /// another write transaction once `interrupt` is set. After setting it, call
+    /// `wake_waiting_writers`.
+    #[cfg(feature = "std")]
+    pub(crate) fn start_write_transaction_unless(
+        &self,
+        interrupt: &AtomicBool,
+    ) -> Result<Option<TransactionId>> {
         let mut state = self.state.lock()?;
+        // If this was woken because a transaction has ended, but gives up, the
+        // wakeup is not lost: another one is live then, and wakes the next.
+        state.waiting_writers += 1;
         while state.live_write_transaction.is_some() {
+            if interrupt.load(atomic::Ordering::Acquire) {
+                state.waiting_writers -= 1;
+                return Ok(None);
+            }
             state = self.live_write_transaction_available.wait(state)?;
         }
-        if state.live_write_transaction.is_some() {
-            return Err(StorageError::Internal(
-                "Write transaction still active after condvar wait".into(),
-            ));
-        }
+        state.waiting_writers -= 1;
+        state.writers_begun += 1;
         let transaction_id = state.next_transaction_id.increment()?;
         #[cfg(feature = "logging")]
         debug!("Beginning write transaction id={transaction_id:?}");
         state.live_write_transaction = Some(transaction_id);
 
+        Ok(Some(transaction_id))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn wake_waiting_writers(&self) {
+        // With the lock, a writer cannot be between checking and waiting
+        let _state = self.state.lock();
+        self.live_write_transaction_available.notify_all();
+    }
+
+    /// Like [`start_write_transaction`](Self::start_write_transaction), but lets
+    /// the writers go first that are already waiting. Otherwise compaction steps
+    /// that follow each other closely could keep them waiting for much longer than
+    /// one step. Writers that come later do not delay it further.
+    #[cfg(feature = "std")]
+    pub(crate) fn start_compaction_step(&self) -> Result<TransactionId> {
+        let mut state = self.state.lock()?;
+        let turn = state.writers_begun + state.waiting_writers;
+        while state.live_write_transaction.is_some()
+            || (state.waiting_writers > 0 && state.writers_begun < turn)
+        {
+            state = self.compaction_step_available.wait(state)?;
+        }
+        let transaction_id = state.next_transaction_id.increment()?;
+        #[cfg(feature = "logging")]
+        debug!("Beginning compaction step id={transaction_id:?}");
+        state.live_write_transaction = Some(transaction_id);
+
         Ok(transaction_id)
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn start_compaction_step(&self) -> Result<TransactionId> {
+        self.start_write_transaction()
     }
 
     /// NOTE (`no_std`): `spin::Mutex::lock()` does not detect poisoning, so if a
@@ -196,6 +269,7 @@ impl TransactionTracker {
             Some(active_id) if active_id == id => {
                 state.live_write_transaction = None;
                 self.live_write_transaction_available.notify_one();
+                self.compaction_step_available.notify_all();
                 Ok(())
             }
             Some(active_id) => Err(StorageError::Internal(format!(
@@ -230,10 +304,11 @@ impl TransactionTracker {
         let mut state = self.state.lock()?;
         #[cfg(not(feature = "std"))]
         let mut state = self.state.lock();
-        let ids = mem::take(&mut state.pending_non_durable_commits);
-        for (_, durable_ancestor) in ids {
+        state.num_pending_non_durable_commits = 0;
+        let ancestors = mem::take(&mut state.pending_non_durable_commits);
+        for (durable_ancestor, commits) in ancestors {
             if let Some(ref_count) = state.live_read_transactions.get_mut(&durable_ancestor) {
-                *ref_count -= 1;
+                *ref_count -= commits;
                 if *ref_count == 0 {
                     state.live_read_transactions.remove(&durable_ancestor);
                 }
@@ -275,14 +350,18 @@ impl TransactionTracker {
     /// durable commit is required. Prevents unbounded memory growth.
     const MAX_PENDING_NON_DURABLE: usize = 10_000;
 
-    /// Fails if [`register_non_durable_commit`](Self::register_non_durable_commit)
-    /// would. There is only one writer, so the answer holds until it commits.
-    pub(crate) fn check_non_durable_capacity(&self) -> Result {
+    pub(crate) fn has_non_durable_capacity(&self) -> Result<bool> {
         #[cfg(feature = "std")]
         let state = self.state.lock()?;
         #[cfg(not(feature = "std"))]
         let state = self.state.lock();
-        if state.pending_non_durable_commits.len() >= Self::MAX_PENDING_NON_DURABLE {
+        Ok(state.num_pending_non_durable_commits < Self::MAX_PENDING_NON_DURABLE)
+    }
+
+    /// Fails if [`register_non_durable_commit`](Self::register_non_durable_commit)
+    /// would. There is only one writer, so the answer holds until it commits.
+    pub(crate) fn check_non_durable_capacity(&self) -> Result {
+        if !self.has_non_durable_capacity()? {
             return Err(Self::too_many_non_durable_commits());
         }
         Ok(())
@@ -304,7 +383,7 @@ impl TransactionTracker {
         let mut state = self.state.lock()?;
         #[cfg(not(feature = "std"))]
         let mut state = self.state.lock();
-        if state.pending_non_durable_commits.len() >= Self::MAX_PENDING_NON_DURABLE {
+        if state.num_pending_non_durable_commits >= Self::MAX_PENDING_NON_DURABLE {
             return Err(Self::too_many_non_durable_commits());
         }
         state
@@ -314,7 +393,10 @@ impl TransactionTracker {
             .or_insert(1);
         state
             .pending_non_durable_commits
-            .insert(id, durable_ancestor);
+            .entry(durable_ancestor)
+            .and_modify(|x| *x += 1)
+            .or_insert(1);
+        state.num_pending_non_durable_commits += 1;
         state.unprocessed_freed_non_durable_commits.insert(id);
         Ok(())
     }
@@ -418,6 +500,34 @@ impl TransactionTracker {
             .or_insert(1);
 
         Ok(id)
+    }
+
+    /// Prevents the reuse of all pages that the last durable commit needs, also
+    /// for its persistent savepoints and its history.
+    ///
+    /// They may need pages that the commit itself no longer uses. The commit has
+    /// only those that it has not removed, and what keeps their pages is released
+    /// after the commit that removes them. So it is still registered here, and
+    /// holding everything that is registered is enough.
+    ///
+    /// Each of the returned ids has to be passed to
+    /// [`deallocate_read_transaction`](Self::deallocate_read_transaction).
+    #[cfg(feature = "std")]
+    pub(crate) fn hold_durable_snapshot(
+        &self,
+        mem: &TransactionalMemory,
+    ) -> Result<(SnapshotHeader, Vec<TransactionId>)> {
+        let mut state = self.state.lock()?;
+        let snapshot = mem.durable_snapshot()?;
+        let id = snapshot.transaction_id();
+        state.live_read_transactions.entry(id).or_insert(0);
+        let mut ids = Vec::new();
+        for (id, count) in state.live_read_transactions.range_mut(..=id) {
+            *count += 1;
+            ids.push(*id);
+        }
+
+        Ok((snapshot, ids))
     }
 
     /// Atomically attempt to extend the read hold on an existing historical
@@ -602,18 +712,45 @@ impl TransactionTracker {
         #[cfg(not(feature = "std"))]
         let state = self.state.lock();
 
-        // Count durable-ancestor holds from non-durable commits.
-        let mut ancestor_holds: BTreeMap<TransactionId, u64> = BTreeMap::new();
-        for ancestor in state.pending_non_durable_commits.values() {
-            *ancestor_holds.entry(*ancestor).or_insert(0) += 1;
-        }
-
         for (id, refcount) in &state.live_read_transactions {
-            let nondurable_holds = ancestor_holds.get(id).copied().unwrap_or(0);
+            let nondurable_holds = state
+                .pending_non_durable_commits
+                .get(id)
+                .copied()
+                .unwrap_or(0);
             if *refcount > nondurable_holds {
                 return Ok(Some(*id));
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_os = "wasi")))]
+mod test {
+    use super::{TransactionId, TransactionTracker};
+
+    /// Steps follow each other without a pause here, so without a rule for whose
+    /// turn it is, the second one would begin before the writer has woken up.
+    #[test]
+    fn a_waiting_writer_goes_before_the_next_compaction_step() {
+        let tracker = TransactionTracker::new(TransactionId::new(0));
+        for _ in 0..100 {
+            let step = tracker.start_compaction_step().unwrap();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let id = tracker.start_write_transaction().unwrap();
+                    tracker.end_write_transaction(id).unwrap();
+                    id
+                });
+                while tracker.state.lock().unwrap().waiting_writers == 0 {
+                    std::thread::yield_now();
+                }
+                tracker.end_write_transaction(step).unwrap();
+                let next = tracker.start_compaction_step().unwrap();
+                tracker.end_write_transaction(next).unwrap();
+                assert!(writer.join().unwrap() < next);
+            });
+        }
     }
 }

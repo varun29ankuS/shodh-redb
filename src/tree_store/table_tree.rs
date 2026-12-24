@@ -110,7 +110,17 @@ impl TableTreeContents {
         mem: &TransactionalMemory,
         fixed_value_size: Option<usize>,
     ) -> Option<usize> {
-        if self == Self::User && mem.compression().is_enabled() {
+        self.stored_value_size_with(mem.compression().is_enabled(), fixed_value_size)
+    }
+
+    /// Like `stored_value_size`, for any file. `compressed` is whether that
+    /// database is.
+    pub(super) fn stored_value_size_with(
+        self,
+        compressed: bool,
+        fixed_value_size: Option<usize>,
+    ) -> Option<usize> {
+        if self == Self::User && compressed {
             // The size of a compressed value depends on its content
             None
         } else {
@@ -410,14 +420,14 @@ impl TableTree {
 }
 
 pub(crate) struct TableTreeMut<'txn> {
-    tree: BtreeMut<'txn, &'static str, InternalTableDefinition>,
+    pub(super) tree: BtreeMut<'txn, &'static str, InternalTableDefinition>,
     guard: Arc<TransactionGuard>,
-    mem: Arc<TransactionalMemory>,
+    pub(super) mem: Arc<TransactionalMemory>,
     // Cached updates from tables that have been closed. These must be flushed to the btree
-    pending_table_updates: HashMap<String, (Option<BtreeHeader>, u64)>,
-    freed_pages: Arc<Mutex<Vec<PageNumber>>>,
+    pub(super) pending_table_updates: HashMap<String, (Option<BtreeHeader>, u64)>,
+    pub(super) freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     allocated_pages: Arc<Mutex<PageTrackerPolicy>>,
-    contents: TableTreeContents,
+    pub(super) contents: TableTreeContents,
 }
 
 impl TableTreeMut<'_> {

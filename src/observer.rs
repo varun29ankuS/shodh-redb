@@ -12,7 +12,7 @@
 
 use crate::compat::Arc;
 
-use crate::db::CompactionProgress;
+use crate::compaction::CompactionProgress;
 use crate::ivfpq::index::TrainProgress;
 
 /// Information about a committed write transaction.
@@ -50,7 +50,7 @@ pub trait DatabaseObserver: Send + Sync + 'static {
     /// A page compaction step completed.
     fn on_compaction_step(&self, _progress: &CompactionProgress) {}
 
-    /// Page compaction finished (all pages relocated).
+    /// Compaction in steps is complete, after this many pages were relocated.
     fn on_compaction_complete(&self, _total_pages_relocated: u64) {}
 
     /// IVF-PQ training progress update.

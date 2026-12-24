@@ -1,9 +1,15 @@
+#[cfg(feature = "std")]
+use crate::Durability;
 use crate::blob_store::{BlobCompactionPolicy, BlobCompactionReport, BlobDedupConfig, BlobStats};
 use crate::cdc::CdcConfig;
-use crate::compat::Arc;
+use crate::compaction::{CompactionHandle, CompactionState};
+use crate::compat::{Arc, Mutex};
 use crate::error::{BackendError, TransactionError};
 #[cfg(feature = "std")]
 use crate::group_commit::{GroupCommitError, GroupCommitter, WriteBatch};
+#[cfg(feature = "std")]
+use crate::loss_window::Background;
+use crate::loss_window::{LossWindow, LossWindowClock, LossWindowStatus, Writer};
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
 use crate::observer::{DatabaseObserver, ObserverRef, default_observer};
@@ -20,7 +26,8 @@ use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::salvage_tree_leaves;
 use crate::tree_store::{
     Btree, BtreeHeader, CompressionConfig, InternalTableDefinition, PAGE_SIZE, PageHint,
-    PageNumber, ShrinkPolicy, TableTree, TableTreeContents, TableType, TransactionalMemory,
+    PageNumber, ReclaimSpace, ShrinkPolicy, TableTree, TableTreeContents, TableType,
+    TransactionalMemory,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -31,18 +38,17 @@ use crate::{ReadTransaction, Result, WriteTransaction};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-#[cfg(feature = "std")]
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
 use core::marker::PhantomData;
+use core::time::Duration;
 
 #[cfg(feature = "std")]
 use std::fs::{File, OpenOptions};
 #[cfg(feature = "std")]
 use std::path::Path;
 #[cfg(feature = "std")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(feature = "std")]
 use crate::tree_store::file_backend::FileBackend;
@@ -402,15 +408,6 @@ pub struct SalvageReport {
     pub duration: Duration,
 }
 
-/// Progress report from a single compaction step.
-#[derive(Debug, Clone, Copy)]
-pub struct CompactionProgress {
-    /// Number of pages relocated in this step
-    pub pages_relocated: u64,
-    /// Whether compaction is complete (no more pages to relocate)
-    pub complete: bool,
-}
-
 /// Information regarding the usage of the in-memory cache
 ///
 /// Note: hit/miss/eviction metrics are only collected when the "`cache_metrics`" feature is enabled.
@@ -742,17 +739,21 @@ pub struct TransactionInfo {
 }
 
 pub struct Database {
-    mem: Arc<TransactionalMemory>,
-    transaction_tracker: Arc<TransactionTracker>,
+    pub(crate) mem: Arc<TransactionalMemory>,
+    pub(crate) transaction_tracker: Arc<TransactionTracker>,
+    pub(crate) compaction: Mutex<CompactionState>,
     blob_dedup_config: BlobDedupConfig,
     cdc_config: CdcConfig,
     history_retention: u64,
     blob_compaction_policy: BlobCompactionPolicy,
-    observer: ObserverRef,
+    pub(crate) observer: ObserverRef,
     #[cfg(feature = "metrics")]
-    db_metrics: Arc<DbMetrics>,
+    pub(crate) db_metrics: Arc<DbMetrics>,
     #[cfg(feature = "std")]
     group_committer: GroupCommitter,
+    loss_window: Option<Arc<LossWindow>>,
+    #[cfg(feature = "std")]
+    background: Option<Background>,
 }
 
 impl ReadableDatabase for Database {
@@ -801,6 +802,11 @@ impl Database {
 
     pub(crate) fn get_memory(&self) -> Arc<TransactionalMemory> {
         self.mem.clone()
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn get_transaction_tracker(&self) -> &Arc<TransactionTracker> {
+        &self.transaction_tracker
     }
 
     #[cfg(feature = "std")]
@@ -941,83 +947,6 @@ impl Database {
         Ok(all_corruptions)
     }
 
-    /// Creates a consistent backup of the database at the given path.
-    ///
-    /// The backup captures the last durable commit. The resulting file is a
-    /// valid redb database -- open it with [`Database::open`] (recommended,
-    /// handles any needed repair) or [`Builder::open`].
-    ///
-    /// # Blocking
-    ///
-    /// **This method blocks writers for the duration of the copy.** Read
-    /// transactions are unaffected and proceed concurrently.
-    ///
-    /// This is a deliberate change from the previous behaviour, which claimed
-    /// not to block writers and was not correct. `backup` copies the file
-    /// byte-for-byte via `read_raw`, reading the header at the start and the
-    /// remaining pages progressively afterwards -- it is not a point-in-time
-    /// snapshot. A read hold prevents pages from being *reclaimed*, but nothing
-    /// prevents the file itself from advancing underneath the copy: a
-    /// concurrent commit reallocates free pages, writes them, mutates region
-    /// headers in place, and can resize the file via `try_shrink` after
-    /// `raw_len()` was sampled. The result was a file whose header and
-    /// structure verified but whose leaf pages did not match their checksums --
-    /// a silently corrupt backup, produced exactly when a backup matters most.
-    ///
-    /// Holding the write lock removes the whole class: no commit can run, so no
-    /// page is freed, reallocated, or rewritten, and the file cannot change
-    /// length while it is being read. Correctness here outranks concurrency --
-    /// a backup that blocks is strictly better than one that lies.
-    ///
-    /// For a non-blocking snapshot, take a savepoint and copy at your leisure,
-    /// or run the backup against a quiesced database.
-    #[cfg(feature = "std")]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn backup(&self, path: impl AsRef<Path>) -> Result<(), StorageError> {
-        const CHUNK_SIZE: usize = 1024 * 1024; // 1 MB
-
-        // Acquire the write lock and hold it for the whole copy. Every mutation
-        // path -- commit, process_freed_pages, the allocator, try_shrink -- runs
-        // under this lock, so taking it freezes the on-disk state. The
-        // transaction is aborted at the end; it writes nothing.
-        //
-        // A read hold alone is insufficient. See the doc comment above.
-        let freeze_txn = self.begin_write().map_err(|e| e.into_storage_error())?;
-
-        let result = self.backup_locked(path.as_ref(), CHUNK_SIZE);
-
-        // Abort regardless of outcome so the write lock is always released.
-        let abort_result = freeze_txn.abort();
-        result.and(abort_result)
-    }
-
-    /// Copy the frozen database file. Caller must hold the write lock.
-    #[cfg(feature = "std")]
-    #[allow(clippy::cast_possible_truncation)]
-    fn backup_locked(&self, path: &Path, chunk_size: usize) -> Result<(), StorageError> {
-        use std::io::Write;
-
-        let file_len = self.mem.raw_len()?;
-        let mut dest = File::create(path).map_err(|e| StorageError::Io(BackendError::Io(e)))?;
-        let mut buf = vec![0u8; chunk_size];
-        let mut offset = 0u64;
-
-        while offset < file_len {
-            let remaining = (file_len - offset) as usize;
-            let to_read = remaining.min(chunk_size);
-            let chunk = &mut buf[..to_read];
-            self.mem.read_raw(offset, chunk)?;
-            dest.write_all(chunk)
-                .map_err(|e| StorageError::Io(BackendError::Io(e)))?;
-            offset += to_read as u64;
-        }
-
-        dest.sync_all()
-            .map_err(|e| StorageError::Io(BackendError::Io(e)))?;
-
-        Ok(())
-    }
-
     /// Verifies the integrity of a backup (or any redb database file) without modifying it.
     ///
     /// This is a standalone function that does not require an open [`Database`].
@@ -1041,7 +970,7 @@ impl Database {
         );
 
         let (mem, header_valid) =
-            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, CompressionConfig::None)?;
+            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, None)?;
 
         if level == VerifyLevel::Header {
             return Ok(VerifyReport {
@@ -1120,8 +1049,12 @@ impl Database {
             crate::tree_store::file_backend::FileBackend::new_internal(file, true)?,
         );
 
-        let (mem, _header_valid) =
-            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, CompressionConfig::None)?;
+        let (mem, _header_valid) = TransactionalMemory::new_for_verify(
+            backend,
+            PAGE_SIZE,
+            None,
+            Some(CompressionConfig::None),
+        )?;
         let mem = Arc::new(mem);
 
         // 2. Discover tables from the data root (user table tree)
@@ -1382,6 +1315,10 @@ impl Database {
     /// durable if they pass the check. If they do not, they are rolled back, and this returns
     /// `Ok(false)`.
     pub fn check_integrity(&mut self) -> Result<bool, DatabaseError> {
+        self.with_background_paused(Self::check_integrity_paused)
+    }
+
+    fn check_integrity_paused(&mut self) -> Result<bool, DatabaseError> {
         if Arc::get_mut(&mut self.mem).is_none() {
             return Err(DatabaseError::Storage(StorageError::invalid_config(
                 "check_integrity() requires exclusive database access, but other references to the memory exist",
@@ -1532,6 +1469,10 @@ impl Database {
     }
 
     pub fn compact(&mut self) -> Result<bool, CompactionError> {
+        self.with_background_paused(Self::compact_paused)
+    }
+
+    fn compact_paused(&mut self) -> Result<bool, CompactionError> {
         // Savepoints also hold a read reference, so check for them first. This
         // has to be done before beginning a transaction, which would block
         // forever if the caller still has the one that created the savepoint.
@@ -1894,43 +1835,32 @@ impl Database {
         })
     }
 
-    /// Starts an incremental online compaction that allows concurrent readers.
+    /// Starts compacting the database in small steps, while it is in use.
     ///
-    /// Unlike [`compact()`](Self::compact) which requires `&mut self` and blocks
-    /// all readers, this method takes `&self` and performs compaction in small steps.
-    /// Each step briefly acquires a write lock, relocates a batch of pages, and releases
-    /// it -- allowing read transactions to proceed between steps.
+    /// Unlike [`compact()`](Self::compact), this takes `&self`. Reading goes on during
+    /// a step, and writing between the steps. The caller limits how long each step
+    /// takes. See [`CompactionHandle`] for what a step can take beyond that.
     ///
-    /// Persistent and ephemeral savepoints are not allowed during compaction because
-    /// they pin old page versions indefinitely.
+    /// If an earlier compaction was not completed, this continues it. Fails if there
+    /// is a savepoint, because savepoints need the old pages.
     ///
     /// # Example
     ///
     /// ```no_run
     /// # use shodh_redb::Database;
     /// let db = Database::create("my.db").unwrap();
-    /// let handle = db.start_compaction().unwrap();
-    /// let total = handle.run().unwrap();
-    /// println!("Relocated {} pages", total);
+    /// let compaction = db.start_compaction().unwrap();
+    /// let steps = compaction.run().unwrap();
+    /// println!("Finished after {steps} steps");
     /// ```
     pub fn start_compaction(&self) -> core::result::Result<CompactionHandle<'_>, CompactionError> {
-        // Check for persistent savepoints (they pin old page versions forever)
-        let txn = self.begin_write().map_err(|e| e.into_storage_error())?;
-        if txn.list_persistent_savepoints()?.next().is_some() {
-            txn.abort().map_err(CompactionError::Storage)?;
+        if self.transaction_tracker.any_persistent_savepoint_exists()? {
             return Err(CompactionError::PersistentSavepointExists);
         }
-        if self
-            .transaction_tracker
-            .any_savepoint_exists()
-            .map_err(CompactionError::Storage)?
-        {
-            txn.abort().map_err(CompactionError::Storage)?;
+        if self.transaction_tracker.any_savepoint_exists()? {
             return Err(CompactionError::EphemeralSavepointExists);
         }
-        txn.abort().map_err(CompactionError::Storage)?;
-
-        Ok(CompactionHandle { db: self })
+        Ok(CompactionHandle::new(self))
     }
 
     /// Starts online blob compaction that allows concurrent readers between
@@ -2018,57 +1948,6 @@ impl Database {
             config,
         )
         .map_err(DatabaseError::from)
-    }
-
-    /// Export a logical incremental snapshot of all key/value changes since
-    /// `since_txn`.
-    ///
-    /// Requires [`Builder::set_history_retention()`] > 0 and `since_txn` must
-    /// still be within the retention window.
-    #[cfg(feature = "std")]
-    pub fn export_incremental(
-        &self,
-        since_txn: u64,
-    ) -> core::result::Result<crate::incremental::IncrementalSnapshot, StorageError> {
-        crate::incremental::export_incremental(self, since_txn)
-    }
-
-    /// Apply an incremental snapshot to this database.
-    ///
-    /// Performs a logical replay: upserted entries are inserted, deleted
-    /// entries are removed, and dropped tables are deleted. Executes as a
-    /// single atomic write transaction.
-    #[cfg(feature = "std")]
-    pub fn import_incremental(
-        &self,
-        snapshot: &crate::incremental::IncrementalSnapshot,
-    ) -> core::result::Result<crate::incremental::IncrementalImportReport, StorageError> {
-        crate::incremental::import_incremental(self, snapshot)
-    }
-
-    /// Write an incremental delta file containing only changes since `since_txn`.
-    ///
-    /// The destination file is a portable delta (not a valid database file)
-    /// that can be applied with [`apply_incremental_backup()`](Self::apply_incremental_backup).
-    #[cfg(feature = "std")]
-    pub fn backup_incremental(
-        &self,
-        dest: impl AsRef<std::path::Path>,
-        since_txn: u64,
-    ) -> core::result::Result<crate::incremental::IncrementalBackupReport, StorageError> {
-        crate::incremental::backup_incremental(self, dest.as_ref(), since_txn)
-    }
-
-    /// Apply an incremental delta file produced by [`backup_incremental()`](Self::backup_incremental).
-    ///
-    /// Reads the file, verifies its SHA-256 integrity, and performs a logical
-    /// import identical to [`import_incremental()`](Self::import_incremental).
-    #[cfg(feature = "std")]
-    pub fn apply_incremental_backup(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> core::result::Result<crate::incremental::IncrementalImportReport, StorageError> {
-        crate::incremental::apply_incremental_backup(self, path.as_ref())
     }
 
     #[cfg_attr(not(debug_assertions), expect(dead_code))]
@@ -2434,6 +2313,7 @@ impl Database {
         let mut db = Database {
             mem,
             transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
+            compaction: Mutex::default(),
             blob_dedup_config: blob_dedup_config.clone(),
             cdc_config,
             history_retention,
@@ -2443,6 +2323,9 @@ impl Database {
             db_metrics,
             #[cfg(feature = "std")]
             group_committer: GroupCommitter::new(),
+            loss_window: None,
+            #[cfg(feature = "std")]
+            background: None,
         };
 
         // Restore the tracker state for any persistent savepoints
@@ -2653,38 +2536,172 @@ impl Database {
     /// Returns a [`WriteTransaction`] which may be used to read/write to the database. Only a single
     /// write may be in progress at a time. If a write is in progress, this function will block
     /// until it completes.
+    ///
+    /// If making earlier commits durable in the background has failed, see
+    /// [`Builder::set_max_loss_window`], this returns the error once, unless they have
+    /// become durable since.
     pub fn begin_write(&self) -> Result<WriteTransaction, TransactionError> {
-        if self.mem.should_reclaim_space()? {
-            self.start_write()?
-                .commit_to_reclaim_space()
-                .map_err(CommitError::into_storage_error)?;
+        if let Some(loss_window) = &self.loss_window {
+            loss_window.report_error()?;
+        }
+        match self.mem.should_reclaim_space()? {
+            ReclaimSpace::No => {}
+            ReclaimSpace::IfPossible => self.reclaim_space(false)?,
+            ReclaimSpace::Urgent => self.reclaim_space(true)?,
         }
         self.start_write()
     }
 
-    fn start_write(&self) -> Result<WriteTransaction, TransactionError> {
-        // Fail early if there has been an I/O error -- nothing can be committed in that case
-        self.mem.check_io_errors()?;
-        // Likewise if an earlier commit failed part way through
-        if self.mem.storage_failure() {
-            return Err(StorageError::RecoveryRequired.into());
+    /// Releases what earlier transactions have freed, if that is possible now. If it
+    /// is `urgent`, this removes history snapshots that prevent it.
+    fn reclaim_space(&self, urgent: bool) -> Result<(), TransactionError> {
+        self.release_freed_pages(urgent)?;
+        if !urgent || !self.mem.is_short_of_space()? {
+            return Ok(());
         }
-        let guard = TransactionGuard::new_write(
-            self.transaction_tracker.start_write_transaction()?,
-            self.transaction_tracker.clone(),
-        );
-        WriteTransaction::new(
-            guard,
-            self.transaction_tracker.clone(),
-            self.mem.clone(),
-            self.blob_dedup_config.clone(),
-            self.cdc_config.clone(),
-            self.history_retention,
-            Arc::clone(&self.observer),
+        // Every round removes at least one snapshot
+        loop {
+            let txn = self.start_write()?;
+            if !txn.is_held_by_history()? {
+                txn.abort()?;
+                return Ok(());
+            }
+            match txn
+                .commit_to_drop_history()
+                .map_err(CommitError::into_storage_error)
+            {
+                Ok(()) => {}
+                Err(StorageError::OutOfSpace) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            self.release_freed_pages(true)?;
+            if self.mem.can_insert()? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn release_freed_pages(&self, urgent: bool) -> Result<(), TransactionError> {
+        let mut txn = self.start_write()?;
+        let mut releasable = txn.pending_frees(1)?.releasable_lists > 0;
+        if (urgent || !releasable) && self.mem.has_pending_non_durable_commit() {
+            // The last durable commit still needs the pages
+            txn.make_earlier_commits_durable()?;
+            txn = self.start_write()?;
+            releasable = txn.pending_frees(1)?.releasable_lists > 0;
+        }
+        if !releasable {
+            // A reader needs them. An empty commit would only use more pages.
+            txn.abort()?;
+            self.mem.allow_reclaiming_space();
+            return Ok(());
+        }
+        match txn
+            .commit_to_reclaim_space()
+            .map_err(CommitError::into_storage_error)
+        {
+            // The transaction that follows may still fit
+            Ok(()) | Err(StorageError::OutOfSpace) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn start_write(&self) -> Result<WriteTransaction, TransactionError> {
+        Ok(self.writer().begin()?)
+    }
+
+    /// Begins the transaction of a compaction step, after other waiting writers.
+    pub(crate) fn start_compaction_step(&self) -> Result<WriteTransaction, TransactionError> {
+        Ok(self
+            .writer()
+            .begin_with(TransactionTracker::start_compaction_step)?)
+    }
+
+    pub(crate) fn writer(&self) -> Writer {
+        Writer {
+            mem: self.mem.clone(),
+            transaction_tracker: self.transaction_tracker.clone(),
+            blob_dedup_config: self.blob_dedup_config.clone(),
+            cdc_config: self.cdc_config.clone(),
+            history_retention: self.history_retention,
+            observer: Arc::clone(&self.observer),
             #[cfg(feature = "metrics")]
-            Arc::clone(&self.db_metrics),
-        )
-        .map_err(|e| e.into())
+            db_metrics: Arc::clone(&self.db_metrics),
+            loss_window: self.loss_window.clone(),
+        }
+    }
+
+    /// Makes all commits durable that are not durable yet, such as those with
+    /// [`Durability::None`](crate::Durability::None) or within a loss window.
+    /// Returns whether there were any. If not, this does not access the storage.
+    ///
+    /// Like [`Self::begin_write`], this waits for an open write transaction to end.
+    /// On `no_std` it fails with [`StorageError::LockTimeout`] if that takes too long.
+    ///
+    /// If this failed in the background before, and no write has returned that error
+    /// yet, this returns it without trying again.
+    ///
+    /// Dropping the database does this too, but cannot return an error.
+    pub fn make_durable(&self) -> Result<bool> {
+        if let Some(loss_window) = &self.loss_window {
+            loss_window.report_error()?;
+        }
+        self.writer().make_durable()
+    }
+
+    /// Whether [`Self::make_durable`] has to be called now in order to keep the
+    /// loss window, see [`Builder::set_max_loss_window_with_clock`]. This is the
+    /// case once the oldest commit that is not durable is half as old as the window.
+    ///
+    /// Always `false` without a loss window.
+    pub fn is_durability_due(&self) -> bool {
+        self.loss_window
+            .as_ref()
+            .is_some_and(|loss_window| loss_window.is_due())
+    }
+
+    /// Which commits a power cut would undo now, and whether the loss window was
+    /// kept so far. `None` without a loss window.
+    pub fn loss_window_status(&self) -> Option<LossWindowStatus> {
+        self.loss_window
+            .as_ref()
+            .map(|loss_window| loss_window.status())
+    }
+
+    fn start_loss_window(mut self, window: Duration, clock: LossWindowClock) -> Result<Self> {
+        let loss_window = Arc::new(LossWindow::new(window, clock)?);
+        self.loss_window = Some(loss_window.clone());
+        #[cfg(feature = "std")]
+        if matches!(clock, LossWindowClock::Background) {
+            self.background = Some(Background::start(loss_window, self.writer())?);
+        }
+        Ok(self)
+    }
+
+    /// Calls `f` while nothing else uses the database.
+    fn with_background_paused<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(feature = "std")]
+        if let Some(background) = &self.background {
+            background.pause(&self.transaction_tracker);
+        }
+        // After a panic the thread has to go on, too
+        #[cfg(feature = "std")]
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        #[cfg(not(feature = "std"))]
+        let result = f(self);
+        // An integrity check may have undone them
+        if let Some(loss_window) = &self.loss_window
+            && !self.mem.has_pending_non_durable_commit()
+        {
+            loss_window.forget_pending();
+        }
+        #[cfg(feature = "std")]
+        if let Some(background) = &self.background {
+            background.resume(self.writer());
+        }
+        #[cfg(feature = "std")]
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        result
     }
 
     /// Returns the observer registered with this database.
@@ -2869,7 +2886,14 @@ impl Database {
                 }
             }
 
-            let txn = match self.begin_write() {
+            // The caller of `submit_write_batch` relies on this being durable, and
+            // a batch could not ask for it
+            let txn = self.begin_write().and_then(|mut txn| {
+                txn.set_durability(Durability::Immediate)
+                    .map_err(|error| StorageError::Internal(error.to_string()))?;
+                Ok(txn)
+            });
+            let txn = match txn {
                 Ok(txn) => txn,
                 Err(e) => {
                     let msg = e.into_storage_error().to_string();
@@ -2994,6 +3018,13 @@ impl Drop for Database {
             }
         };
 
+        // This does not wait for a write transaction. When panicking, it is the
+        // last opportunity to make commits durable.
+        #[cfg(feature = "std")]
+        if let Some(background) = &mut self.background {
+            background.stop(&self.transaction_tracker, is_panicking);
+        }
+
         if !is_panicking && self.ensure_allocator_state_table_and_trim().is_err() {
             #[cfg(feature = "logging")]
             warn!("Failed to write allocator state table. Repair may be required at restart.");
@@ -3003,92 +3034,6 @@ impl Drop for Database {
             #[cfg(feature = "logging")]
             warn!("Failed to flush database file. Repair may be required at restart.");
         }
-    }
-}
-
-/// Handle for an incremental online compaction.
-///
-/// Created by [`Database::start_compaction()`]. Each call to [`step()`](Self::step)
-/// briefly acquires a write transaction, relocates a batch of pages from the highest
-/// file offsets to lower ones, and commits -- allowing concurrent readers to proceed
-/// between steps.
-///
-/// Use [`run()`](Self::run) to loop until compaction is complete.
-pub struct CompactionHandle<'db> {
-    db: &'db Database,
-}
-
-impl CompactionHandle<'_> {
-    /// Performs one compaction step: flushes pending frees, relocates a batch of pages,
-    /// then reclaims the freed space.
-    ///
-    /// Returns [`CompactionProgress`] indicating how many pages were moved and whether
-    /// compaction is complete.
-    pub fn step(&self) -> core::result::Result<CompactionProgress, CompactionError> {
-        // Phase 1: Flush pending frees via a 2-phase commit
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        txn.set_two_phase_commit(true);
-        txn.commit().map_err(|e| e.into_storage_error())?;
-
-        // Phase 2: Relocate pages
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        let relocated = txn.compact_pages()?;
-        if relocated {
-            txn.commit().map_err(|e| e.into_storage_error())?;
-        } else {
-            txn.abort()?;
-            return Ok(CompactionProgress {
-                pages_relocated: 0,
-                complete: true,
-            });
-        }
-
-        // Phase 3: Two more 2-phase commits to process freed pages and shrink the file.
-        // The first commit reclaims relocated pages; the second handles pages freed by
-        // the data-freed tree itself (which is a system table whose own pages may move).
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        txn.set_two_phase_commit(true);
-        txn.set_shrink_policy(ShrinkPolicy::Maximum);
-        txn.commit().map_err(|e| e.into_storage_error())?;
-
-        let mut txn = self.db.begin_write().map_err(|e| e.into_storage_error())?;
-        txn.set_two_phase_commit(true);
-        txn.set_shrink_policy(ShrinkPolicy::Maximum);
-        txn.commit().map_err(|e| e.into_storage_error())?;
-
-        let progress = CompactionProgress {
-            pages_relocated: 1, // at least one batch was relocated
-            complete: false,
-        };
-        self.db.observer.on_compaction_step(&progress);
-        #[cfg(feature = "metrics")]
-        self.db
-            .db_metrics
-            .compaction_pages_relocated
-            .fetch_add(1, portable_atomic::Ordering::Relaxed);
-        Ok(progress)
-    }
-
-    /// Runs compaction to completion, returning the total number of steps performed.
-    ///
-    /// Compaction is bounded to at most 10,000 steps to prevent non-convergence
-    /// from causing an infinite loop. If the limit is reached, the compaction
-    /// stops and returns the number of steps completed so far.
-    pub fn run(&self) -> core::result::Result<u64, CompactionError> {
-        const MAX_STEPS: u64 = 10_000;
-        let mut steps = 0u64;
-        loop {
-            let progress = self.step()?;
-            if progress.complete {
-                break;
-            }
-            steps += 1;
-            if steps >= MAX_STEPS {
-                break;
-            }
-        }
-        self.db.observer.on_compaction_complete(steps);
-        Ok(steps)
     }
 }
 
@@ -3302,6 +3247,7 @@ pub struct Builder {
     read_verification_callback: Option<Arc<ReadVerificationCallback>>,
     observer: Option<ObserverRef>,
     blob_compaction_policy: BlobCompactionPolicy,
+    loss_window: Option<(Duration, LossWindowClock)>,
 }
 
 impl Builder {
@@ -3331,6 +3277,7 @@ impl Builder {
             read_verification_callback: None,
             observer: None,
             blob_compaction_policy: BlobCompactionPolicy::default(),
+            loss_window: None,
         };
 
         result.set_cache_size(Self::default_cache_size());
@@ -3506,6 +3453,93 @@ impl Builder {
         self
     }
 
+    /// Limit how much a power cut can undo to the commits of the last `window`,
+    /// without syncing every commit.
+    ///
+    /// Commits then return before they are durable. A background thread makes them
+    /// durable together, also if no more commits follow. A power cut can only undo
+    /// the newest commits: what is left is always the state after one of them, with
+    /// everything that was committed before it.
+    ///
+    /// The age of a commit counts from when [`WriteTransaction::commit`] is called.
+    /// The thread begins to make commits durable when the oldest is half as old as
+    /// the window, which leaves the other half for the sync. **This can fail to keep
+    /// the window** if one write transaction stays open for longer than that, since
+    /// syncing has to wait for it, or if the storage takes longer. The first commit
+    /// after that is durable itself, and [`Database::loss_window_status`] reports it.
+    ///
+    /// These commits are still durable when they return:
+    /// * with [`WriteTransaction::set_durability`] and `Durability::Immediate`
+    /// * with two-phase commit, quick-repair, or if they create or delete a persistent
+    ///   savepoint
+    /// * [`Database::submit_write_batch`], as well as compaction
+    ///
+    /// All other commits are covered by the window, including `Durability::None`.
+    ///
+    /// Other writers can continue during most of the sync, unless it lasts until 3/4 of
+    /// the window. Then the next commit syncs too, and they have to wait.
+    ///
+    /// If making commits durable fails in the background, the next
+    /// [`Database::begin_write`] returns the error, and
+    /// [`Database::loss_window_status`] keeps it. As always, the database has to be
+    /// reopened after an I/O error, and is then back at the last durable commit.
+    ///
+    /// With [`Self::set_history_retention`], there is only one snapshot for all
+    /// commits that become durable together. Databases that are opened read-only
+    /// ignore the window.
+    ///
+    /// Opening fails if `window` is zero, or if threads are not supported, as on
+    /// WebAssembly. Use [`Self::set_max_loss_window_with_clock`] there.
+    #[cfg(feature = "std")]
+    pub fn set_max_loss_window(&mut self, window: Duration) -> &mut Self {
+        self.loss_window = Some((window, LossWindowClock::Background));
+        self
+    }
+
+    /// Like `set_max_loss_window`, but without a background thread, and therefore
+    /// also for `no_std`.
+    ///
+    /// `clock` returns the time since any fixed moment, such as the start of the
+    /// device. It must never go backwards.
+    ///
+    /// **The application has to call [`Database::make_durable`] when
+    /// [`Database::is_durability_due`] returns `true`.** To keep the window, ask at
+    /// least every quarter of it, which leaves another quarter for the sync. A commit
+    /// that is due does it by itself, but the last commits before a pause would
+    /// otherwise stay volatile.
+    ///
+    /// ```
+    /// # use shodh_redb::{Builder, StorageError};
+    /// # use shodh_redb::backends::InMemoryBackend;
+    /// # use std::time::Duration;
+    /// # fn uptime() -> Duration { Duration::from_secs(1) }
+    /// # fn main() -> Result<(), shodh_redb::Error> {
+    /// let db = Builder::new()
+    ///     .set_max_loss_window_with_clock(Duration::from_secs(1), uptime)
+    ///     .create_with_backend(InMemoryBackend::new())?;
+    /// // In the main loop:
+    /// if db.is_durability_due() {
+    ///     db.make_durable()?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_max_loss_window_with_clock(
+        &mut self,
+        window: Duration,
+        clock: fn() -> Duration,
+    ) -> &mut Self {
+        self.loss_window = Some((window, LossWindowClock::Custom(clock)));
+        self
+    }
+
+    fn start_loss_window(&self, db: Database) -> Result<Database, DatabaseError> {
+        match self.loss_window {
+            Some((window, clock)) => Ok(db.start_loss_window(window, clock)?),
+            None => Ok(db),
+        }
+    }
+
     /// Set the advisory policy used by
     /// [`Database::should_compact_blobs()`](crate::Database::should_compact_blobs).
     ///
@@ -3659,6 +3693,12 @@ impl Builder {
     /// [`Database::begin_read_at()`] or [`Database::begin_read_at_time()`].
     /// Old snapshots beyond this limit are pruned automatically.
     ///
+    /// On storage of [fixed capacity](crate::StorageBackend::capacity), there can be
+    /// fewer. If a transaction has failed with [`StorageError::OutOfSpace`] because the
+    /// snapshots keep old pages in use, and less than about a quarter of the storage is
+    /// free, the next one first removes the older half of them, or more if that is not
+    /// enough for a small insert.
+    ///
     /// The default is `0` (disabled, zero overhead).
     pub fn set_history_retention(&mut self, max_snapshots: u64) -> &mut Self {
         self.history_retention = max_snapshots;
@@ -3731,6 +3771,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     /// Opens an existing redb database.
@@ -3758,6 +3799,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     /// Opens an existing redb database.
@@ -3809,6 +3851,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     /// Open an existing or create a new database with the given backend.
@@ -3836,6 +3879,7 @@ impl Builder {
             #[cfg(feature = "metrics")]
             Self::resolve_metrics(),
         )
+        .and_then(|db| self.start_loss_window(db))
     }
 
     fn resolve_observer(&self) -> ObserverRef {

@@ -1,9 +1,10 @@
 // SIMD/scalar parity validation tests.
 //
-// The scalar fallback functions are private, so we validate parity indirectly:
-// mathematical properties and known-value computations that would fail if the
-// SIMD fast path diverged from the scalar reference. We also sweep dimensions
-// that exercise exact SIMD chunks, tail-only paths, and chunk+tail remainders.
+// The scalar functions of the crate are private, so the first part validates
+// parity indirectly: mathematical properties and known values that would fail
+// if the SIMD path diverged. The last part compares with scalar references
+// written here, for every length up to 70, unaligned slices and special values.
+// The tests run on every architecture and check whichever path it selects.
 
 use shodh_redb::*;
 
@@ -395,5 +396,308 @@ fn distance_metric_enum_dispatch() {
         let enum_val = DistanceMetric::Manhattan.compute(&a, &b);
         let direct_val = manhattan_distance(&a, &b);
         assert_close(enum_val, direct_val, 1e-6);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison with scalar references: all lengths, alignments, special values
+// ---------------------------------------------------------------------------
+
+type Distance = fn(&[f32], &[f32]) -> f32;
+
+fn scalar_dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0;
+    for i in 0..a.len() {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+fn scalar_euclidean_sq(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0;
+    for i in 0..a.len() {
+        sum += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    sum
+}
+
+fn scalar_manhattan(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0;
+    for i in 0..a.len() {
+        sum += (a[i] - b[i]).abs();
+    }
+    sum
+}
+
+fn scalar_cosine(a: &[f32], b: &[f32]) -> f32 {
+    let denom = scalar_dot(a, a).sqrt() * scalar_dot(b, b).sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        (scalar_dot(a, b) / denom).clamp(-1.0, 1.0)
+    }
+}
+
+fn scalar_hamming(a: &[u8], b: &[u8]) -> u32 {
+    let mut sum = 0;
+    for i in 0..a.len() {
+        sum += (a[i] ^ b[i]).count_ones();
+    }
+    sum
+}
+
+/// `(name, function under test, scalar reference)`
+const DISTANCES: [(&str, Distance, Distance); 4] = [
+    ("dot_product", dot_product, scalar_dot),
+    (
+        "euclidean_distance_sq",
+        euclidean_distance_sq,
+        scalar_euclidean_sq,
+    ),
+    ("manhattan_distance", manhattan_distance, scalar_manhattan),
+    ("cosine_similarity", cosine_similarity, scalar_cosine),
+];
+
+/// NaN must match NaN and an infinity the same infinity. Finite values must be
+/// as close as the other parity tests demand.
+#[track_caller]
+fn assert_same(actual: f32, expected: f32, context: &str) {
+    if expected.is_nan() {
+        assert!(actual.is_nan(), "{context}: expected NaN, got {actual}");
+    } else if expected.is_infinite() {
+        assert_eq!(actual, expected, "{context}");
+    } else {
+        assert!(
+            actual.is_finite(),
+            "{context}: expected {expected}, got {actual}"
+        );
+        assert_close(actual, expected, 1e-5);
+    }
+}
+
+#[test]
+fn all_lengths_and_alignments_match_scalar() {
+    // NaN around the slices: reading outside of them would change the result.
+    for len in 0..=70 {
+        for (offset_a, offset_b) in [(0, 0), (1, 0), (0, 3), (2, 1), (3, 3)] {
+            let mut a = vec![f32::NAN; len + 8];
+            let mut b = vec![f32::NAN; len + 8];
+            a[offset_a..offset_a + len].copy_from_slice(&make_vector(len, 7));
+            b[offset_b..offset_b + len].copy_from_slice(&make_vector(len, 8));
+            let a = &a[offset_a..offset_a + len];
+            let b = &b[offset_b..offset_b + len];
+            for (name, function, reference) in DISTANCES {
+                let context = format!("{name} len={len} offsets={offset_a},{offset_b}");
+                assert_same(function(a, b), reference(a, b), &context);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_element_counts_exactly_once() {
+    for len in 1..=70 {
+        for i in 0..len {
+            let mut a = vec![0.0f32; len];
+            let mut b = vec![0.0f32; len];
+            a[i] = 3.0;
+            b[i] = -5.0;
+            let context = format!("len={len} i={i}");
+            assert_eq!(dot_product(&a, &b), -15.0, "{context}");
+            assert_eq!(euclidean_distance_sq(&a, &b), 64.0, "{context}");
+            assert_eq!(manhattan_distance(&a, &b), 8.0, "{context}");
+            assert_eq!(cosine_similarity(&a, &b), -1.0, "{context}");
+        }
+    }
+}
+
+#[test]
+fn nan_and_infinity_match_scalar_at_every_position() {
+    const INF: f32 = f32::INFINITY;
+    // Only cases whose result does not depend on the order of summation.
+    let cases = [
+        (f32::NAN, 0.5),
+        (0.5, f32::NAN),
+        (INF, 0.5),
+        (-INF, 0.5),
+        (0.5, -INF),
+        (INF, INF),
+        (INF, -INF),
+        (INF, 0.0),
+        (f32::MAX, f32::MAX),
+        (f32::MAX, -f32::MAX),
+    ];
+    for len in 1..=70 {
+        for i in 0..len {
+            let mut a = make_vector(len, 9);
+            let mut b = make_vector(len, 10);
+            for (x, y) in cases {
+                a[i] = x;
+                b[i] = y;
+                for (name, function, reference) in DISTANCES {
+                    let context = format!("{name} len={len} i={i} values={x},{y}");
+                    assert_same(function(&a, &b), reference(&a, &b), &context);
+                }
+                for metric in [
+                    DistanceMetric::Cosine,
+                    DistanceMetric::EuclideanSq,
+                    DistanceMetric::DotProduct,
+                    DistanceMetric::Manhattan,
+                ] {
+                    assert!(metric.compute(&a, &b).is_finite(), "{metric} len={len}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn opposite_infinities_give_nan() {
+    for len in 2..=70 {
+        for i in 1..len {
+            let mut a = make_vector(len, 11);
+            a[0] = f32::INFINITY;
+            a[i] = f32::NEG_INFINITY;
+            assert!(dot_product(&a, &vec![1.0; len]).is_nan(), "len={len} i={i}");
+        }
+    }
+}
+
+#[test]
+fn denormals_are_not_flushed_to_zero() {
+    for len in 0..=70usize {
+        // Sums of denormals are exact, so the results must be identical.
+        let tiny: Vec<f32> = (0..len).map(|i| f32::from_bits(i as u32 + 1)).collect();
+        let expected = f32::from_bits((len * (len + 1) / 2) as u32);
+        assert_eq!(dot_product(&tiny, &vec![1.0; len]), expected, "len={len}");
+        assert_eq!(
+            manhattan_distance(&tiny, &vec![0.0; len]),
+            expected,
+            "len={len}"
+        );
+
+        // 2^-70 is a normal number, but its square 2^-140 is not.
+        let small = vec![f32::from_bits((127 - 70) << 23); len];
+        let expected = f32::from_bits((len as u32) << (149 - 140));
+        assert_eq!(dot_product(&small, &small), expected, "len={len}");
+        assert_eq!(
+            euclidean_distance_sq(&small, &vec![0.0; len]),
+            expected,
+            "len={len}"
+        );
+
+        assert_same(
+            cosine_similarity(&small, &small),
+            scalar_cosine(&small, &small),
+            &format!("cosine_similarity len={len}"),
+        );
+    }
+}
+
+#[test]
+fn hamming_all_lengths_and_alignments_match_scalar() {
+    let bytes = |len: usize, seed: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| (i * (2 * seed + 31) + seed) as u8)
+            .collect()
+    };
+    for len in (0..=140).chain([991, 992, 993, 1024, 4099]) {
+        for (offset_a, offset_b) in [(0, 0), (1, 0), (0, 7), (15, 9)] {
+            let a = bytes(len + 16, 3);
+            let b = bytes(len + 16, 11);
+            let a = &a[offset_a..offset_a + len];
+            let b = &b[offset_b..offset_b + len];
+            assert_eq!(
+                hamming_distance(a, b),
+                scalar_hamming(a, b),
+                "len={len} offsets={offset_a},{offset_b}"
+            );
+        }
+    }
+    // Different lengths: only the common part counts.
+    assert_eq!(hamming_distance(&[0xFF; 40], &[0; 33]), 33 * 8);
+}
+
+#[test]
+fn hamming_counters_do_not_overflow() {
+    // All bits differ, so counters fill as fast as possible: a byte overflows
+    // after 32 additions, 16 bits after 8192.
+    for len in [
+        256, 496, 511, 512, 528, 992, 1008, 1023, 1024, 1025, 2047, 4096, 70_000, 300_001,
+    ] {
+        let d = hamming_distance(&vec![0xFF; len], &vec![0; len]);
+        assert_eq!(d, 8 * len as u32, "len={len}");
+    }
+}
+
+fn scalar_sq_euclidean<const N: usize>(query: &[f32; N], sq: &SQVec<N>) -> f32 {
+    let d = scalar_euclidean_sq(query, &sq.dequantize());
+    if d.is_nan() { f32::MAX } else { d }
+}
+
+fn scalar_sq_dot<const N: usize>(query: &[f32; N], sq: &SQVec<N>) -> f32 {
+    let d = scalar_dot(query, &sq.dequantize());
+    if d.is_nan() { 0.0 } else { d }
+}
+
+fn check_scalar_quantized<const N: usize>() {
+    let vector: [f32; N] = make_vector(N, 12).try_into().unwrap();
+    let mut query: [f32; N] = make_vector(N, 13).try_into().unwrap();
+    let sq = quantize_scalar(&vector);
+
+    let check = |query: &[f32; N], context: &str| {
+        assert_same(
+            sq_euclidean_distance_sq(query, &sq),
+            scalar_sq_euclidean(query, &sq),
+            &format!("sq_euclidean_distance_sq len={N} {context}"),
+        );
+        assert_same(
+            sq_dot_product(query, &sq),
+            scalar_sq_dot(query, &sq),
+            &format!("sq_dot_product len={N} {context}"),
+        );
+    };
+    check(&query, "finite");
+    for i in 0..N {
+        let original = query[i];
+        for special in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            query[i] = special;
+            check(&query, &format!("i={i} value={special}"));
+        }
+        query[i] = original;
+    }
+
+    // Dequantizing on the fly must give exactly what `dequantize` gives.
+    assert_eq!(
+        sq_euclidean_distance_sq(&sq.dequantize(), &sq),
+        0.0,
+        "len={N}"
+    );
+}
+
+#[test]
+fn scalar_quantized_matches_scalar() {
+    macro_rules! check_lengths {
+        ($($n:literal)*) => { $(check_scalar_quantized::<$n>();)* };
+    }
+    check_lengths!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+        33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62
+        63 64 65 66 67 68 69 70 384
+    );
+}
+
+#[test]
+fn scalar_quantized_uses_every_code() {
+    // All 256 codes, with a scale of one: dequantized values are the codes.
+    let sq = SQVec::<256> {
+        min_val: 0.0,
+        max_val: 255.0,
+        codes: std::array::from_fn(|i| i as u8),
+    };
+    for i in 0..256 {
+        let mut query = [0.0f32; 256];
+        query[i] = 1.0;
+        assert_eq!(sq_dot_product(&query, &sq), i as f32);
     }
 }

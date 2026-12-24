@@ -137,10 +137,11 @@ Three quantization levels:
 | `ScalarQuantized<N>` | ~4x (u8) | Approximate L2 |
 | `BinaryQuantized<N>` | 32x (1-bit) | Hamming |
 
-For datasets beyond brute-force range, use the **IVF-PQ index** -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors.
+For anything that grows, use the **vector index**. It works from the first vector and searches exactly while it is small. When it has grown, `train_ivfpq_index` changes it to IVF-PQ -- inverted file with product quantization, integer asymmetric distance tables, and optional reranking from stored raw vectors -- while others keep reading and writing.
 
 ```rust
-use shodh_redb::{DistanceMetric, IvfPqIndexDefinition, SearchParams};
+use shodh_redb::{DistanceMetric, IvfPqIndexDefinition, IvfPqTrainingOptions, SearchParams};
+use std::ops::ControlFlow;
 
 // 384 dimensions, 256 clusters, 48 bytes per vector
 const INDEX: IvfPqIndexDefinition =
@@ -150,10 +151,14 @@ const INDEX: IvfPqIndexDefinition =
 let wtxn = db.begin_write()?;
 {
     let mut index = wtxn.open_ivfpq_index(&INDEX)?;
-    index.train(samples.into_iter(), 25)?; // (id, vector) pairs
     index.insert(1, &embedding)?;
 }
 wtxn.commit()?;
+
+// Now and then, in a thread of the application
+if db.ivfpq_training_due(&INDEX)? {
+    db.train_ivfpq_index(&INDEX, &IvfPqTrainingOptions::default(), |_| ControlFlow::Continue(()))?;
+}
 
 let rtxn = db.begin_read()?;
 let index = rtxn.open_ivfpq_index(&INDEX)?;
@@ -202,13 +207,61 @@ Row-level change streaming with cursors, retention pruning, and HLC timestamps.
 
 Multi-signal ranked retrieval fusing semantic similarity, temporal recency, causal proximity, and namespace/tag filtering into a single scored result set.
 
+### Prefix scans and reading many keys
+
+```rust
+const EVENTS: TableDefinition<&str, u64> = TableDefinition::new("events");
+const BY_USER: TableDefinition<(u64, &str), u64> = TableDefinition::new("by_user");
+
+for entry in events.prefix("user:42:")?.rev() { /* newest first */ }
+by_user.prefix((42,))?;              // all keys whose first element is 42
+events.drain_prefix("user:42:")?;    // delete everything of one user
+
+// Values in the order of the keys, `None` where there is no such key
+let values = events.get_many(&["user:1:a", "user:7:b", "user:1:c"])?;
+```
+
+Keys that are byte strings, strings, byte arrays or tuples have prefixes. Integers do not, because
+they are not ordered by their bytes; scanning them by prefix does not compile.
+
 ### Multimap tables
 
 Multiple values per key for tag indices, inverted lookups, and many-to-many relationships.
 
+### Backups
+
+Full and incremental backups of an open database, without stopping writes. Each has exactly the content of one durable commit, and is verified when it is made and when it is restored.
+
+```rust
+db.backup("sunday.backup")?;
+// later: only what has changed since
+db.backup_incremental("monday.delta", "sunday.backup")?;
+
+Database::restore_incremental("sunday.backup", "monday.delta", "restored.db")?;
+```
+
+### Compaction
+
+`Database::start_compaction` makes the file smaller while the database is in use, in steps that take about as long as you allow. A slow sync of the storage can make a step take longer.
+
+```rust
+let compaction = db.start_compaction()?;
+loop {
+    let progress = compaction.step_for(Duration::from_millis(20))?;
+    // `blocked` says what keeps old pages in use, such as a long read transaction
+    if progress.complete || progress.blocked.is_some() {
+        break;
+    }
+}
+```
+
 ### Group commit
 
 Batched fsync for write-heavy workloads. Multiple operations share a single transaction and disk sync.
+
+### Loss window
+
+`Builder::set_max_loss_window(Duration::from_secs(1))` stops syncing at every commit, which is slow and wears out SD cards. A power cut then loses at most the commits of the last second, and always the newest ones. A background thread keeps the window even when writes stop. If it cannot, because a write transaction stays open or the storage is too slow, `Database::loss_window_status` says so. Without threads or `std`, use `set_max_loss_window_with_clock`.
 
 ---
 
@@ -239,7 +292,7 @@ Batched fsync for write-heavy workloads. Multiple operations share a single tran
 
 ### SIMD vector ops
 
-Distance functions use hand-written AVX2 intrinsics on x86_64 with runtime feature detection and scalar fallback.
+Distance functions use hand-written SIMD code: AVX2 on x86_64, detected at run time, and NEON on 64-bit ARM (Raspberry Pi 3 to 5, phones, Apple silicon), also without `std`. Measured on x86_64:
 
 | Function | dim=128 | dim=384 | dim=1536 | Peak throughput |
 |---|---|---|---|---|
@@ -249,7 +302,7 @@ Distance functions use hand-written AVX2 intrinsics on x86_64 with runtime featu
 | `manhattan_distance` | 7.3 ns | 21.2 ns | 102.1 ns | 145 GB/s |
 | `hamming_distance` | 18.5 ns | 12.5 ns | -- | 62 GB/s |
 
-| Function | Strategy |
+| Function | Strategy on x86_64 |
 |---|---|
 | `dot_product` | `_mm256_mul_ps` + `_mm256_add_ps`, 8 f32/iter |
 | `euclidean_distance_sq` | Fused sub+mul, 8 f32/iter |
@@ -257,7 +310,9 @@ Distance functions use hand-written AVX2 intrinsics on x86_64 with runtime featu
 | `manhattan_distance` | `_mm256_andnot_ps` for abs |
 | `hamming_distance` | Mula's vectorized popcount (`pshufb` + SAD), 32 bytes/iter |
 
-On `no_std` or non-x86 targets, scalar code is structured for LLVM auto-vectorization.
+On ARM, the scalar-quantized distances (`sq_euclidean_distance_sq`, `sq_dot_product`) use NEON too. To measure on your device, run `cargo bench --bench criterion_vector_ops`.
+
+Other targets, 64-bit ARM targets without NEON, and x86_64 without `std` use scalar code. Results can differ in the last digits between them, because the order of summation differs.
 
 ### Zero-copy serialization
 
@@ -267,15 +322,17 @@ On little-endian targets (x86, ARM LE, RISC-V LE), `FixedVec` and `DynVec` use b
 
 ## Microcontrollers and `no_std`
 
+**Experimental:** tested on simulated flash with power cuts, but not on a real board yet.
+
 The core library compiles with `#![no_std]` (disable the `std` feature). Vector types, distance functions, quantization, IVF-PQ indexing, and the B-tree engine all work without the standard library. Targets: wasm32, ARM Cortex-M, RISC-V bare metal.
 
-The `std` feature adds file backends, TTL tables, group commit, and runtime SIMD dispatch.
+The `std` feature adds file backends, TTL tables, group commit, and AVX2 distance functions on x86_64. NEON on 64-bit ARM does not need it.
 
 **On raw flash**, `FlashBackend` takes the place of a filesystem: it spreads wear, replaces bad blocks and survives power cuts. With the `embedded-storage` feature, `NorFlashRange` uses a part of any NOR flash that has an [`embedded-storage`](https://crates.io/crates/embedded-storage) driver. For other flash, implement `FlashHardware`.
 
 **What it needs:** a heap and at least 96 KB of flash. The [device check](embedded/README.md), which has a table and a small vector index, stays below 120 KB of heap. `Builder::set_cache_size` and `Builder::set_region_size` control memory use.
 
-**Running it on a board:** [`embedded`](embedded/README.md) has firmware for the ESP32, S3, C3, C6 and H2, and explains how to add other boards. CI runs the same check on simulated flash with power cuts; it has not been confirmed on a real board yet.
+**Running it on a board:** [`embedded`](embedded/README.md) has firmware for the ESP32, S3, C3, C6 and H2, and explains how to add other boards. CI runs the same check on simulated flash with power cuts.
 
 ---
 
@@ -309,7 +366,7 @@ Compression operates at the value level: each value is compressed *before* enter
 
 | Flag | Default | Description |
 |---|---|---|
-| `std` | Yes | File backends, group commit, TTL, SIMD dispatch |
+| `std` | Yes | File backends, group commit, TTL, AVX2 on x86_64 |
 | `logging` | No | `log` crate integration |
 | `cache_metrics` | No | Cache hit/miss counters |
 | `metrics` | No | Database-wide metrics (transaction counts, write amplification); implies `cache_metrics` |

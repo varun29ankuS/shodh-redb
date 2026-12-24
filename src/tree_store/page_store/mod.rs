@@ -14,6 +14,8 @@ mod lru_cache;
 mod page_manager;
 mod region;
 mod savepoint;
+#[cfg(feature = "std")]
+mod snapshot;
 #[allow(clippy::pedantic, dead_code)]
 mod xxh3;
 
@@ -27,10 +29,13 @@ pub use compression::CompressionConfig;
 pub(crate) use compression::{decompress_value, store_uncompressed};
 pub(crate) use header::PAGE_SIZE;
 pub(crate) use page_manager::{
-    FILE_FORMAT_VERSION3, ShrinkPolicy, TransactionalMemory, xxh3_checksum,
+    FILE_FORMAT_VERSION3, ReclaimSpace, ShrinkPolicy, TransactionalMemory, xxh3_checksum,
 };
 pub use savepoint::Savepoint;
 pub(crate) use savepoint::SerializedSavepoint;
+
+#[cfg(feature = "std")]
+pub(crate) use snapshot::SnapshotHeader;
 
 pub(super) use base::{PageImpl, PageMut};
 pub(crate) use xxh3::{Xxh3StreamHasher, hash64_with_seed, hash128_with_seed};

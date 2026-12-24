@@ -59,6 +59,24 @@ pub(super) fn is_leaf_intact<T: Page>(
     expected: Checksum,
     mem: &TransactionalMemory,
 ) -> Result<bool> {
+    is_leaf_intact_with(
+        page,
+        fixed_key_size,
+        fixed_value_size,
+        expected,
+        mem.compression().is_enabled(),
+    )
+}
+
+/// Like [`is_leaf_intact`], for a page of any file. `compressed` is whether that
+/// database is.
+pub(super) fn is_leaf_intact_with<T: Page>(
+    page: &T,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+    expected: Checksum,
+    compressed: bool,
+) -> Result<bool> {
     let checksum = leaf_checksum(page, fixed_key_size, fixed_value_size);
     if checksum
         .as_ref()
@@ -68,13 +86,43 @@ pub(super) fn is_leaf_intact<T: Page>(
     }
     // The values of user tables have no fixed size, and those of the subtrees of
     // a multimap have none at all
-    if mem.compression().is_enabled()
+    if compressed
         && fixed_value_size.is_some_and(|size| size > 0)
         && leaf_checksum(page, fixed_key_size, None).is_ok_and(|checksum| checksum == expected)
     {
         return Ok(true);
     }
     checksum.map(|_| false)
+}
+
+/// To be called before a page is copied. Its copy gets a new, valid checksum, which
+/// would hide that it was damaged. The leaves of a multimap table, which contain
+/// subtrees, have no `fixed_value_size`.
+pub(crate) fn check_intact<T: Page>(
+    page: &T,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+    expected: Checksum,
+    mem: &TransactionalMemory,
+) -> Result {
+    let number = page.get_page_number();
+    if mem.uncommitted(number) {
+        // It gets its checksum when the transaction is committed
+        return Ok(());
+    }
+    let intact = match page.memory()[0] {
+        LEAF => is_leaf_intact(page, fixed_key_size, fixed_value_size, expected, mem)?,
+        BRANCH => branch_checksum(page, fixed_key_size)? == expected,
+        x => return Err(StorageError::invalid_page_type(number, x)),
+    };
+    if intact {
+        Ok(())
+    } else {
+        Err(StorageError::page_corrupted(
+            number,
+            "checksum mismatch while compacting",
+        ))
+    }
 }
 
 pub(super) fn branch_checksum<T: Page>(
@@ -800,14 +848,23 @@ impl<'a> LeafAccessor<'a> {
     }
 
     pub(crate) fn position<K: Key>(&self, query: &[u8]) -> (usize, bool) {
-        // inclusive
-        let mut min_entry = 0;
+        self.position_by(0, |key| K::compare(query, key))
+    }
+
+    /// Like `position()`, but `compare` compares the query to a key, and the
+    /// entries before `min_entry` are known to be less than the query.
+    #[inline]
+    pub(super) fn position_by(
+        &self,
+        mut min_entry: usize,
+        compare: impl Fn(&[u8]) -> Ordering,
+    ) -> (usize, bool) {
         // inclusive. Start past end, since it might be positioned beyond the end of the leaf
         let mut max_entry = self.num_pairs();
         while min_entry < max_entry {
             let mid = min_entry.midpoint(max_entry);
             let key = self.key_unchecked(mid);
-            match K::compare(query, key) {
+            match compare(key) {
                 Ordering::Less => {
                     max_entry = mid;
                 }
@@ -1811,14 +1868,24 @@ impl<'a: 'b, 'b, T: Page + 'a> BranchAccessor<'a, 'b, T> {
         &self,
         query: &[u8],
     ) -> core::result::Result<(usize, PageNumber), StorageError> {
-        let mut min_child = 0; // inclusive
+        self.child_for_key_by(0, |key| K::compare(query, key))
+    }
+
+    /// Like `child_for_key()`, but `compare` compares the query to a key, and the
+    /// children before `min_child` are known to only have keys less than the query.
+    #[inline]
+    pub(super) fn child_for_key_by(
+        &self,
+        mut min_child: usize, // inclusive
+        compare: impl Fn(&[u8]) -> Ordering,
+    ) -> core::result::Result<(usize, PageNumber), StorageError> {
         let mut max_child = self.num_keys(); // inclusive
         while min_child < max_child {
             let mid = min_child.midpoint(max_child);
             let key = self.key(mid).ok_or_else(|| {
                 StorageError::Corrupted(format!("Branch: missing key at index {mid}"))
             })?;
-            match K::compare(query, key) {
+            match compare(key) {
                 Ordering::Less => {
                     max_child = mid;
                 }

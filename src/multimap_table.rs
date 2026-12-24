@@ -4,6 +4,7 @@ use crate::compat::{HashMap, Mutex};
 #[cfg(feature = "std")]
 use crate::db::CorruptPageInfo;
 use crate::db::TransactionGuard;
+use crate::key_prefix::KeyPrefix;
 use crate::multimap_table::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::sealed::Sealed;
 use crate::table::{PanicGuard, ReadableTableMetadata, TableStats};
@@ -12,7 +13,7 @@ use crate::tree_store::{
     BtreeRangeIter, BtreeStats, Checksum, DEFERRED, LEAF, LeafAccessor, LeafMutator,
     MAX_TREE_DEPTH, Page, PageHint, PageNumber, PagePath, PageTrackerPolicy, RawBtree,
     RawLeafBuilder, TransactionalMemory, UntypedBtree, UntypedBtreeMut, btree_stats,
-    check_entry_lengths, decompress_value, store_uncompressed,
+    check_entry_lengths, check_intact, decompress_value, store_uncompressed,
 };
 use crate::types::{Key, TypeName, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
@@ -35,7 +36,11 @@ use core::ops::{RangeBounds, RangeFull};
 
 /// The bytes of a [`DynamicCollection`], given an outer leaf's stored value.
 fn decode_collection<'a>(mem: &TransactionalMemory, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
-    if mem.compression().is_enabled() {
+    decode_collection_with(mem.compression().is_enabled(), stored)
+}
+
+fn decode_collection_with(compressed: bool, stored: &[u8]) -> Result<Cow<'_, [u8]>> {
+    if compressed {
         decompress_value(stored)
     } else {
         Ok(Cow::Borrowed(stored))
@@ -227,7 +232,8 @@ pub(crate) fn verify_tree_and_subtree_checksums(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
+            let subtree_roots =
+                parse_subtree_roots(mem.compression().is_enabled(), &page, key_size, value_size)?;
             for header in subtree_roots {
                 if !RawBtree::new(Some(header), value_size, <()>::fixed_width(), mem.clone())
                     .verify_checksum()?
@@ -271,7 +277,8 @@ pub(crate) fn verify_tree_and_subtree_checksums_detailed(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
+            let subtree_roots =
+                parse_subtree_roots(mem.compression().is_enabled(), &page, key_size, value_size)?;
             for sub_header in subtree_roots {
                 let sub_tree = RawBtree::new(
                     Some(sub_header),
@@ -316,7 +323,8 @@ pub(crate) fn verify_tree_and_subtree_structure(
         )?;
         for table_page in table_pages_iter {
             let page = mem.get_page(table_page?)?;
-            let subtree_roots = parse_subtree_roots(&mem, &page, key_size, value_size)?;
+            let subtree_roots =
+                parse_subtree_roots(mem.compression().is_enabled(), &page, key_size, value_size)?;
             for sub_header in subtree_roots {
                 let sub_tree = RawBtree::new(
                     Some(sub_header),
@@ -332,6 +340,37 @@ pub(crate) fn verify_tree_and_subtree_structure(
     Ok(all_corruptions)
 }
 
+/// The subtree that an entry of an outer leaf refers to, given its stored value.
+pub(crate) fn subtree_of_entry(
+    mem: &TransactionalMemory,
+    stored: &[u8],
+) -> Result<Option<BtreeHeader>> {
+    let collection = decode_collection(mem, stored)?;
+    let collection = UntypedDynamicCollection::from_bytes(&collection);
+    Ok(match collection.collection_type()? {
+        SubtreeV2 => Some(collection.as_subtree()),
+        Inline => None,
+    })
+}
+
+/// Makes entry `i` of an outer leaf, which refers to a subtree, refer to another.
+pub(crate) fn replace_subtree(
+    mem: &TransactionalMemory,
+    leaf: &mut [u8],
+    key_size: Option<usize>,
+    i: usize,
+    header: BtreeHeader,
+) -> Result {
+    let value_size = UntypedDynamicCollection::fixed_width_with(None);
+    let key = LeafAccessor::new(leaf, key_size, value_size)?
+        .entry(i)
+        .map(|entry| entry.key().to_vec())
+        .ok_or_else(|| {
+            StorageError::Internal("missing entry in the copy of a multimap leaf".to_string())
+        })?;
+    LeafMutator::new(leaf, key_size, value_size).insert(i, true, &key, &stored_subtree(mem, header))
+}
+
 // Relocate all subtrees to lower index pages, if possible
 pub(crate) fn relocate_subtrees(
     root: (PageNumber, Checksum),
@@ -341,12 +380,12 @@ pub(crate) fn relocate_subtrees(
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     relocation_map: &HashMap<PageNumber, PageNumber>,
 ) -> Result<(PageNumber, Checksum)> {
-    let old_page = mem.get_page(root.0)?;
-    let mut new_page = if let Some(new_page_number) = relocation_map.get(&root.0) {
-        mem.get_page_mut(*new_page_number)?
-    } else {
+    let Some(new_page_number) = relocation_map.get(&root.0) else {
         return Ok(root);
     };
+    let old_page = mem.get_page(root.0)?;
+    check_intact(&old_page, key_size, None, root.1, &mem)?;
+    let mut new_page = mem.get_page_mut(*new_page_number)?;
     let new_page_number = new_page.get_page_number();
     // Both lengths derive from page numbers that came off disk, so
     // they can disagree on a corrupt file and `copy_from_slice`
@@ -508,8 +547,10 @@ pub(crate) fn finalize_tree_and_subtree_checksums(
     Ok(root)
 }
 
-fn parse_subtree_roots<T: Page>(
-    mem: &TransactionalMemory,
+/// The subtrees that a page of the outer tree of a multimap refers to.
+/// `compressed` is whether the database is.
+pub(crate) fn parse_subtree_roots<T: Page>(
+    compressed: bool,
     page: &T,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
@@ -527,7 +568,7 @@ fn parse_subtree_roots<T: Page>(
                 let entry = accessor
                     .entry(i)
                     .ok_or_else(|| StorageError::invalid_entry_index(page.get_page_number(), i))?;
-                let collection = decode_collection(mem, entry.value())?;
+                let collection = decode_collection_with(compressed, entry.value())?;
                 let collection = <&DynamicCollection<()>>::from_bytes(&collection);
                 if matches!(collection.collection_type()?, SubtreeV2) {
                     result.push(collection.as_subtree());
@@ -581,9 +622,12 @@ impl UntypedMultiBtree {
             let page = self.mem.get_page(path.page_number())?;
             match page.memory()[0] {
                 LEAF => {
-                    for header in
-                        parse_subtree_roots(&self.mem, &page, self.key_width, self.value_width)?
-                    {
+                    for header in parse_subtree_roots(
+                        self.mem.compression().is_enabled(),
+                        &page,
+                        self.key_width,
+                        self.value_width,
+                    )? {
                         let subtree = UntypedBtree::new(
                             Some(header),
                             self.mem.clone(),
@@ -1162,6 +1206,14 @@ impl<K: Key + 'static, V: Key + 'static> MultimapRange<'_, K, V> {
             _lifetime: Default::default(),
         }
     }
+
+    // The entries of the table whose keys have the prefix, whatever the range of `self` is
+    fn into_prefix(self, prefix: &impl KeyPrefix<K>) -> Result<Self> {
+        Ok(Self {
+            inner: self.inner.into_prefix(prefix)?,
+            ..self
+        })
+    }
 }
 
 impl<'a, K: Key + 'static, V: Key + 'static> Iterator for MultimapRange<'a, K, V> {
@@ -1670,17 +1722,44 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
             .range(range)?
             .map(|result| result.map(|(k, _)| K::as_bytes(&k.value()).as_ref().to_vec()))
             .collect::<Result<Vec<_>>>()?;
+        self.remove_keys(&keys)?;
+        Ok(keys.len() as u64)
+    }
 
-        let mut count = 0u64;
-        for key_bytes in &keys {
-            let key = K::from_bytes(key_bytes);
+    /// Removes all keys (and their associated values) that start with `prefix`. See
+    /// [`ReadableMultimapTable::prefix`].
+    ///
+    /// Returns the number of keys removed
+    ///
+    /// If change data capture is enabled, every value is recorded as one deletion. These records
+    /// are kept in memory until the transaction is committed.
+    pub fn drain_prefix(&mut self, prefix: impl KeyPrefix<K>) -> Result<u64> {
+        // Only so many keys are kept in memory
+        const DRAIN_BATCH: usize = 256;
+        let mut count = 0;
+        loop {
+            let keys = self
+                .tree
+                .prefix(&prefix)?
+                .take(DRAIN_BATCH)
+                .map(|entry| entry.map(|x| x.key_data()))
+                .collect::<Result<Vec<_>>>()?;
+            self.remove_keys(&keys)?;
+            count += keys.len() as u64;
+            if keys.len() < DRAIN_BATCH {
+                return Ok(count);
+            }
+        }
+    }
+
+    fn remove_keys(&mut self, keys: &[Vec<u8>]) -> Result {
+        for key in keys {
             // Consume the returned iterator to trigger page cleanup
-            for result in self.remove_all(&key)? {
+            for result in self.remove_all(K::from_bytes(key))? {
                 result?;
             }
-            count += 1;
         }
-        Ok(count)
+        Ok(())
     }
 
     /// Removes all keys (and their associated values) from the table
@@ -1839,6 +1918,14 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V> for Multima
             self.mem.clone(),
         ))
     }
+
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'_, K, V>> {
+        Ok(MultimapRange::new(
+            self.tree.prefix(&prefix)?,
+            self.transaction.transaction_guard(),
+            self.mem.clone(),
+        ))
+    }
 }
 
 impl<K: Key + 'static, V: Key + 'static> Sealed for MultimapTable<'_, K, V> {}
@@ -1858,6 +1945,14 @@ pub trait ReadableMultimapTable<K: Key + 'static, V: Key + 'static>: ReadableTab
     fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<MultimapRange<'_, K, V>>
     where
         KR: Borrow<K::SelfType<'a>> + 'a;
+
+    /// Returns a double-ended iterator over all keys that start with `prefix`, with their values
+    ///
+    /// See [`KeyPrefix`] for the types of keys that have prefixes, and
+    /// [`ReadableTable::prefix`](crate::ReadableTable::prefix) for examples.
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'_, K, V>> {
+        self.iter()?.into_prefix(&prefix)
+    }
 
     /// Returns an double-ended iterator over all elements in the table. Values are in ascending
     /// order.
@@ -1987,6 +2082,16 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
             self.mem.clone(),
         ))
     }
+
+    /// This method is like [`ReadableMultimapTable::prefix()`], but the iterator is reference
+    /// counted and keeps the transaction alive until it is dropped.
+    pub fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'static, K, V>> {
+        Ok(MultimapRange::new(
+            self.tree.prefix(&prefix)?,
+            self.transaction_guard.clone(),
+            self.mem.clone(),
+        ))
+    }
 }
 
 impl<K: Key + 'static, V: Key + 'static> ReadableTableMetadata for ReadOnlyMultimapTable<K, V> {
@@ -2048,6 +2153,10 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V>
             self.transaction_guard.clone(),
             self.mem.clone(),
         ))
+    }
+
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<MultimapRange<'_, K, V>> {
+        ReadOnlyMultimapTable::prefix(self, prefix)
     }
 }
 

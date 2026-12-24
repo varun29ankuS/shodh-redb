@@ -2,6 +2,7 @@ use crate::cdc::types::{CdcEvent, ChangeOp};
 use crate::compat::Arc;
 use crate::compat::Mutex;
 use crate::db::TransactionGuard;
+use crate::key_prefix::KeyPrefix;
 use crate::merge::MergeOperator;
 use crate::sealed::Sealed;
 use crate::tree_store::{
@@ -162,15 +163,18 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         KR: Borrow<K::SelfType<'a>> + 'a,
     {
         let inner = self.tree.extract_from_if(&range, predicate)?;
-        if self.transaction.cdc_log.is_some() {
-            Ok(ExtractIf::with_cdc(
-                inner,
-                self.transaction,
-                self.name.clone(),
-            ))
-        } else {
-            Ok(ExtractIf::new(inner, Some(self.transaction)))
-        }
+        Ok(ExtractIf::for_table(inner, self.transaction, &self.name))
+    }
+
+    /// Like [`extract_from_if()`](Self::extract_from_if), for the entries whose keys start with
+    /// `prefix`. See [`ReadableTable::prefix`].
+    pub fn extract_prefix_if<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
+        &mut self,
+        prefix: impl KeyPrefix<K>,
+        predicate: F,
+    ) -> Result<ExtractIf<'_, K, V, F>> {
+        let inner = self.tree.extract_prefix_if(&prefix, predicate)?;
+        Ok(ExtractIf::for_table(inner, self.transaction, &self.name))
     }
 
     /// Applies `predicate` to all key-value pairs. All entries for which
@@ -221,6 +225,21 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     {
         let mut count = 0u64;
         for result in self.extract_from_if(range, |_, _| true)? {
+            result?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Removes all key-value pairs whose keys start with `prefix`. See [`ReadableTable::prefix`].
+    ///
+    /// Returns the number of entries removed
+    ///
+    /// If change data capture is enabled, every entry is recorded as one deletion, with its old
+    /// value. These records are kept in memory until the transaction is committed.
+    pub fn drain_prefix(&mut self, prefix: impl KeyPrefix<K>) -> Result<u64> {
+        let mut count = 0;
+        for result in self.extract_prefix_if(prefix, |_, _| true)? {
             result?;
             count += 1;
         }
@@ -407,12 +426,25 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for Table<'_, K, 
         self.tree.get(key.borrow())
     }
 
+    fn get_many<'a>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'a>>],
+    ) -> Result<Vec<Option<AccessGuard<'_, V>>>> {
+        self.tree.get_many(keys)
+    }
+
     fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
     where
         KR: Borrow<K::SelfType<'a>> + 'a,
     {
         self.tree
             .range(&range)
+            .map(|x| Range::new(x, self.transaction.transaction_guard()))
+    }
+
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<Range<'_, K, V>> {
+        self.tree
+            .prefix(&prefix)
             .map(|x| Range::new(x, self.transaction.transaction_guard()))
     }
 
@@ -524,6 +556,24 @@ pub trait ReadableTable<K: Key + 'static, V: Value + 'static>: ReadableTableMeta
     /// Returns the value corresponding to the given key
     fn get<'a>(&self, key: impl Borrow<K::SelfType<'a>>) -> Result<Option<AccessGuard<'_, V>>>;
 
+    /// Returns the values corresponding to the given keys, in the same order
+    ///
+    /// The value of a key that is not in the table is `None`. Keys may be in any order, and be
+    /// given more than once.
+    ///
+    /// This reads every page of the table at most once. It is faster than [`get()`](Self::get)
+    /// for each key if there are many of them, or if they are close to each other.
+    ///
+    /// Values are not copied, unless they are compressed. As with `get()`, the page of a value
+    /// stays in memory until the value is dropped, even if the value is much smaller. Get a very
+    /// large number of keys in several calls.
+    fn get_many<'a>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'a>>],
+    ) -> Result<Vec<Option<AccessGuard<'_, V>>>> {
+        keys.iter().map(|key| self.get(key.borrow())).collect()
+    }
+
     /// Returns a double-ended iterator over a range of elements in the table
     ///
     /// # Examples
@@ -562,6 +612,39 @@ pub trait ReadableTable<K: Key + 'static, V: Value + 'static>: ReadableTableMeta
     fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
     where
         KR: Borrow<K::SelfType<'a>> + 'a;
+
+    /// Returns a double-ended iterator over all entries whose keys start with `prefix`
+    ///
+    /// See [`KeyPrefix`] for the types of keys that have prefixes, which include tuples. An empty
+    /// prefix finds all entries.
+    ///
+    /// ```rust
+    /// use shodh_redb::{Database, Error, ReadableTable, TableDefinition};
+    /// const NAMES: TableDefinition<&str, u64> = TableDefinition::new("names");
+    /// const EVENTS: TableDefinition<(u64, &str), u64> = TableDefinition::new("events");
+    ///
+    /// # fn main() -> Result<(), Error> {
+    /// # let db = Database::builder().create_with_backend(shodh_redb::backends::InMemoryBackend::new())?;
+    /// let txn = db.begin_write()?;
+    /// let mut names = txn.open_table(NAMES)?;
+    /// names.insert("user:4:name", 1)?;
+    /// names.insert("user:42:mail", 2)?;
+    /// names.insert("user:42:name", 3)?;
+    /// let mut found = names.prefix("user:42:")?;
+    /// assert_eq!(found.next_back().unwrap()?.0.value(), "user:42:name");
+    /// assert_eq!(found.next_back().unwrap()?.0.value(), "user:42:mail");
+    /// assert!(found.next_back().is_none());
+    ///
+    /// let mut events = txn.open_table(EVENTS)?;
+    /// events.insert((42, "login"), 1)?;
+    /// events.insert((43, "login"), 2)?;
+    /// assert_eq!(events.prefix((42,))?.count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<Range<'_, K, V>> {
+        self.iter()?.into_prefix(&prefix)
+    }
 
     /// Returns the first key-value pair in the table, if it exists
     fn first(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>>;
@@ -674,6 +757,23 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
         self.tree.get(key.borrow())
     }
 
+    /// This method is like [`ReadableTable::get_many()`], but each [`AccessGuard`] is reference
+    /// counted and keeps the transaction alive until it is dropped.
+    pub fn get_many<'a>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'a>>],
+    ) -> Result<Vec<Option<AccessGuard<'static, V>>>> {
+        self.tree.get_many(keys)
+    }
+
+    /// This method is like [`ReadableTable::prefix()`], but the iterator is reference counted and
+    /// keeps the transaction alive until it is dropped.
+    pub fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<Range<'static, K, V>> {
+        self.tree
+            .prefix(&prefix)
+            .map(|x| Range::new(x, self.transaction_guard.clone()))
+    }
+
     /// This method is like [`ReadableTable::range()`], but the iterator is reference counted and keeps the transaction
     /// alive until it is dropped.
     pub fn range<'a, KR>(&self, range: impl RangeBounds<KR>) -> Result<Range<'static, K, V>>
@@ -710,6 +810,13 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for ReadOnlyTable
         self.tree.get(key.borrow())
     }
 
+    fn get_many<'a>(
+        &self,
+        keys: &[impl Borrow<K::SelfType<'a>>],
+    ) -> Result<Vec<Option<AccessGuard<'_, V>>>> {
+        self.tree.get_many(keys)
+    }
+
     fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
     where
         KR: Borrow<K::SelfType<'a>> + 'a,
@@ -717,6 +824,10 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for ReadOnlyTable
         self.tree
             .range(&range)
             .map(|x| Range::new(x, self.transaction_guard.clone()))
+    }
+
+    fn prefix(&self, prefix: impl KeyPrefix<K>) -> Result<Range<'_, K, V>> {
+        ReadOnlyTable::prefix(self, prefix)
     }
 
     fn first(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
@@ -765,6 +876,18 @@ impl<
             cdc: None,
             transaction,
             in_progress: false,
+        }
+    }
+
+    fn for_table(
+        inner: BtreeExtractIf<'a, K, V, F>,
+        transaction: &'a WriteTransaction,
+        table_name: &str,
+    ) -> Self {
+        if transaction.cdc_log.is_some() {
+            Self::with_cdc(inner, transaction, table_name.to_string())
+        } else {
+            Self::new(inner, Some(transaction))
         }
     }
 
@@ -879,6 +1002,14 @@ impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
             _transaction_guard: guard,
             _lifetime: Default::default(),
         }
+    }
+
+    // The entries of the table whose keys have the prefix, whatever the range of `self` is
+    fn into_prefix(self, prefix: &impl KeyPrefix<K>) -> Result<Self> {
+        Ok(Self {
+            inner: self.inner.into_prefix(prefix)?,
+            ..self
+        })
     }
 }
 

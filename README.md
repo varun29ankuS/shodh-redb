@@ -165,7 +165,7 @@ let index = rtxn.open_ivfpq_index(&INDEX)?;
 let nearest = index.search(&rtxn, &query, &SearchParams::top_k(10))?;
 ```
 
-The **graph index** never needs training, and at the usual recall it reads less per search than IVF-PQ. But it writes 2 to 6 times as much per insert and takes twice the space. Choose it for collections that are searched much more often than they change, and IVF-PQ for devices that record all the time:
+The **graph index** never needs training, and at the usual recall it reads less per search than IVF-PQ. But it writes 3 to 13 times as much per insert and takes twice the space. Choose it for collections that are searched much more often than they change, and IVF-PQ for devices that record all the time:
 
 ```rust
 use shodh_redb::{DistanceMetric, GraphIndexDefinition, GraphSearchParams};

@@ -52,7 +52,7 @@
 
 - **Space**: Each vector is stored in full, with 1 bit per dimension for each of its up to 40 links. At 384 dimensions it takes one page of 4 KiB, at 768 and 1024 dimensions 8 KiB.
 
-- **Writes**: An insert or removal also rewrites the records of other vectors. With 100,000 vectors of 384 dimensions, an insert in a transaction of its own wrote 167 KB, and in transactions of 1000 inserts 49 KB. This is 2 to 6 times as much as the IVF-PQ index with 48 subvectors, so for devices that record all the time, choose that one. Use `insert_batch` and `remove_batch`, and collect changes into larger transactions, to spare SD cards and flash.
+- **Writes**: An insert or removal also rewrites the records of other vectors. With 100,000 vectors of 384 dimensions, an insert in a transaction of its own wrote 167 KB, and in transactions of 1000 inserts 49 KB. This is 3 to 13 times as much as the IVF-PQ index with 48 subvectors, so for devices that record all the time, choose that one. Use `insert_batch` and `remove_batch`, and collect changes into larger transactions, to spare SD cards and flash.
 
 - **Approximate**: Results can be missing. With the same settings, more are missing the more vectors there are: the recall@10 at default settings was 1.0 with 10,000 synthetic vectors, and 0.98 to 0.99 with 100,000. More were not measured. Use `with_ef_search` or `with_ef` to raise it. With a filter that few vectors match, it compares all of them, which reads each. Filters that about 1 in 100 of 100,000 vectors match are the slowest, for the dot product also those that 1 in 30 match, with 2,000 to 3,600 pages read. With the dot product and a filter, more results are missing: the recall@10 was 0.9695 with 1 in 10 matching.
 

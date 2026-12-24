@@ -37,7 +37,7 @@ use super::config::{
 };
 use super::exact::{Unassigned, read_vector};
 use super::index::{
-    IvfPqIndex, MODEL_KEY, Model, ReadOnlyIvfPqIndex, TrainProgress, assignments_name,
+    IvfPqIndex, MODEL_KEY, Model, Purpose, ReadOnlyIvfPqIndex, TrainProgress, assignments_name,
     decode_model_id, meta_name, subtract_centroid, vectors_name,
 };
 use super::kmeans::Xorshift64;
@@ -334,7 +334,7 @@ impl<T: StorageWrite> IvfPqIndex<'_, T> {
             }
         }
         let moved = changes.len();
-        self.change_clusters(changes)?;
+        self.change_clusters(changes, Purpose::Insert)?;
         Ok(moved)
     }
 

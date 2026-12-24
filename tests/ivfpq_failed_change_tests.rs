@@ -106,10 +106,6 @@ fn content(db: &Database, definition: &IvfPqIndexDefinition) -> Content {
 /// Removes everything that is known to the index, which needs the assignments.
 fn remove_all(db: &Database, definition: &IvfPqIndexDefinition, context: &str) {
     let (count, _) = content(db, definition);
-    // Removing a vector from the index needs some space
-    let txn = db.begin_write().unwrap();
-    txn.delete_table(FILLER).unwrap();
-    txn.commit().unwrap();
     let txn = db.begin_write().unwrap();
     let mut index = txn.open_ivfpq_index(definition).unwrap();
     let removed = (0..1000).filter(|id| index.remove(*id).unwrap()).count();

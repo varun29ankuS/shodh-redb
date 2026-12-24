@@ -9,7 +9,7 @@ use super::adc::{IntAdcTable, uses_query_residual};
 use super::cluster_blob::ClusterBlobRef;
 use super::index::CandidateHeap;
 use super::pq::Codebooks;
-use super::recent::{RecentRow, read_row};
+use super::recent::{RecentRow, Removed, read_row};
 
 /// Compares a query with the codes in the clusters it is given.
 pub(super) struct ClusterScanner<'a> {
@@ -50,7 +50,7 @@ impl<'a> ClusterScanner<'a> {
     }
 
     /// Look at all vectors of a cluster: those in the blob, except for the ones that
-    /// have a row, and those in the rows. `rows` are sorted by id.
+    /// have a row or are `removed`, and those in the rows. `rows` are sorted by id.
     ///
     /// They are visited in the order of their ids, as if the rows had been merged into
     /// the blob. Of several vectors with the same distance, the heap keeps the first,
@@ -60,6 +60,7 @@ impl<'a> ClusterScanner<'a> {
         cluster: u32,
         blob: Option<&ClusterBlobRef<'_>>,
         rows: impl Iterator<Item = crate::Result<RecentRow>>,
+        removed: &Removed,
         passes_filter: impl FnMut(u64) -> crate::Result<bool>,
     ) -> crate::Result<()> {
         let mut rows = rows.peekable();
@@ -102,7 +103,7 @@ impl<'a> ClusterScanner<'a> {
             let (id, codes) = read_row(self.name, &row, pq_len)?;
             if let Some(blob) = blob {
                 let end = blob.first_from(next, id);
-                candidates.offer_blob(blob, next, end)?;
+                candidates.offer_blob(blob, next, end, removed)?;
                 next = end;
                 if next < blob.count() && blob.vector_id(next) == id {
                     next += 1;
@@ -113,7 +114,7 @@ impl<'a> ClusterScanner<'a> {
             }
         }
         if let Some(blob) = blob {
-            candidates.offer_blob(blob, next, blob.count())?;
+            candidates.offer_blob(blob, next, blob.count(), removed)?;
         }
         Ok(())
     }
@@ -141,10 +142,20 @@ struct Candidates<'a, F> {
 }
 
 impl<F: FnMut(u64) -> crate::Result<bool>> Candidates<'_, F> {
-    fn offer_blob(&mut self, blob: &ClusterBlobRef<'_>, start: u32, end: u32) -> crate::Result<()> {
+    fn offer_blob(
+        &mut self,
+        blob: &ClusterBlobRef<'_>,
+        start: u32,
+        end: u32,
+        removed: &Removed,
+    ) -> crate::Result<()> {
         let codes = blob.pq_codes_block();
         let m = blob.pq_len() as usize;
+        let any_removed = !removed.is_empty();
         for i in start..end {
+            if any_removed && removed.contains(i) {
+                continue;
+            }
             let codes = &codes[i as usize * m..(i as usize + 1) * m];
             self.offer(codes, || blob.vector_id(i))?;
         }

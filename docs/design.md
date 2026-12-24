@@ -320,6 +320,7 @@ begin with `__ivfpq:` are reserved. Integers in values are little-endian.
 | `codebooks` | subvector (u32) | 256 codewords of `dim / subvectors` f32 |
 | `clusters` | cluster (u32) | The ids of the vectors in the cluster, sorted, followed by their PQ codes ("blob") |
 | `recent` | cluster (u32), id (u64), both big-endian | PQ codes, or empty |
+| | cluster + 2^31, section (u64), both big-endian | Which vectors of the blob are removed, one bit for each, see below |
 | `assignments` | id (u64) | cluster (u32) |
 | `vectors` | id (u64) | `dim` f32 |
 | `vector_meta` | id (u64) | Metadata |
@@ -340,6 +341,15 @@ A change of a cluster merges the rows into the blob, and deletes them, if there 
 vectors in the blob (but at least 16 and at most 1024), or if the new blob has at most 2 KiB. A larger batch is
 therefore written directly.
 
+A storage of fixed capacity keeps some pages for deleting, and inserting fails when only those are left. Removing a
+vector also has to write something, and may use them for this (`WriteTable::st_insert_for_removal`). It then merges the
+cluster at once: the new blob takes more pages than a row, but the commit frees those of the old one, so that the kept
+pages are not used up. If the blob does not fit into these pages, the removal gets a row after all. A row takes more
+space than removing the vector frees at once, so several of them are replaced by bits as soon as these take less space.
+The key is (cluster + 2^31, section), and a section is about up to 8192 vectors, by their position in the blob. The
+first bit of a byte is the lowest one, and it is set if the vector is not in the cluster any more. Once so many vectors
+are gone that the blob fits, or there is more space again, the next removal merges everything.
+
 ## State and format version
 Byte 20 of the settings is the state:
 
@@ -353,6 +363,8 @@ Byte 20 of the settings is the state:
 
 In the states 0 to 3, the content of `recent` means nothing, and the table may be missing. It is emptied before a row is
 written and the state changes to 4, 5 or 6. Only training again leads back from these.
+
+Byte 33 is 1 if `recent` may contain rows for sections.
 
 Bytes 40 to 48 are a hash of the centroids and codebooks. An application can have several handles for an index, and
 each compares it before it uses those that it has in memory. It is 0 if the index was trained by an earlier version.

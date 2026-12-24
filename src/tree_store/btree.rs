@@ -871,6 +871,16 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<'_, K, V> {
             .check_space_for(K::as_bytes(key).as_ref().len() + value_len)
     }
 
+    /// The same for an entry that is stored by a removal, which may take most of it.
+    pub(crate) fn check_space_for_removal(
+        &self,
+        key: &K::SelfType<'_>,
+        value_len: usize,
+    ) -> Result {
+        self.mem
+            .check_space_for_removal(K::as_bytes(key).as_ref().len() + value_len)
+    }
+
     pub(crate) fn get(&self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'_, V>>> {
         self.read_tree()?.get(key)
     }

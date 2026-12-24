@@ -13,9 +13,10 @@ use crate::error::StorageError;
 use crate::observer::DatabaseObserver;
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
-use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
+use crate::storage_traits::{ReadTable, SpaceForRemoval, StorageRead, StorageWrite, WriteTable};
 use crate::table::PanicGuard;
 use crate::tree_store::hash64_with_seed;
+use crate::types::{Key, Value};
 use crate::vector_ops::{DistanceMetric, Neighbor, l2_normalize};
 
 use super::cluster_blob::ClusterBlobRef;
@@ -28,7 +29,10 @@ use super::kmeans;
 use super::metadata::{MetadataMap, passes_filter};
 
 use super::pq::{self, Codebooks};
-use super::recent::{ClusterChange, RecentRow, merge, merge_due, recent_table};
+use super::recent::{
+    ClusterChange, MAX_CLUSTERS, RecentRow, Removed, least_blob_len, merge, merge_due,
+    recent_table, removal_rows,
+};
 use super::scan::ClusterScanner;
 use super::types::{PostingKey, decode_index_config, encode_index_config};
 
@@ -345,6 +349,12 @@ fn validate_config(config: &IndexConfig) -> crate::Result<()> {
             "IVF-PQ: num_clusters must be > 0",
         ));
     }
+    if config.num_clusters > MAX_CLUSTERS {
+        return Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ: num_clusters ({}) must be at most {MAX_CLUSTERS}",
+            config.num_clusters,
+        )));
+    }
     // Cluster blobs record the number of codes per vector in 16 bits.
     if u16::try_from(config.num_subvectors).is_err() {
         return Err(StorageError::invalid_index_config(alloc::format!(
@@ -379,6 +389,28 @@ fn read_codebook(
         )));
     }
     Ok(Codebooks::deserialize_codebook(raw, sub_dim))
+}
+
+/// What something is stored for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Insert,
+    /// This may use the space that a full storage keeps for deleting.
+    Remove,
+}
+
+impl Purpose {
+    fn store<K: Key + 'static, V: Value + 'static>(
+        self,
+        table: &mut impl WriteTable<K, V>,
+        key: &K::SelfType<'_>,
+        value: &V::SelfType<'_>,
+    ) -> crate::Result<()> {
+        match self {
+            Self::Insert => table.st_insert(key, value).map(|_| ()),
+            Self::Remove => table.st_insert_for_removal(key, value),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,9 +563,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     }
 
     /// Store how many vectors there are.
-    fn set_num_vectors(&mut self, num_vectors: u64) -> crate::Result<()> {
+    fn set_num_vectors(&mut self, num_vectors: u64, purpose: Purpose) -> crate::Result<()> {
         self.config.num_vectors = num_vectors;
-        self.write_config()
+        self.write_config(purpose)
     }
 
     // -----------------------------------------------------------------------
@@ -707,7 +739,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
         self.config.model_hash = model_id;
         self.config.has_recent = false;
-        self.write_config()?;
+        self.config.has_removed = false;
+        self.write_config(Purpose::Insert)?;
         guard.disarm();
 
         self.centroids = Some(model.centroids);
@@ -752,7 +785,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         if !self.config.has_model() {
             if !self.put_vector(vector_id, vec_ref)? {
                 let guard = PanicGuard::new(self.txn);
-                self.set_num_vectors(self.config.num_vectors.saturating_add(1))?;
+                self.set_num_vectors(self.config.num_vectors.saturating_add(1), Purpose::Insert)?;
                 guard.disarm();
             }
             return Ok(());
@@ -801,7 +834,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
 
         let guard = PanicGuard::new(self.txn);
-        self.change_clusters(changes)?;
+        self.change_clusters(changes, Purpose::Insert)?;
 
         // Store raw vector separately for reranking.
         let mut existed = old_cluster.is_some();
@@ -818,7 +851,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
 
         if !existed {
-            self.set_num_vectors(self.config.num_vectors.saturating_add(1))?;
+            self.set_num_vectors(self.config.num_vectors.saturating_add(1), Purpose::Insert)?;
         }
         guard.disarm();
         Ok(())
@@ -941,7 +974,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         drop(at);
 
         // Phase 3: Change the clusters.
-        self.change_clusters(changes)?;
+        self.change_clusters(changes, Purpose::Insert)?;
 
         // Phase 4: Write raw vectors to separate table. While converting, a
         // vector without an assignment may have been there already.
@@ -963,13 +996,19 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
 
         if new_count > 0 {
-            self.set_num_vectors(self.config.num_vectors.saturating_add(new_count))?;
+            self.set_num_vectors(
+                self.config.num_vectors.saturating_add(new_count),
+                Purpose::Insert,
+            )?;
         }
         guard.disarm();
         Ok(new_count)
     }
 
     /// Remove a vector from the index. Returns `true` if found and removed.
+    ///
+    /// This is also possible if a storage of fixed capacity is full. It then uses some
+    /// of the space that is kept for deleting.
     pub fn remove(&mut self, vector_id: u64) -> crate::Result<bool> {
         self.refresh()?;
         let guard = PanicGuard::new(self.txn);
@@ -987,11 +1026,12 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         };
 
         if let Some(cluster_id) = cluster_id {
-            self.change_clusters(vec![ClusterChange {
+            let change = ClusterChange {
                 cluster: cluster_id,
                 id: vector_id,
                 codes: None,
-            }])?;
+            };
+            self.change_clusters(vec![change], Purpose::Remove)?;
         } else if !self.config.has_unassigned() {
             return Ok(false);
         }
@@ -1007,7 +1047,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             }
         }
 
-        self.set_num_vectors(self.config.num_vectors.saturating_sub(1))?;
+        self.set_num_vectors(self.config.num_vectors.saturating_sub(1), Purpose::Remove)?;
 
         // Also remove associated metadata if present.
         {
@@ -1144,6 +1184,14 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                     )?),
                     None => None,
                 };
+                let removed = match recent {
+                    Some(ref recent) if self.config.has_removed => {
+                        let (first, last) = Removed::keys(cid);
+                        let rows = recent.st_range(Some(&first), Some(&last), true, true)?;
+                        Removed::read(&self.name, rows)?
+                    }
+                    _ => Removed::default(),
+                };
                 table.st_with(&cid, |blob| {
                     let blob = match blob {
                         Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
@@ -1153,6 +1201,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                         cid,
                         blob.as_ref(),
                         rows.into_iter().flatten(),
+                        &removed,
                         // Vectors without metadata do not match any filter
                         |id| match filter {
                             Some((filter, ref metadata)) => Ok(metadata
@@ -1228,7 +1277,10 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         }
         drop(vt);
         if new_count > 0 {
-            self.set_num_vectors(self.config.num_vectors.saturating_add(new_count))?;
+            self.set_num_vectors(
+                self.config.num_vectors.saturating_add(new_count),
+                Purpose::Insert,
+            )?;
         }
         guard.disarm();
         Ok(new_count)
@@ -1291,20 +1343,19 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
 
     pub(super) fn set_state(&mut self, state: u8) -> crate::Result<()> {
         self.config.state = state;
-        self.write_config()
+        self.write_config(Purpose::Insert)
     }
 
-    fn write_config(&self) -> crate::Result<()> {
+    fn write_config(&self, purpose: Purpose) -> crate::Result<()> {
         let tn = meta_name(&self.name);
         let def = TableDefinition::<&str, &[u8]>::new_internal(&tn);
         let mut table = self.txn.open_storage_table(def)?;
         let bytes = encode_index_config(&self.config);
-        table.st_insert(&"config", &bytes.as_slice())?;
-        Ok(())
+        purpose.store(&mut table, &"config", &bytes.as_slice())
     }
 
     /// Begin to use the table `recent`.
-    fn use_recent(&mut self) -> crate::Result<()> {
+    fn use_recent(&mut self, purpose: Purpose) -> crate::Result<()> {
         if !self.config.has_recent {
             // Rows of an earlier index of this name, if not all of its tables were deleted
             let tn = recent_name(&self.name);
@@ -1312,7 +1363,8 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 .open_storage_table(recent_table(&tn))?
                 .st_drain_all()?;
             self.config.has_recent = true;
-            self.write_config()?;
+            self.config.has_removed = false;
+            self.write_config(purpose)?;
         }
         Ok(())
     }
@@ -1322,7 +1374,11 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
     /// Few changes of a large cluster go into the table `recent`. Otherwise the blob is
     /// written, with all changes that are in the table.
     #[allow(clippy::cast_possible_truncation)]
-    pub(super) fn change_clusters(&mut self, mut changes: Vec<ClusterChange>) -> crate::Result<()> {
+    pub(super) fn change_clusters(
+        &mut self,
+        mut changes: Vec<ClusterChange>,
+        purpose: Purpose,
+    ) -> crate::Result<()> {
         changes.sort_unstable_by_key(|change| (change.cluster, change.id));
         let dim = self.config.dim as usize;
         let pq_len = self.config.num_subvectors as u16;
@@ -1348,40 +1404,117 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 Vec::new()
             };
 
+            let removed = if self.config.has_removed {
+                let (first, last) = Removed::keys(cluster);
+                let recent = self.txn.open_storage_table(recent_table(&rn))?;
+                let rows = recent.st_range(Some(&first), Some(&last), true, true)?;
+                Removed::read(&self.name, rows)?
+            } else {
+                Removed::default()
+            };
+
             let blob_len = clusters.st_with(&cluster, |blob| Ok(blob.map(<[u8]>::len)))?;
-            if !merge_due(blob_len, rows.len() + changes.len(), pq_len) {
-                self.use_recent()?;
+            let mut writes_blob = merge_due(blob_len, rows.len() + changes.len(), pq_len);
+            // On a full storage, a removal writes the blob at once. This takes more pages
+            // than a row, but the commit frees those of the old blob, while rows would
+            // use up the space that is kept for deleting. If the blob does not fit into
+            // that space, the removal is stored in as little as possible.
+            let mut is_short = false;
+            if purpose == Purpose::Remove {
+                match self.space_for_smaller_blob(blob_len, &rows, &removed, changes)? {
+                    SpaceForRemoval::Plenty => writes_blob |= !removed.is_empty(),
+                    SpaceForRemoval::Kept => writes_blob = true,
+                    SpaceForRemoval::TooLittle => (writes_blob, is_short) = (false, true),
+                }
+            }
+            let mut merged = None;
+            if writes_blob {
+                merged = clusters.st_with(&cluster, |bytes| {
+                    let blob = match bytes {
+                        Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
+                        None => None,
+                    };
+                    merge(&self.name, blob.as_ref(), &rows, &removed, changes, pq_len)
+                })?;
+                // There can be more left than it seemed
+                if purpose == Purpose::Remove
+                    && let Some(ref merged) = merged
+                {
+                    let space = self.txn.space_for_removal(merged.len())?;
+                    is_short = space == SpaceForRemoval::TooLittle;
+                    writes_blob = !is_short;
+                }
+            }
+
+            if !writes_blob {
+                self.use_recent(purpose)?;
+                if is_short {
+                    let new = clusters.st_with(&cluster, |bytes| {
+                        let blob = match bytes {
+                            Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
+                            None => None,
+                        };
+                        Ok(removal_rows(blob.as_ref(), &rows, &removed, changes))
+                    })?;
+                    if new.uses_removed && !self.config.has_removed {
+                        self.config.has_removed = true;
+                        self.write_config(purpose)?;
+                    }
+                    let mut recent = self.txn.open_storage_table(recent_table(&rn))?;
+                    for key in new.delete {
+                        recent.st_remove(&key)?;
+                    }
+                    for (key, value) in new.insert {
+                        recent.st_insert_for_removal(&key, &value.as_slice())?;
+                    }
+                    continue;
+                }
                 let mut recent = self.txn.open_storage_table(recent_table(&rn))?;
                 for change in changes {
-                    recent.st_insert(
-                        &PostingKey::new(cluster, change.id),
-                        &change.codes.as_deref().unwrap_or_default(),
-                    )?;
+                    let codes = change.codes.as_deref().unwrap_or_default();
+                    let key = PostingKey::new(cluster, change.id);
+                    purpose.store(&mut recent, &key, &codes)?;
                 }
                 continue;
             }
-
-            let blob = clusters.st_get(&cluster)?;
-            let blob_ref = match blob {
-                Some(ref bytes) => Some(ClusterBlobRef::new(bytes.value(), pq_len, dim)?),
-                None => None,
-            };
-            match merge(&self.name, blob_ref.as_ref(), &rows, changes, pq_len)? {
-                Some(merged) => {
-                    clusters.st_insert(&cluster, &merged.as_slice())?;
-                }
+            match merged {
+                Some(merged) => purpose.store(&mut clusters, &cluster, &merged.as_slice())?,
                 None => {
                     clusters.st_remove(&cluster)?;
                 }
             }
-            if !rows.is_empty() {
+            if !rows.is_empty() || !removed.is_empty() {
                 let mut recent = self.txn.open_storage_table(recent_table(&rn))?;
-                for (key, _) in &rows {
-                    recent.st_remove(&key.value())?;
+                for key in rows
+                    .iter()
+                    .map(|row| row.0.value())
+                    .chain(removed.rows(cluster))
+                {
+                    recent.st_remove(&key)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether there is space for writing the blob of a cluster that vectors are removed
+    /// from.
+    #[allow(clippy::cast_possible_truncation)]
+    fn space_for_smaller_blob(
+        &self,
+        blob_len: Option<usize>,
+        rows: &[RecentRow],
+        removed: &Removed,
+        changes: &[ClusterChange],
+    ) -> crate::Result<SpaceForRemoval> {
+        let without_codes = rows.iter().filter(|(_, codes)| codes.value().is_empty());
+        let count = without_codes.count() + removed.count() + changes.len();
+        let pq_len = self.config.num_subvectors as u16;
+        match least_blob_len(blob_len, count, pq_len) {
+            Some(len) => self.txn.space_for_removal(len),
+            // Nothing may be left, and deleting the blob needs no space
+            None => Ok(SpaceForRemoval::Kept),
+        }
     }
 
     fn load_centroids(&mut self) -> crate::Result<Vec<f32>> {
@@ -1882,6 +2015,14 @@ impl ReadOnlyIvfPqIndex {
                     )?),
                     None => None,
                 };
+                let removed = match recent {
+                    Some(ref recent) if config.has_removed => {
+                        let (first, last) = Removed::keys(cid);
+                        let rows = recent.st_range(Some(&first), Some(&last), true, true)?;
+                        Removed::read(&self.name, rows)?
+                    }
+                    _ => Removed::default(),
+                };
                 table.st_with(&cid, |blob| {
                     let blob = match blob {
                         Some(bytes) => Some(ClusterBlobRef::new(bytes, pq_len, dim)?),
@@ -1891,6 +2032,7 @@ impl ReadOnlyIvfPqIndex {
                         cid,
                         blob.as_ref(),
                         rows.into_iter().flatten(),
+                        &removed,
                         // Vectors without metadata do not match any filter
                         |id| match filter {
                             Some((filter, ref metadata)) => Ok(metadata

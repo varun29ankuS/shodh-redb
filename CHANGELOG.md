@@ -74,6 +74,11 @@
   small changes go into a table first, and into the cluster together. Searches
   find exactly the same. Versions before 0.7 refuse to use an index that has such
   changes. Indexes in files of 0.6 work without being converted.
+* **Vectors can be removed from an index on a full storage** of fixed capacity.
+  Before, `remove` failed with `OutOfSpace` until something else was deleted. It
+  may now use some of the pages that are kept for deleting. `StorageWrite` and
+  `WriteTable` have new methods for this, with default implementations:
+  `space_for_removal` and `st_insert_for_removal`.
 * **Several handles for one vector index** in a transaction see each other's
   changes. Before, a handle that was opened before another one trained the index
   used the old centroids: it stored wrong codes, and the index lost vectors. The

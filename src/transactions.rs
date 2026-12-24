@@ -5517,6 +5517,10 @@ impl crate::storage_traits::StorageWrite for WriteTransaction {
         }
     }
 
+    fn space_for_removal(&self, len: usize) -> Result<crate::storage_traits::SpaceForRemoval> {
+        self.mem.space_for_removal(len)
+    }
+
     fn poison(&self) {
         WriteTransaction::poison(self);
     }

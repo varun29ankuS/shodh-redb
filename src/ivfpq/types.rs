@@ -158,7 +158,7 @@ impl Key for PostingKey {
 /// ```text
 /// [dim:4][num_clusters:4][num_subvectors:4][num_codewords:2]
 /// [metric:1][store_raw:1][default_nprobe:4][state:1][_pad:3]
-/// [num_vectors:8][format_version:1][_reserved:7][model_hash:8]
+/// [num_vectors:8][format_version:1][has_removed:1][_reserved:6][model_hash:8]
 /// ```
 ///
 /// Versions before 0.7 know the states 0 and 1. They do not search an index in
@@ -193,7 +193,8 @@ pub fn encode_index_config(cfg: &super::config::IndexConfig) -> [u8; INDEX_CONFI
     } else {
         cfg.format_version
     };
-    // bytes 33..40 reserved
+    buf[33] = u8::from(cfg.has_recent && cfg.has_removed);
+    // bytes 34..40 reserved
     buf[40..48].copy_from_slice(&cfg.model_hash.to_le_bytes());
     buf
 }
@@ -268,7 +269,8 @@ pub fn decode_index_config(data: &[u8]) -> super::config::IndexConfig {
     } else {
         read_byte(data, 32)
     };
-    // bytes 33..40 reserved
+    let has_removed = has_recent && read_byte(data, 33) != 0;
+    // bytes 34..40 reserved
     let model_hash = read_u64_le(data, 40);
 
     IndexConfig {
@@ -281,6 +283,7 @@ pub fn decode_index_config(data: &[u8]) -> super::config::IndexConfig {
         default_nprobe,
         state,
         has_recent,
+        has_removed,
         model_hash,
         num_vectors,
         format_version,

@@ -74,9 +74,17 @@ fn records(txn: &WriteTransaction) -> Vec<(u64, Vec<u8>)> {
     })
 }
 
+/// How often a node is linked with itself, or with another one more than once.
+fn wrong_links(key: u64, record: &[u8]) -> usize {
+    let record = Shape::new(&config()).read(record).unwrap();
+    let mut others = BTreeSet::from([key & ((1 << 48) - 1)]);
+    record.links().filter(|x| !others.insert(x.node)).count()
+}
+
 /// Every operation has to end, without a panic. Whether it succeeds depends on
-/// the damage.
+/// the damage. What it stores can be read, and has no more wrong links.
 fn use_damaged(txn: &WriteTransaction) {
+    let before: BTreeMap<u64, Vec<u8>> = records(txn).into_iter().collect();
     let mut random = Random(9);
     let mut index = match txn.open_graph_index(&SMALL) {
         Ok(index) => index,
@@ -108,6 +116,15 @@ fn use_damaged(txn: &WriteTransaction) {
         let _ = index.get(id);
     }
     let _ = index.verify();
+    for (key, record) in records(txn) {
+        let old = before
+            .get(&key)
+            .filter(|x| Shape::new(&config()).read(x).is_ok());
+        if before.get(&key) != Some(&record) {
+            let allowed = old.map_or(0, |old| wrong_links(key, old));
+            assert!(wrong_links(key, &record) <= allowed, "node {key}");
+        }
+    }
     index.clear().unwrap();
     index.insert(1, &random_vector(&mut random, 12)).unwrap();
     index.verify().unwrap();
@@ -161,6 +178,121 @@ fn damaged_nodes() {
         use_damaged(&txn);
         txn.abort().unwrap();
     }
+}
+
+/// Replace the links of a record. Their codes are those of its first link.
+fn with_links(record: &[u8], links: &[(u64, bool)]) -> Vec<u8> {
+    let start = Shape::new(&config()).new_record(0, 0, &[0.0; 12]).len();
+    let size = 22 + 16;
+    let code = record[start..start + size].to_vec();
+    let mut record = record[..start].to_vec();
+    for (node, kept) in links {
+        let mut link = code.clone();
+        link[..6].copy_from_slice(&node.to_le_bytes()[..6]);
+        link[5] |= u8::from(*kept) << 7;
+        link[6..14].copy_from_slice(&node.to_le_bytes());
+        record.extend(link);
+    }
+    record
+}
+
+/// Links that no index has, but that look right one by one.
+#[test]
+fn damaged_links() {
+    let db = create(60);
+    let txn = db.begin_write().unwrap();
+    let originals = records(&txn);
+    let shape = Shape::new(&config());
+    txn.abort().unwrap();
+    let mut random = Random(5);
+    for round in 0..400u64 {
+        let txn = db.begin_write().unwrap();
+        with_nodes(&txn, |table| {
+            for (key, record) in &originals {
+                // All nodes, or a few
+                if round % 16 >= 8 && random.next() % 8 > 0 {
+                    continue;
+                }
+                let node = key & ((1 << 48) - 1);
+                let mut links: Vec<(u64, bool)> = (shape.read(record).unwrap().links())
+                    .map(|x| (x.node, x.kept))
+                    .collect();
+                if links.is_empty() {
+                    continue;
+                }
+                match round % 8 {
+                    // One link, or all that fit, to the same node
+                    0 => links.push(links[0]),
+                    1 => links = vec![links[0]; 6],
+                    // To the next new node
+                    2 => links.insert(0, (60, round % 3 == 0)),
+                    // To itself
+                    3 => links.push((node, round % 3 == 0)),
+                    // Full of kept links that form cycles
+                    4 => links = (1..7).map(|x| ((node + x) % 60, true)).collect(),
+                    5 => links = (0..6).map(|x| (node / 7 * 7 + x, true)).collect(),
+                    6 => {
+                        for link in &mut links {
+                            link.1 = random.next() % 2 == 0;
+                        }
+                    }
+                    _ => {
+                        links = (0..random.next() % 7)
+                            .map(|_| (random.next() % 62, random.next() % 2 == 0))
+                            .collect();
+                    }
+                }
+                links.truncate(6);
+                table
+                    .insert(key, with_links(record, &links).as_slice())
+                    .unwrap();
+            }
+        });
+        use_damaged(&txn);
+        txn.abort().unwrap();
+    }
+}
+
+/// A walk along the kept links ends if they lead in a circle, although the
+/// settings say that there are many more nodes.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn a_circle_of_kept_links() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let db = create(60);
+        let txn = db.begin_write().unwrap();
+        let mut settings = txn.open_graph_index(&SMALL).unwrap().config().clone();
+        settings.next_node = (1 << 47) - 100;
+        put_settings(&txn, &settings.encode());
+        let originals = records(&txn);
+        with_nodes(&txn, |table| {
+            for (node, record) in originals.iter().filter(|x| x.0 < 60) {
+                // Three nodes that lead to each other, and more links
+                let (first, place) = (node / 3 * 3, node % 3);
+                let mut links = vec![
+                    (first + (place + 1) % 3, true),
+                    (first + (place + 2) % 3, true),
+                ];
+                links.extend((3..7).map(|x| ((node + x) % 60, true)));
+                table
+                    .insert(node, with_links(record, &links).as_slice())
+                    .unwrap();
+            }
+        });
+        let before = records(&txn);
+        let mut index = txn.open_graph_index(&SMALL).unwrap();
+        assert!(matches!(
+            index.insert(100, &[0.1; 12]),
+            Err(StorageError::Corrupted(_))
+        ));
+        assert!(matches!(index.remove(1), Err(StorageError::Corrupted(_))));
+        assert!(records(&txn) == before);
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
 }
 
 fn config() -> GraphIndexConfig {

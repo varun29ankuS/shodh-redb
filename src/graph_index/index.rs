@@ -1,5 +1,5 @@
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, BinaryHeap};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -601,9 +601,14 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
     ///
     /// These links are a tree, so a way that never turns back ends at a node with
     /// one of them, if there is no node with room before.
-    fn find_room(&self, level: u8, start: u64, nodes: u64) -> crate::Result<u64> {
+    fn find_room(&self, level: u8, start: u64) -> crate::Result<u64> {
         let (mut last, mut node) = (None, start);
-        for _ in 0..=nodes {
+        // Such a way visits no node twice, unless the links are damaged and lead
+        // in a circle. Then it returns to the node remembered here as soon as
+        // that is on the circle, and the steps until the next one are enough.
+        let mut remembered = start;
+        let mut steps = 0u64;
+        loop {
             let bytes = self
                 .node(node_key(level, node))?
                 .ok_or_else(|| corrupted("a node is missing"))?;
@@ -615,8 +620,14 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
                 .find(|link| link.kept && Some(link.node) != last)
                 .ok_or_else(|| corrupted("a node has too many links"))?;
             (last, node) = (Some(node), next.node);
+            if node == remembered {
+                return Err(corrupted("the kept links are not a tree"));
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                remembered = node;
+            }
         }
-        Err(corrupted("the kept links are not a tree"))
     }
 
     /// Returns the record of a node for changing it.
@@ -628,6 +639,16 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
     /// Link two nodes. If one of them has no room, it gives up the link it needs
     /// least. That can be the new one, unless it is to be kept.
     fn link(&mut self, level: u8, a: &End, b: &End, kept: bool) -> crate::Result<()> {
+        // Only links that are damaged lead here.
+        if a.node == b.node {
+            return Err(corrupted("a node is linked with itself"));
+        }
+        if self
+            .links_between(level, &[a.node, b.node])?
+            .contains(&true)
+        {
+            return Err(corrupted("a link does not lead both ways"));
+        }
         for (node, new) in [(a, b), (b, a)] {
             if self.degree(level, node.node)?.0 < self.shape.max_degree {
                 continue;
@@ -654,6 +675,9 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
 
     /// Like [`Self::link`], for nodes that may have a link that is not kept.
     fn link_or_keep(&mut self, level: u8, a: u64, b: u64) -> crate::Result<()> {
+        if a == b {
+            return Err(corrupted("the kept links are not a tree"));
+        }
         let shape = self.shape;
         if shape.keep_link(self.edit_node(level, a)?, b) {
             if !shape.keep_link(self.edit_node(level, b)?, a) {
@@ -790,7 +814,7 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
                 }
                 let keeper = match keeper {
                     Some(keeper) => keeper,
-                    None => self.find_room(level, nearest, config.next_node)?,
+                    None => self.find_room(level, nearest)?,
                 };
                 self.link(level, &new, &self.end(level, keeper)?, true)?;
                 for other in selected {
@@ -825,6 +849,10 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
                 .map(|link| (link.node, link.kept))
                 .collect();
             around.sort_by_key(|(_, kept)| !kept);
+            let mut others = BTreeSet::from([node]);
+            if !around.iter().all(|(other, _)| others.insert(*other)) {
+                return Err(corrupted("a node has a link twice, or to itself"));
+            }
             self.operation.insert(key, None);
             let shape = self.shape;
             for (other, _) in &around {
@@ -833,7 +861,7 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
             let kept = around.iter().filter(|(_, kept)| *kept).count();
             let around: Vec<u64> = around.into_iter().map(|(node, _)| node).collect();
             new_entry = around.first().copied();
-            self.reconnect(level, &around, kept, config.next_node)?;
+            self.reconnect(level, &around, kept)?;
             level += 1;
         }
         config.num_vectors = config.num_vectors.saturating_sub(1);
@@ -865,13 +893,7 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
     /// Then all neighbours get the shortest links with which each can be reached
     /// from the others, as far as they have room. All their records change
     /// anyway. More links would make the records grow when vectors come and go.
-    fn reconnect(
-        &mut self,
-        level: u8,
-        nodes: &[u64],
-        kept: usize,
-        next_node: u64,
-    ) -> crate::Result<()> {
+    fn reconnect(&mut self, level: u8, nodes: &[u64], kept: usize) -> crate::Result<()> {
         let mut ends = Vec::with_capacity(nodes.len());
         for node in nodes {
             ends.push(self.end(level, *node)?);
@@ -904,8 +926,8 @@ impl<N: WriteTable<u64, &'static [u8]>> Editor<N> {
         }
         for i in 1..kept {
             if !parts.are_joined(0, i) {
-                let a = self.find_room(level, nodes[0], next_node)?;
-                let b = self.find_room(level, nodes[i], next_node)?;
+                let a = self.find_room(level, nodes[0])?;
+                let b = self.find_room(level, nodes[i])?;
                 self.link_or_keep(level, a, b)?;
                 parts.join(0, i);
             }

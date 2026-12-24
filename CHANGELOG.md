@@ -1,6 +1,14 @@
 # redb - Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-24
+
+This release is about running unattended on small devices: backups and compaction
+that do not stop writes, a limit for what a power cut can undo, storage that can be
+completely full, and vector indexes that work without training. Tests cut the power at
+every write, but it has not run on a real microcontroller board yet.
+
+Files of 0.4.0 and later still open. Some changes are breaking: see the entries that
+say so.
 
 * **Backups no longer stop writes.** `Database::backup` held the write lock
   while it copied the file. Now it copies the last durable commit while writes

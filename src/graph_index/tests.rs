@@ -307,6 +307,7 @@ fn tables_of_older_files_with_the_prefix() {
         "__graph:notes",
         "__graph:own:nodes",
         "__graph:own:meta",
+        "__graph:old:nodes",
         "__graph:small:other",
         "__graph:",
     ];
@@ -329,12 +330,19 @@ fn tables_of_older_files_with_the_prefix() {
     };
     let new = TableDefinition::<u64, &[u8]>::new("new");
 
-    // This fails, and leaves the other tables of an index behind.
+    // This fails, and leaves the other tables of an index behind. It still has
+    // no settings.
     let txn = db.begin_write().unwrap();
-    let theirs = GraphIndexDefinition::new("own", 12, DistanceMetric::EuclideanSq);
+    let theirs = GraphIndexDefinition::new("old", 12, DistanceMetric::EuclideanSq);
     assert!(txn.open_graph_index(&theirs).is_err());
-    txn.rename_table(handle(&txn, "__graph:own:nodes"), new)
+    for table in super::table_names("old") {
+        handle(&txn, &table);
+    }
+    txn.rename_table(handle(&txn, "__graph:old:nodes"), new)
         .unwrap();
+    let table = txn.open_table(new).unwrap();
+    assert_eq!(table.get(1).unwrap().unwrap().value(), b"__graph:old:nodes");
+    drop(table);
     txn.abort().unwrap();
 
     let txn = db.begin_write().unwrap();
@@ -431,6 +439,8 @@ fn renaming_to_reserved_names() {
         let new = crate::TtlTableDefinition::<u64, u64>::new(name);
         assert!(txn.rename_table(table, new).is_err());
         assert!(txn.rename_table(ttl, new).is_err());
+        let new = crate::UntypedMultimapTableHandle::new(name.to_string());
+        assert!(txn.rename_multimap_table(multimap, new).is_err());
     }
     let new = crate::TtlTableDefinition::<u64, u64>::new("__graph");
     txn.rename_table(ttl, new).unwrap();

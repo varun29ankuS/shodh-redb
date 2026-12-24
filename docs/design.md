@@ -584,8 +584,8 @@ that match, but of the others only the nearest ones and then one in four (one in
 match instead as soon as that seems to need fewer reads.
 
 The number of nodes such a search may read is limited, and with it the number of seen nodes it can still get to. It
-forgets the ones that are farther away, so its memory does not depend on the size of the index, and the results are the
-same.
+forgets the ones that are farther away, so its memory does not depend on the size of the index. It would not have read
+them anyway. If another link leads to one of them and estimates it to be nearer, it is seen again.
 
 **Changes that fail.** An insert changes several tables. If one of these changes fails, the transaction can no longer
 be committed.

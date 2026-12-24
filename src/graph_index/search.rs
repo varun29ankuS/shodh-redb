@@ -501,8 +501,9 @@ impl Frontier {
         self.open.pop().map(|Reverse(nearest)| nearest)
     }
 
-    /// Forget all but the `count` nearest ones. Waits until there are twice as
-    /// many, so that the time per node stays the same.
+    /// Forget all but the `count` nearest ones, which can be added again, with
+    /// the estimate of another link. Waits until there are twice as many, so that
+    /// the time per node stays the same.
     pub(super) fn limit(&mut self, count: usize) {
         if self.open.len() <= count.saturating_mul(2) {
             return;

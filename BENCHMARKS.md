@@ -107,7 +107,7 @@ The graph index and the IVF-PQ index, on the same data, measured by `examples/ve
 | IVF-PQ, 48 subvectors | 2 s | 4 s | 3 / 3 / 48 KB | 22 MB | 23 MB |
 | IVF-PQ, 192 subvectors | 7 s | 15 s | 4 / 6 / 48 KB | 25 MB | 33 MB |
 
-With 100,000 vectors, the graph index needs about half the reads for a recall of 0.98, and answers several times as many queries if all is cached. For a recall of 0.9995 or more, IVF-PQ with 192 subvectors needs fewer reads, though more KiB. IVF-PQ always takes about half the space, and writes much less: the graph index writes 3 to 13 times as much per insert, the most compared with 48 subvectors and many inserts in a transaction.
+With 100,000 vectors, the graph index needs about half the reads for a recall of 0.98, and answers several times as many queries if all is cached. For a recall of 0.9995 or more, IVF-PQ with 192 subvectors needs fewer reads, and about as many KiB. IVF-PQ always takes about half the space, and writes much less: the graph index writes 3 to 13 times as much per insert, the most compared with 48 subvectors and many inserts in a transaction.
 
 The graph index at default settings with 100,000 vectors and other metrics: cosine 0.9815 with 169 reads, dot product 0.9885 with 554 reads (vectors of different lengths, ef 192).
 

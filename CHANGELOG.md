@@ -157,6 +157,14 @@
     opening a database.
 * **Damaged files** no longer cause panics, stack overflows or endless loops in
   the known cases, and stored vector index settings are verified before use.
+* **Change data capture records every change of a table.** `get_mut`, `pop_first`,
+  `pop_last`, `insert_reserve`, deleting or renaming a table and restoring a
+  savepoint left no change records, so a copy that applies them became wrong without
+  an error. The last three are recorded as changes of all rows that they affect,
+  which are held in memory until the commit, and need space for their records.
+* `read_cdc_since` and `read_cdc_range` no longer fail with
+  `CdcCursorBehindRetention` although nothing was removed. This happened when
+  transactions without changes came after the position.
 * **Compatibility promise:** every release opens the files of all earlier ones,
   starting with 0.4.0. See `docs/design.md`.
 * A file in a newer format is refused. Before, a commit in a newer format could

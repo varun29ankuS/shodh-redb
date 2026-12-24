@@ -3689,6 +3689,10 @@ impl Builder {
     /// When enabled, all table mutations (insert, update, delete) are recorded
     /// in an internal log that can be polled via
     /// [`ReadTransaction::read_cdc_since()`](crate::ReadTransaction::read_cdc_since).
+    /// Applying them in this order to a copy keeps its rows the same. Deleting or renaming a
+    /// table and restoring a savepoint are recorded as changes of all rows that this affects:
+    /// a renamed table as rows deleted from the old name and inserted with the new one. Tables
+    /// without rows are not recorded, and neither are blobs and vector indexes.
     /// When disabled (the default), CDC has zero overhead.
     pub fn set_cdc(&mut self, config: CdcConfig) -> &mut Self {
         self.cdc_config = config;

@@ -1,4 +1,4 @@
-use crate::cdc::types::{CdcEvent, ChangeOp};
+use crate::cdc::types::{CdcEvent, ChangeLog, ChangeOp, PendingChange};
 use crate::compat::Arc;
 use crate::compat::Mutex;
 use crate::db::TransactionGuard;
@@ -114,7 +114,14 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let guard = PanicGuard::new(self.transaction);
         let result = self.tree.get_mut(key.borrow());
         guard.disarm();
-        result
+        let mut result = result?;
+        if let (Some(value), Some(events)) = (&mut result, self.transaction.log_for(&self.name)) {
+            value.record_changes(ChangeLog {
+                events,
+                table_name: self.name.clone(),
+            });
+        }
+        Ok(result)
     }
 
     /// Removes and returns the first key-value pair in the table
@@ -122,7 +129,9 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let guard = PanicGuard::new(self.transaction);
         let result = self.tree.pop_first();
         guard.disarm();
-        result
+        let result = result?;
+        record_removal(self.transaction, &self.name, result.as_ref());
+        Ok(result)
     }
 
     /// Removes and returns the last key-value pair in the table
@@ -130,7 +139,9 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         let guard = PanicGuard::new(self.transaction);
         let result = self.tree.pop_last();
         guard.disarm();
-        result
+        let result = result?;
+        record_removal(self.transaction, &self.name, result.as_ref());
+        Ok(result)
     }
 
     /// Applies `predicate` to all key-value pairs. All entries for which
@@ -404,10 +415,53 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> Table<'_, K, V> {
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
         check_entry_lengths::<K, V>(key_len, value_length)?;
         self.tree.check_space_for(key.borrow(), value_length)?;
+        let change = match self.transaction.log_for(&self.name) {
+            Some(events) => {
+                let old_value = (self.tree.get(key.borrow())?)
+                    .map(|old| V::as_bytes(&old.value()).as_ref().to_vec());
+                Some(PendingChange {
+                    events,
+                    event: CdcEvent {
+                        table_name: self.name.clone(),
+                        op: if old_value.is_some() {
+                            ChangeOp::Update
+                        } else {
+                            ChangeOp::Insert
+                        },
+                        key: K::as_bytes(key.borrow()).as_ref().to_vec(),
+                        new_value: None,
+                        old_value,
+                    },
+                })
+            }
+            None => None,
+        };
         let guard = PanicGuard::new(self.transaction);
         let result = self.tree.insert_reserve(key.borrow(), value_length);
         guard.disarm();
-        result
+        let mut result = result?;
+        if let Some(change) = change {
+            result.record_change(change);
+        }
+        Ok(result)
+    }
+}
+
+fn record_removal<K: Key + 'static, V: Value + 'static>(
+    transaction: &WriteTransaction,
+    table: &str,
+    entry: Option<&(AccessGuard<'_, K>, AccessGuard<'_, V>)>,
+) {
+    if let Some((key, value)) = entry
+        && transaction.captures(table)
+    {
+        transaction.record_cdc(CdcEvent {
+            table_name: table.to_string(),
+            op: ChangeOp::Delete,
+            key: K::as_bytes(&key.value()).as_ref().to_vec(),
+            new_value: None,
+            old_value: Some(V::as_bytes(&value.value()).as_ref().to_vec()),
+        });
     }
 }
 

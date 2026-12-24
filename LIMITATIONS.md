@@ -28,7 +28,7 @@
 
 - **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller through compaction.
 
-- **Deleting many entries in one transaction**: Change data capture keeps every deleted entry, with its old value, in memory until the commit. This includes `drain_prefix()`.
+- **Deleting many entries in one transaction**: Change data capture keeps every deleted entry, with its old value, in memory until the commit. This includes `drain_prefix()` and deleting a table. Renaming a table records each of its rows twice, and restoring a savepoint those that it changes. On a full storage of fixed capacity, there may be no space for these records. The transaction then fails with `OutOfSpace` and changes nothing: delete the rows in several transactions first.
 
 - **Prefixes**: The keys of a table can be scanned by prefix if they are byte strings, strings, byte arrays or tuples, but not if they are of a user-defined type. The elements of a tuple prefix must be equal to those of the key: a prefix of a string inside a tuple is not supported.
 

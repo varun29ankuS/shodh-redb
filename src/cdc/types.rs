@@ -1,3 +1,4 @@
+use crate::compat::Mutex;
 use crate::error::StorageError;
 use crate::types::{Key, TypeName, Value};
 use alloc::format;
@@ -68,6 +69,38 @@ pub(crate) struct CdcEvent {
     pub key: Vec<u8>,
     pub new_value: Option<Vec<u8>>,
     pub old_value: Option<Vec<u8>>,
+}
+
+/// Where a guard that changes values of a table in place records them.
+pub(crate) struct ChangeLog<'a> {
+    pub events: &'a Mutex<Vec<CdcEvent>>,
+    pub table_name: String,
+}
+
+impl ChangeLog<'_> {
+    pub(crate) fn record_update(&self, key: Vec<u8>, old_value: Vec<u8>, new_value: Vec<u8>) {
+        self.events.lock().push(CdcEvent {
+            table_name: self.table_name.clone(),
+            op: ChangeOp::Update,
+            key,
+            new_value: Some(new_value),
+            old_value: Some(old_value),
+        });
+    }
+}
+
+/// The change of a value that is still being written. The event has everything else.
+pub(crate) struct PendingChange<'a> {
+    pub events: &'a Mutex<Vec<CdcEvent>>,
+    pub event: CdcEvent,
+}
+
+impl PendingChange<'_> {
+    pub(crate) fn record(self, new_value: Vec<u8>) {
+        let Self { events, mut event } = self;
+        event.new_value = Some(new_value);
+        events.lock().push(event);
+    }
 }
 
 // ---------------------------------------------------------------------------

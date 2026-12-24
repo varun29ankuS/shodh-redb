@@ -192,6 +192,8 @@ pub enum StorageError {
         /// Description of the format violation
         detail: String,
     },
+    /// The table or vector index does not exist in this transaction
+    TableDoesNotExist(String),
     /// Database requires recovery before this operation can proceed
     RecoveryRequired,
     /// Storage space exhausted; the allocator cannot grow further
@@ -327,6 +329,7 @@ impl From<StorageError> for Error {
             },
             StorageError::InvalidIndexConfig { detail } => Error::InvalidIndexConfig { detail },
             StorageError::FormatError { detail } => Error::FormatError { detail },
+            StorageError::TableDoesNotExist(name) => Error::TableDoesNotExist(name),
             StorageError::RecoveryRequired => Error::RecoveryRequired,
             StorageError::OutOfSpace => Error::OutOfSpace,
             StorageError::LockTimeout(msg) => Error::LockTimeout(msg),
@@ -475,6 +478,9 @@ impl Display for StorageError {
             }
             StorageError::FormatError { detail } => {
                 write!(f, "Format error: {detail}")
+            }
+            StorageError::TableDoesNotExist(name) => {
+                write!(f, "'{name}' does not exist")
             }
             StorageError::RecoveryRequired => {
                 write!(

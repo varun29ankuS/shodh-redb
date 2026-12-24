@@ -15,7 +15,6 @@ use super::search::{
     Filter, Nodes, STARTS, Source, Target, Visitor, corrupted, descend, prepare_vector, search,
     walk,
 };
-use crate::TableDefinition;
 #[cfg(feature = "metrics")]
 use crate::compat::Arc;
 use crate::error::StorageError;
@@ -25,6 +24,7 @@ use crate::observer::DbMetrics;
 use crate::storage_traits::{ReadTable, StorageRead, StorageWrite, WriteTable};
 use crate::table::PanicGuard;
 use crate::vector_ops::{DistanceMetric, Neighbor, euclidean_distance_sq, sqrt_f32};
+use crate::{ReadableTable, TableDefinition, TableError, WriteTransaction};
 
 const CONFIG_KEY: &str = "config";
 
@@ -47,6 +47,32 @@ pub(crate) fn table_names(index: &str) -> [String; 4] {
         ids_name(index),
         metadata_name(index),
     ]
+}
+
+/// Whether a graph index has a table with this name.
+///
+/// Before the prefix was reserved, an application could use it for its own
+/// tables. An index has all of its tables, and settings.
+pub(crate) fn has_table(txn: &WriteTransaction, table: &str) -> Result<bool, TableError> {
+    let Some((index, _)) = (table.strip_prefix("__graph:")).and_then(|x| x.rsplit_once(':')) else {
+        return Ok(false);
+    };
+    let names = table_names(index);
+    if !names.iter().any(|name| name == table) {
+        return Ok(false);
+    }
+    for name in &names {
+        if !txn.storage_table_exists(name)? {
+            return Ok(false);
+        }
+    }
+    match txn.open_table(bytes_table::<&str>(&names[0])) {
+        Ok(settings) => Ok(settings.get(CONFIG_KEY)?.is_some()),
+        Err(TableError::TableTypeMismatch { .. } | TableError::TypeDefinitionChanged { .. }) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn settings_name(index: &str) -> String {
@@ -213,9 +239,17 @@ impl ReadOnlyGraphIndex {
         })
     }
 
+    /// Fails with [`StorageError::TableDoesNotExist`] if there is no such index.
     fn read_config<R: StorageRead>(txn: &R, name: &str) -> crate::Result<GraphIndexConfig> {
         let table_name = settings_name(name);
-        let table = txn.open_storage_table(bytes_table::<&str>(&table_name))?;
+        let table = txn
+            .open_storage_table(bytes_table::<&str>(&table_name))
+            .map_err(|error| match error {
+                StorageError::TableDoesNotExist(_) => {
+                    StorageError::TableDoesNotExist(String::from(name))
+                }
+                error => error,
+            })?;
         decode_settings(name, table.st_get(&CONFIG_KEY)?)
     }
 
@@ -238,7 +272,8 @@ impl ReadOnlyGraphIndex {
     /// maximum distance. Fails if the query has a wrong dimension or a value that
     /// is not finite, or is zero for the cosine distance.
     ///
-    /// `txn` decides which version of the index is searched.
+    /// `txn` decides which version of the index is searched. If there is none in
+    /// it, this fails with [`StorageError::TableDoesNotExist`].
     pub fn search<R: StorageRead>(
         &self,
         txn: &R,
@@ -1129,6 +1164,9 @@ fn select(candidates: &[Candidate], links: usize) -> Vec<u64> {
 /// arguments or of damaged data. If it fails because it cannot write, such as for
 /// lack of space, the transaction can no longer be committed: see
 /// [`CommitError::TransactionPoisoned`](crate::CommitError::TransactionPoisoned).
+///
+/// Once the index has been deleted, everything fails with
+/// [`StorageError::TableDoesNotExist`].
 pub struct GraphIndex<'txn, T: StorageWrite> {
     txn: &'txn T,
     name: String,
@@ -1196,8 +1234,13 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         self.batch_memory = bytes;
     }
 
+    /// Fails with [`StorageError::TableDoesNotExist`] if the index was deleted.
+    /// Everything has to call this first, because opening a table creates it.
     fn read_config(&self) -> crate::Result<GraphIndexConfig> {
         let table_name = settings_name(&self.name);
+        if !self.txn.storage_table_exists(&table_name)? {
+            return Err(StorageError::TableDoesNotExist(self.name.clone()));
+        }
         let table = self
             .txn
             .open_storage_table(bytes_table::<&str>(&table_name))?;
@@ -1336,6 +1379,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
     /// transaction can no longer be committed.
     pub fn remove_batch(&mut self, ids: impl IntoIterator<Item = u64>) -> crate::Result<u64> {
         let memory = self.batch_memory;
+        self.read_config()?;
         let mut metadata = self
             .txn
             .open_storage_table(bytes_table::<u64>(&metadata_name(&self.name)))?;
@@ -1397,6 +1441,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
         metadata
             .check_encodable()
             .map_err(StorageError::invalid_index_config)?;
+        self.read_config()?;
         let ids = self
             .txn
             .open_storage_table(ids_table(&ids_name(&self.name)))?;
@@ -1415,6 +1460,7 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
 
     /// Remove the metadata of a vector.
     pub fn remove_metadata(&mut self, id: u64) -> crate::Result<()> {
+        self.read_config()?;
         self.txn
             .open_storage_table(bytes_table::<u64>(&metadata_name(&self.name)))?
             .st_remove(&id)?;
@@ -1423,7 +1469,9 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
 
     /// Returns the vector with this id. For the cosine distance, it is normalized.
     pub fn get(&self, id: u64) -> crate::Result<Option<Vec<f32>>> {
-        get(&self.source()?, Shape::new(&self.config), id)
+        // Not `self.config`, because another index can have the name now.
+        let config = self.read_config()?;
+        get(&self.source()?, Shape::new(&config), id)
     }
 
     /// Search with the changes of this transaction. See [`ReadOnlyGraphIndex::search`].
@@ -1477,7 +1525,8 @@ impl<'txn, T: StorageWrite> GraphIndex<'txn, T> {
 
     /// See [`ReadOnlyGraphIndex::verify`].
     pub fn verify(&self) -> crate::Result<()> {
-        verify(&self.source()?, &self.read_config()?)
+        let config = self.read_config()?;
+        verify(&self.source()?, &config)
     }
 }
 

@@ -567,7 +567,10 @@ Changing it, or how the seed is used, needs a new layout version.
   to it.
 * On both sides, it is either kept or not. The kept links of a level are a tree of all its nodes, so there is a way
   between any two of them.
-* Node numbers are never used again. A new vector for an existing id gets a new node, so no code is ever outdated.
+* All node numbers are below the next one in the settings.
+
+A new vector for an existing id gets a new node with the next number, so no code is ever outdated. Only after `clear()`,
+which removes all nodes, the numbers begin at 0 again.
 
 **Every node can be reached.** A node that nothing leads to would never be found, and with only local rules this
 happens: a node with too many links gives one up that was the last one of another node, or a group of nodes is cut off

@@ -17,8 +17,8 @@
 //!   search gets closer.
 //! - **Links go both ways.** Removing a vector therefore finds every link to
 //!   it, and reconnects the neighbours with each other. There are no
-//!   tombstones and nothing to clean up. Internal node numbers are never used
-//!   again.
+//!   tombstones and nothing to clean up. A new vector always gets a new node
+//!   number, until [`GraphIndex::clear`] removes them all.
 //! - **Sampled upper levels** lead a search to the right region. For the dot
 //!   product they prefer long vectors, which are the likely results.
 //!
@@ -54,5 +54,5 @@ mod search;
 mod tests;
 
 pub use config::{GraphIndexConfig, GraphIndexDefinition, GraphSearchParams};
-pub(crate) use index::table_names;
 pub use index::{GraphIndex, ReadOnlyGraphIndex};
+pub(crate) use index::{has_table, table_names};

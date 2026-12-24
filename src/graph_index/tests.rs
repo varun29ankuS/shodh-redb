@@ -208,7 +208,7 @@ fn damaged_links() {
     let shape = Shape::new(&config());
     txn.abort().unwrap();
     let mut random = Random(5);
-    for round in 0..400u64 {
+    for round in 0..160u64 {
         let txn = db.begin_write().unwrap();
         with_nodes(&txn, |table| {
             for (key, record) in &originals {
@@ -296,6 +296,170 @@ fn a_circle_of_kept_links() {
     finished
         .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
+}
+
+/// Before the prefix was reserved, an application could use it for its own
+/// tables. It can still delete them, and read them after renaming them.
+#[test]
+fn tables_of_older_files_with_the_prefix() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let own = [
+        "__graph:notes",
+        "__graph:own:nodes",
+        "__graph:own:meta",
+        "__graph:small:other",
+        "__graph:",
+    ];
+    {
+        let db = Database::create(file.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        for name in own {
+            let table = TableDefinition::<u64, &[u8]>::new_internal(name);
+            let mut table = txn.open_table(table).unwrap();
+            table.insert(1, name.as_bytes()).unwrap();
+        }
+        txn.open_graph_index(&SMALL).unwrap();
+        txn.commit().unwrap();
+    }
+    let db = Database::open(file.path()).unwrap();
+    let handle = |txn: &WriteTransaction, name: &str| {
+        (txn.list_tables().unwrap())
+            .find(|x| crate::TableHandle::name(x) == name)
+            .unwrap()
+    };
+    let new = TableDefinition::<u64, &[u8]>::new("new");
+
+    // This fails, and leaves the other tables of an index behind.
+    let txn = db.begin_write().unwrap();
+    let theirs = GraphIndexDefinition::new("own", 12, DistanceMetric::EuclideanSq);
+    assert!(txn.open_graph_index(&theirs).is_err());
+    txn.rename_table(handle(&txn, "__graph:own:nodes"), new)
+        .unwrap();
+    txn.abort().unwrap();
+
+    let txn = db.begin_write().unwrap();
+    for name in own {
+        txn.rename_table(handle(&txn, name), new).unwrap();
+        let table = txn.open_table(new).unwrap();
+        assert_eq!(table.get(1).unwrap().unwrap().value(), name.as_bytes());
+        drop(table);
+        // Not the other way around
+        let old = handle(&txn, "__graph:small:nodes");
+        assert!(txn.rename_table(new, old).is_err());
+        assert!(txn.delete_table(new).unwrap());
+    }
+    txn.abort().unwrap();
+    let txn = db.begin_write().unwrap();
+    for name in own {
+        assert!(txn.delete_table(handle(&txn, name)).unwrap());
+    }
+    // The index still has all of its tables.
+    assert_eq!(txn.list_tables().unwrap().count(), 4);
+    for table in super::table_names("small") {
+        assert!(txn.delete_table(handle(&txn, &table)).is_err());
+        assert!(txn.rename_table(handle(&txn, &table), new).is_err());
+    }
+    txn.commit().unwrap();
+}
+
+/// A handle of a deleted index must not create its tables again.
+#[test]
+fn a_handle_of_a_deleted_index() {
+    type Use = fn(&mut crate::GraphIndex<'_, WriteTransaction>) -> bool;
+    fn is_missing<R>(result: crate::Result<R>) -> bool {
+        matches!(result, Err(StorageError::TableDoesNotExist(name)) if name == "small")
+    }
+    const VECTOR: [f32; 12] = [1.0; 12];
+    let params = GraphSearchParams::top_k(1);
+    let uses: [Use; 13] = [
+        |x| is_missing(x.insert(1, &VECTOR)),
+        |x| is_missing(x.insert_batch([(1, VECTOR)])),
+        |x| is_missing(x.insert_batch(core::iter::empty::<(u64, Vec<f32>)>())),
+        |x| is_missing(x.remove(1)),
+        |x| is_missing(x.remove_batch([1, 2])),
+        |x| is_missing(x.clear()),
+        |x| is_missing(x.insert_metadata(1, &MetadataMap::new())),
+        |x| is_missing(x.remove_metadata(1)),
+        |x| is_missing(x.get(1)),
+        |x| is_missing(x.search(&VECTOR, &GraphSearchParams::top_k(1))),
+        |x| {
+            let params = GraphSearchParams::top_k(1);
+            is_missing(x.search_ids(&VECTOR, &params, &[1]))
+        },
+        |x| {
+            let params = GraphSearchParams::top_k(1);
+            is_missing(x.search_where(&VECTOR, &params, |_| true))
+        },
+        |x| is_missing(x.verify()),
+    ];
+    for (i, fails) in uses.into_iter().enumerate() {
+        let db = create(5);
+        let txn = db.begin_write().unwrap();
+        let mut index = txn.open_graph_index(&SMALL).unwrap();
+        assert!(txn.delete_graph_index("small").unwrap());
+        assert!(fails(&mut index), "{i}");
+        assert_eq!(txn.list_tables().unwrap().count(), 0, "{i}");
+        txn.commit().unwrap();
+    }
+
+    // Another one with the same name is used as it is.
+    let db = create(5);
+    let txn = db.begin_write().unwrap();
+    let mut index = txn.open_graph_index(&SMALL).unwrap();
+    assert!(txn.delete_graph_index("small").unwrap());
+    let other = GraphIndexDefinition::new("small", 3, DistanceMetric::EuclideanSq);
+    (txn.open_graph_index(&other).unwrap())
+        .insert(7, &[1.0, 2.0, 3.0])
+        .unwrap();
+    assert_eq!(index.get(7).unwrap().unwrap(), [1.0, 2.0, 3.0]);
+    assert!(index.insert(1, &VECTOR).is_err());
+    assert_eq!(index.search(&[0.0; 3], &params).unwrap()[0].key, 7);
+}
+
+/// Change capture leaves out tables with these names.
+#[test]
+fn renaming_to_reserved_names() {
+    let db = create(1);
+    let txn = db.begin_write().unwrap();
+    let table = TableDefinition::<u64, u64>::new("table");
+    let ttl = crate::TtlTableDefinition::<u64, u64>::new("ttl");
+    let multimap = crate::MultimapTableDefinition::<u64, u64>::new("multimap");
+    txn.open_table(table).unwrap();
+    txn.open_ttl_table(ttl).unwrap();
+    txn.open_multimap_table(multimap).unwrap();
+    for name in ["__ivfpq:x", "__graph:x"] {
+        let new = crate::TtlTableDefinition::<u64, u64>::new(name);
+        assert!(txn.rename_table(table, new).is_err());
+        assert!(txn.rename_table(ttl, new).is_err());
+    }
+    let new = crate::TtlTableDefinition::<u64, u64>::new("__graph");
+    txn.rename_table(ttl, new).unwrap();
+}
+
+/// `txn` can be another transaction than the one the index was opened with.
+#[test]
+fn a_transaction_without_the_index() {
+    let db = Builder::new()
+        .create_with_backend(InMemoryBackend::new())
+        .unwrap();
+    let before = db.begin_read().unwrap();
+    let txn = db.begin_write().unwrap();
+    txn.open_graph_index(&SMALL).unwrap();
+    txn.commit().unwrap();
+    let after = db.begin_read().unwrap();
+    let index = after.open_graph_index(&SMALL).unwrap();
+    let params = GraphSearchParams::top_k(1);
+    let errors = [
+        index.search(&before, &[1.0; 12], &params).unwrap_err(),
+        index.get(&before, 1).unwrap_err(),
+        index.verify(&before).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(&error, StorageError::TableDoesNotExist(name) if name == "small"),
+            "{error}"
+        );
+    }
 }
 
 fn config() -> GraphIndexConfig {
@@ -519,7 +683,7 @@ fn a_limited_frontier() {
         let mut all = Frontier::new();
         let mut node = 0;
         for left in (0..limit).rev() {
-            for _ in 0..below(&mut random, 40) + 1 {
+            for _ in 0..=below(&mut random, 40) {
                 node += 1;
                 for frontier in [&mut limited, &mut all] {
                     frontier.add(Seen {

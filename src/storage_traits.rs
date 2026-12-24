@@ -188,6 +188,9 @@ pub trait StorageWrite {
         definition: TableDefinition<K, V>,
     ) -> crate::Result<Self::Table<'_, K, V>>;
 
+    /// Whether [`Self::open_storage_table`] would open a table that exists.
+    fn storage_table_exists(&self, name: &str) -> crate::Result<bool>;
+
     /// Make it impossible to commit this transaction.
     ///
     /// Called when a change of several tables has failed half way, so that they
@@ -211,6 +214,9 @@ pub trait StorageRead {
         Self: 'txn;
 
     /// Open a typed table for reading.
+    ///
+    /// Fails with [`StorageError::TableDoesNotExist`](crate::StorageError::TableDoesNotExist) if
+    /// there is none.
     fn open_storage_table<K: Key + 'static, V: Value + 'static>(
         &self,
         definition: TableDefinition<K, V>,

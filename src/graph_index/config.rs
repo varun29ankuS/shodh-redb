@@ -181,7 +181,7 @@ pub struct GraphIndexConfig {
     pub seed: u64,
     /// Number of vectors in the index.
     pub num_vectors: u64,
-    /// The number of the next node. Numbers are not used again.
+    /// The number of the next node. Only `clear` starts again at 0.
     pub(super) next_node: u64,
     /// The node where searches begin, on the top level.
     pub(super) entry: u64,

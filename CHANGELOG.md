@@ -21,10 +21,12 @@
   time. Searches can be limited by metadata, a list of ids, a predicate, or a
   maximum distance, and return `k` results if so many vectors match. A vector
   without metadata does not match a filter. `delete_graph_index` deletes an
-  index. Table names that begin with `__graph:` are now reserved, and these
-  tables cannot be deleted or renamed one by one. If a change of the index
-  cannot be written completely, for lack of space for example, the transaction
-  can no longer be committed.
+  index. Table names that begin with `__graph:` are now reserved, and the
+  tables of an index cannot be deleted or renamed one by one. If an application
+  has such a table of its own in an older file, it can still delete it, or rename
+  it to open it again: `list_tables` returns the handle for that. If a change of
+  the index cannot be written completely, for lack of space for example, the
+  transaction can no longer be committed.
 * Change data capture leaves out the internal tables of vector indexes, also of
   IVF-PQ. They could not be used anywhere else, and one insert changes many of
   their records, which were all held in memory until the commit.
@@ -60,7 +62,13 @@
   because the storage is full, `commit` now returns `TransactionPoisoned`. Before,
   the application could commit an index whose tables did not match: vectors that
   were counted but not found, or found but impossible to remove. The trait
-  `StorageWrite` has a new method for this, `poison`.
+  `StorageWrite` has two new methods for this and the graph index, `poison` and
+  `storage_table_exists`.
+* A vector index that does not exist is reported as
+  `StorageError::TableDoesNotExist`, which is new, and no longer as an internal
+  error.
+* Tables can no longer be renamed to the reserved names that begin with
+  `__ivfpq:`. Change data capture would silently leave them out.
 * `train` keeps the vectors of an index that was not trained before.
 * `NorFlashRange` (feature `embedded-storage`) runs a database on any NOR flash
   that has an `embedded-storage` driver.

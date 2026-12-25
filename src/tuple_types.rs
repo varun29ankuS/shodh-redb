@@ -1,4 +1,4 @@
-use crate::complex_types::{decode_varint_len, encode_varint_len};
+use crate::complex_types::{decode_varint_len, encode_varint_len, field};
 use crate::types::{Key, TypeName, Value};
 use alloc::format;
 use alloc::string::String;
@@ -145,10 +145,10 @@ macro_rules! from_bytes_variable_impl {
                 $data);
             $(
                 let len = lens[$i];
-                let $v = <$t>::from_bytes(&$data[offset..(offset + len)]);
-                offset += len;
+                let $v = <$t>::from_bytes(field($data, offset, len));
+                offset = offset.saturating_add(len);
             )+
-            let $v_last = <$t_last>::from_bytes(&$data[offset..]);
+            let $v_last = <$t_last>::from_bytes(field($data, offset, usize::MAX));
             ($(
                 $v,
             )+
@@ -164,7 +164,7 @@ macro_rules! from_bytes_fixed_impl {
             let mut offset = 0;
             $(
                 let len = <$t>::fixed_width().unwrap();
-                let $v = <$t>::from_bytes(&$data[offset..(offset + len)]);
+                let $v = <$t>::from_bytes(field($data, offset, len));
                 #[allow(unused_assignments)]
                 {
                     offset += len;
@@ -194,16 +194,19 @@ macro_rules! compare_variable_impl {
                 let len0 = lens0[index];
                 let len1 = lens1[index];
                 if let Some(order) = not_equal::<$t>(
-                    &$data0[offset0..(offset0 + len0)],
-                    &$data1[offset1..(offset1 + len1)],
+                    field($data0, offset0, len0),
+                    field($data1, offset1, len1),
                 ) {
                     return order;
                 }
-                offset0 += len0;
-                offset1 += len1;
+                offset0 = offset0.saturating_add(len0);
+                offset1 = offset1.saturating_add(len1);
             )+
 
-            <$t_last>::compare(&$data0[offset0..], &$data1[offset1..])
+            <$t_last>::compare(
+                field($data0, offset0, usize::MAX),
+                field($data1, offset1, usize::MAX),
+            )
         }
     };
 }
@@ -216,8 +219,8 @@ macro_rules! compare_fixed_impl {
             $(
                 let len = <$t>::fixed_width().unwrap();
                 if let Some(order) = not_equal::<$t>(
-                    &$data0[offset0..(offset0 + len)],
-                    &$data1[offset1..(offset1 + len)],
+                    field($data0, offset0, len),
+                    field($data1, offset1, len),
                 ) {
                     return order;
                 }
@@ -459,5 +462,54 @@ mod test {
             <(&str, u8)>::as_bytes(&("hello", 1)).len(),
             "hello".len() + size_of::<u8>() + size_of::<u8>()
         );
+    }
+}
+
+#[cfg(test)]
+mod damaged_tests {
+    use crate::{Key, Value};
+    use alloc::vec::Vec;
+    use core::cmp::Ordering;
+
+    fn check<K: Key + 'static>(data: &[Vec<u8>]) {
+        for a in data {
+            let _ = K::from_bytes(a);
+            assert_eq!(K::compare(a, a), Ordering::Equal);
+            for b in data.iter().take(50) {
+                assert_eq!(K::compare(a, b), K::compare(b, a).reverse());
+            }
+        }
+    }
+
+    /// Lengths in a damaged file can be anything.
+    #[test]
+    fn damaged_tuples_do_not_panic() {
+        let mut state = 1u64;
+        let mut next = |end: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % end
+        };
+        let mut data = Vec::new();
+        for _ in 0..1000 {
+            let len = next(24);
+            let byte = |x: u64| u8::try_from(if x < 100 { 253 + x % 3 } else { x }).unwrap();
+            data.push((0..len).map(|_| byte(next(256))).collect());
+        }
+        check::<(&[u8], u32)>(&data);
+        check::<(u16, &[u8], &[u8])>(&data);
+        check::<(&[u8], (&[u8], u64), &[u8])>(&data);
+        check::<(u64, u8)>(&data);
+        check::<(u8, u128, [u8; 3])>(&data);
+    }
+
+    #[test]
+    fn intact_tuples_are_unchanged() {
+        type Tuple = (&'static [u8], u32, &'static [u8], &'static [u8]);
+        let long = alloc::vec![7; 70_000];
+        let value = (long.as_slice(), 5u32, &long[..300], &long[..3]);
+        let bytes = Tuple::as_bytes(&value);
+        assert!(Tuple::from_bytes(&bytes) == value);
     }
 }

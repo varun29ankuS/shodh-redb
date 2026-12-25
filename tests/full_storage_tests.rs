@@ -393,8 +393,68 @@ fn change_records_leave_space_for_deleting() {
     }
 }
 
-/// Pages that commits without durability have replaced while there was a reader
-/// must be released after a durable commit, too.
+/// Blobs leave the space that is needed for deleting, like rows of tables.
+#[test]
+fn blobs_leave_space_for_deleting() {
+    use shodh_redb::{ContentType, StorageError, StoreOptions};
+    for (streamed, len) in [
+        (false, 1_000),
+        (true, 1_000),
+        (false, 3_000),
+        (true, 3_000),
+        (false, 100_000),
+        (true, 100_000),
+    ] {
+        let case = Case {
+            capacity: 256 * PAGE,
+            reader: false,
+            durability: Durability::Immediate,
+            history: 0,
+            cdc: false,
+            quick_repair: false,
+        };
+        let db = case.open(&Disk::new(vec![]));
+        let kind = ContentType::OctetStream;
+        let store = |i: usize| -> Result<_, Error> {
+            let data = vec![i as u8; len];
+            let txn = db.begin_write()?;
+            let options = StoreOptions::default();
+            let blob = if streamed {
+                let mut writer = txn.blob_writer(kind, "", options)?;
+                writer.write(&data)?;
+                writer.finish()?
+            } else {
+                txn.store_blob(&data, kind, "", options)?
+            };
+            txn.commit()?;
+            Ok(blob)
+        };
+        for _ in 0..2 {
+            let mut blobs = vec![];
+            loop {
+                match store(blobs.len()) {
+                    Ok(blob) => blobs.push(blob),
+                    Err(Error::OutOfSpace) => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert!(blobs.len() > 2, "{}", blobs.len());
+            // Until it ends, deleting frees nothing
+            let mut reader = Some(db.begin_read().unwrap());
+            for (i, blob) in blobs.into_iter().enumerate() {
+                if i == 2 {
+                    reader = None;
+                }
+                let txn = db.begin_write().unwrap();
+                let deleted: Result<bool, StorageError> = txn.delete_blob(&blob);
+                assert!(deleted.unwrap());
+                txn.commit().unwrap();
+            }
+            drop(reader);
+        }
+    }
+}
+
 /// The change records of a whole table need space. If there is too little, rows can still be
 /// deleted a few at a time.
 #[test]
@@ -454,6 +514,8 @@ fn change_records_of_whole_tables() {
     assert!(failed > 0 && fitted > 0, "{failed} {fitted}");
 }
 
+/// Pages that commits without durability have replaced while there was a reader
+/// must be released after a durable commit, too.
 #[test]
 fn mixed_durability_loses_no_pages() {
     let mut case = Case {

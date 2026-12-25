@@ -225,3 +225,36 @@ fn test_complex_struct() {
     test_key_helper::<ComplexStruct>(&original);
     test_value_helper::<ComplexStruct>(original, expected_name);
 }
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Key, Value)]
+struct DamagedKey {
+    name: Vec<u8>,
+    number: u64,
+    other: Vec<u8>,
+    last: u16,
+}
+
+/// Lengths in a damaged file can be anything.
+#[test]
+fn damaged_struct_does_not_panic() {
+    let value = DamagedKey {
+        name: vec![1; 70_000],
+        number: 5,
+        other: vec![2; 300],
+        last: 6,
+    };
+    let bytes: Vec<u8> = DamagedKey::as_bytes(&value);
+    assert_eq!(DamagedKey::from_bytes(&bytes), value);
+    for len in (0..100).chain([69_999, 70_010, bytes.len() - 1]) {
+        let _ = DamagedKey::from_bytes(&bytes[..len]);
+    }
+    for first in 0..=255 {
+        for rest in [0, 1, 200, 255] {
+            for len in 0..20 {
+                let mut data = vec![rest; len];
+                data.insert(0, first);
+                let _ = DamagedKey::from_bytes(&data);
+            }
+        }
+    }
+}

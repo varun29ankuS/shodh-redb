@@ -603,6 +603,51 @@ impl<'a> UntypedValues<'a> {
     }
 }
 
+/// Returns the values of one key of a multimap in a damaged file, as far as they can be read.
+/// `collection` is the value in the outer tree, after decompression.
+#[cfg(feature = "std")]
+pub(crate) fn salvage_multimap_values(
+    mem: &TransactionalMemory,
+    collection: &[u8],
+    fixed_value_size: Option<usize>,
+    corruptions: &mut Vec<crate::db::CorruptPageInfo>,
+) -> Vec<Vec<u8>> {
+    // The leaf can be damaged in any way
+    let parse = std::panic::AssertUnwindSafe(|| -> Result<_> {
+        Ok(match UntypedValues::parse(collection)? {
+            UntypedValues::Subtree(root) => Err(root),
+            UntypedValues::Inline(leaf) => {
+                let accessor = LeafAccessor::new(leaf, fixed_value_size, Some(0))?;
+                let entries = (0..accessor.num_pairs()).filter_map(|i| accessor.entry(i));
+                Ok(entries.map(|entry| entry.key().to_vec()).collect())
+            }
+        })
+    });
+    match std::panic::catch_unwind(parse) {
+        Ok(Ok(Ok(values))) => values,
+        Ok(Ok(Err(root))) => {
+            let mut pairs = vec![];
+            crate::tree_store::salvage_tree_leaves(
+                BtreeHeader::new(root, 0, 0),
+                mem,
+                fixed_value_size,
+                Some(0),
+                &mut pairs,
+                corruptions,
+            );
+            pairs.into_iter().map(|(value, _)| value).collect()
+        }
+        Ok(Err(_)) | Err(_) => {
+            corruptions.push(crate::db::CorruptPageInfo {
+                page_number: 0,
+                table_name: None,
+                description: "the values of a multimap key are damaged".to_string(),
+            });
+            vec![]
+        }
+    }
+}
+
 pub(crate) struct UntypedMultiBtree {
     mem: Arc<TransactionalMemory>,
     root: Option<BtreeHeader>,

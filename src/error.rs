@@ -1277,6 +1277,9 @@ pub enum Error {
     /// A group commit batch was rolled back because a peer batch failed
     #[cfg(feature = "std")]
     GroupCommitPeerFailed,
+    /// The closure of a group commit batch panicked. Contains the message of the panic.
+    #[cfg(feature = "std")]
+    GroupCommitPanicked(String),
     /// The database group committer is shutting down
     #[cfg(feature = "std")]
     GroupCommitShutdown,
@@ -1289,6 +1292,7 @@ impl From<GroupCommitError> for Error {
     fn from(err: GroupCommitError) -> Error {
         match err {
             GroupCommitError::BatchFailed(e) => e,
+            GroupCommitError::BatchPanicked(message) => Error::GroupCommitPanicked(message),
             GroupCommitError::PeerFailed => Error::GroupCommitPeerFailed,
             GroupCommitError::TransactionFailed(e) | GroupCommitError::CommitFailed(e) => e.into(),
             GroupCommitError::Shutdown => Error::GroupCommitShutdown,
@@ -1586,6 +1590,10 @@ impl Display for Error {
             }
             Error::ReadTransactionStillInUse(_) => {
                 write!(f, "Transaction still in use")
+            }
+            #[cfg(feature = "std")]
+            Error::GroupCommitPanicked(message) => {
+                write!(f, "Group commit: the batch panicked: {message}")
             }
             #[cfg(feature = "std")]
             Error::GroupCommitPeerFailed => {

@@ -47,6 +47,14 @@ pub(super) fn decode_varint_len(data: &[u8]) -> (usize, usize) {
     }
 }
 
+/// Returns the `len` bytes at `offset`, or fewer if `data` ends before. Lengths can come from a
+/// damaged file.
+pub(super) fn field(data: &[u8], offset: usize, len: usize) -> &[u8] {
+    let start = offset.min(data.len());
+    let end = start.saturating_add(len).min(data.len());
+    &data[start..end]
+}
+
 impl<T: Value> Value for Vec<T> {
     type SelfType<'a>
         = Vec<T::SelfType<'a>>

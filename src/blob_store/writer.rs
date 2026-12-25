@@ -143,10 +143,9 @@ impl<'txn> BlobWriter<'txn> {
     /// Finalize the blob: flush remaining data, compute checksums, index in
     /// system tables, and return the assigned `BlobId`.
     pub fn finish(mut self) -> crate::Result<BlobId> {
-        self.finished = true;
-
         // Flush any remaining partial chunk
         self.flush_chunk()?;
+        self.finished = true;
 
         // Compute content prefix hash (xxh3-64 of first min(4096, blob_len) bytes)
         let content_prefix_hash = hash64_with_seed(&self.prefix_buf, 0);
@@ -197,7 +196,7 @@ impl<'txn> BlobWriter<'txn> {
 
         // Delegate indexing and state updates to WriteTransaction
         self.txn
-            .finalize_blob_writer(blob_id, meta, self.bytes_written, opts, sha_key)?;
+            .finalize_blob_writer(blob_id, meta, opts, sha_key)?;
 
         Ok(blob_id)
     }
@@ -210,6 +209,15 @@ impl<'txn> BlobWriter<'txn> {
 
 impl Drop for BlobWriter<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        let is_panicking = std::thread::panicking();
+        #[cfg(not(feature = "std"))]
+        let is_panicking = false;
+        // No blob will refer to what was written. If this fails, the transaction most likely
+        // cannot be committed either.
+        if !self.finished && self.next_chunk_index > 0 && !is_panicking {
+            let _ = self.txn.delete_blob_chunks(self.sequence);
+        }
         self.txn
             .blob_writer_active()
             .store(false, Ordering::Release);

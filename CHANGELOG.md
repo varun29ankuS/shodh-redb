@@ -181,6 +181,35 @@ say so.
   unless the cut was inside of a character.
 * Deleting a blob whose namespace was cut inside of a character left its entry in the
   index.
+* **Streamed blobs are deduplicated.** With `Builder::set_blob_dedup`, a blob written
+  with `blob_writer` counted as a duplicate, but its data was stored again and never
+  freed. Now it is stored once, and deleting the blobs also frees what earlier versions
+  have stored twice. Streamed blobs below the minimum size are no longer deduplicated,
+  like others.
+* `blob_stats` no longer leaves out data that blobs share once the first of them is
+  deleted.
+* A `BlobWriter` that is dropped without `finish` no longer leaves its data behind.
+* Storing blobs on storage of fixed capacity leaves the pages that are needed for
+  deleting, as inserting into tables does. Before, blobs could fill it completely.
+* `causal_chain` and `causal_path` stop when links between blobs form a circle.
+* **Dropping a `Database` while the same thread has a write transaction** no longer
+  waits forever. The transaction can still be committed, and the file is closed when it
+  ends.
+* A panic in a batch of a group commit no longer blocks all later ones. The batch fails
+  with the new `GroupCommitError::BatchPanicked`, and those committed with it with
+  `PeerFailed`.
+* **`Database::salvage`** recovers the values of compressed databases and multimap tables.
+  Before, it wrote compressed bytes as values, and multimap tables as normal ones in an
+  internal format. A multimap table is now recovered as one, and the new database has
+  the compression of the damaged one.
+* `salvage` and `verify_backup` use the other commit if the latest one is damaged, as
+  opening the database does, and refuse a file with another page size.
+* Damaged tuples and derived types no longer panic, and a small damaged value can no
+  longer make decompression reserve gigabytes. The former needs `shodh-redb-derive` 0.1.1
+  for derived types.
+* A saved list of free pages that does not fit to the size of the file is rebuilt.
+* The command line tool no longer panics on some long texts, and does not print control
+  characters in table names.
 * **Compatibility promise:** every release opens the files of all earlier ones,
   starting with 0.4.0. See `docs/design.md`.
 * A file in a newer format is refused. Before, a commit in a newer format could

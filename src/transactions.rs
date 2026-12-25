@@ -45,7 +45,7 @@ use core::fmt::{Debug, Display, Formatter};
 use core::marker::PhantomData;
 use core::mem;
 use core::mem::size_of;
-use core::ops::{RangeBounds, RangeFull};
+use core::ops::{RangeBounds, RangeFull, RangeInclusive};
 use core::panic;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
@@ -1104,7 +1104,31 @@ pub struct WriteTransaction {
 const GRAPH_INDEX_PREFIX: &str = "__graph:";
 const IVFPQ_INDEX_PREFIX: &str = "__ivfpq:";
 
-fn is_index_table(name: &str) -> bool {
+/// Adds up the size of the data of blobs. What several blobs share counts once.
+#[derive(Default)]
+struct LiveBytes {
+    total: u64,
+    shared: HashSet<u64>,
+}
+
+impl LiveBytes {
+    /// `exists` returns whether there is a blob with a sequence number.
+    fn add(&mut self, blob: &BlobRef, exists: impl FnOnce(u64) -> Result<bool>) -> Result {
+        // Blobs with this offset have chunks of their own. The others use those of the blob
+        // with this sequence number, which are kept if that one is deleted.
+        if blob.offset == u64::MAX || (self.shared.insert(blob.offset) && !exists(blob.offset)?) {
+            self.total += blob.length;
+        }
+        Ok(())
+    }
+}
+
+/// All ids that a blob with this sequence number can have.
+fn ids_with_sequence(sequence: u64) -> RangeInclusive<BlobId> {
+    BlobId::new(sequence, 0)..=BlobId::new(sequence, u64::MAX)
+}
+
+pub(crate) fn is_index_table(name: &str) -> bool {
     name.starts_with(GRAPH_INDEX_PREFIX) || name.starts_with(IVFPQ_INDEX_PREFIX)
 }
 
@@ -1512,6 +1536,19 @@ impl WriteTransaction {
             .mark_savepoint_persistent(savepoint.get_id())?;
 
         Ok(savepoint.get_id().0)
+    }
+
+    /// Commits this, and what is needed to open the database without repairing it.
+    pub(crate) fn save_allocator_state(mut self) -> Result<(), CommitError> {
+        let mem = self.mem.clone();
+        self.set_quick_repair(true);
+        self.set_shrink_policy(ShrinkPolicy::Maximum);
+        // After `compact` the file may have to grow for this. Without low pages,
+        // it could not be shrunk again.
+        mem.set_prefer_low_pages(true);
+        let result = self.commit();
+        mem.set_prefer_low_pages(false);
+        result
     }
 
     pub(crate) fn transaction_guard(&self) -> Arc<TransactionGuard> {
@@ -2114,6 +2151,8 @@ impl WriteTransaction {
                 compression: 0,
             }
         } else {
+            // For all chunks at once, so that none are left behind if there is no space
+            self.mem.check_space_for_blob(data.len())?;
             // 4. Write blob data as chunks into the BLOB_CHUNKS B-tree
             self.write_blob_chunks(sequence, data)?;
 
@@ -2269,6 +2308,7 @@ impl WriteTransaction {
     /// Write a single chunk of blob data to the `BLOB_CHUNKS` table.
     /// Called by `BlobWriter` when a chunk buffer is full or at finalization.
     pub(crate) fn blob_write_chunk(&self, sequence: u64, chunk_index: u32, data: &[u8]) -> Result {
+        self.mem.check_space_for_blob(data.len())?;
         let mut system_tables = self.system_tables.lock();
         let mut chunks_table = system_tables.open_system_table(self, BLOB_CHUNKS)?;
         let key = BlobChunkKey::new(sequence, chunk_index);
@@ -2282,13 +2322,31 @@ impl WriteTransaction {
         &self,
         blob_id: BlobId,
         mut meta: BlobMeta,
-        _bytes_written: u64,
         opts: StoreOptions,
         sha_key: Option<Sha256Key>,
     ) -> Result {
+        // As in `store_blob`. The length was not known before
+        let sha_key =
+            sha_key.filter(|_| meta.blob_ref.length >= self.blob_dedup_config.min_size as u64);
         // Advance HLC
         let hlc_raw = self.advance_blob_hlc()?;
         meta.hlc = hlc_raw;
+
+        let existing = if let Some(sha_key) = &sha_key {
+            let mut system_tables = self.system_tables.lock();
+            let dedup_table = system_tables.open_system_table(self, BLOB_DEDUP_INDEX)?;
+            dedup_table.get(sha_key)?.map(|g| g.value())
+        } else {
+            None
+        };
+        let shares_chunks = existing.as_ref().is_some_and(|existing| {
+            existing.checksum == meta.blob_ref.checksum && existing.length == meta.blob_ref.length
+        });
+        if let Some(existing) = &existing
+            && shares_chunks
+        {
+            meta.blob_ref.offset = existing.offset;
+        }
 
         // Index in system tables
         {
@@ -2325,11 +2383,6 @@ impl WriteTransaction {
 
             // Update dedup index for streaming writes
             if let Some(sha_key) = sha_key {
-                let existing = {
-                    let dedup_table = system_tables.open_system_table(self, BLOB_DEDUP_INDEX)?;
-                    dedup_table.get(&sha_key)?.map(|g| g.value())
-                };
-
                 if let Some(existing) = existing {
                     let mut dedup_table =
                         system_tables.open_system_table(self, BLOB_DEDUP_INDEX)?;
@@ -2356,6 +2409,10 @@ impl WriteTransaction {
                 dedup_map.insert(&blob_id, &sha_key)?;
                 drop(dedup_map);
             }
+        }
+        if shares_chunks {
+            // The same data is stored already
+            self.delete_blob_chunks(blob_id.sequence)?;
         }
 
         self.dirty.store(true, Ordering::Release);
@@ -2438,7 +2495,7 @@ impl WriteTransaction {
     }
 
     /// Delete all chunks for a blob sequence from `BLOB_CHUNKS`.
-    fn delete_blob_chunks(&self, sequence: u64) -> Result {
+    pub(crate) fn delete_blob_chunks(&self, sequence: u64) -> Result {
         let mut system_tables = self.system_tables.lock();
         let chunks_table = system_tables.open_system_table(self, BLOB_CHUNKS)?;
         let start_key = BlobChunkKey::new(sequence, 0);
@@ -2989,7 +3046,8 @@ impl WriteTransaction {
             result
         };
 
-        let mut delete_source_chunks = false;
+        // The chunks that nothing refers to anymore
+        let mut unused_chunks = vec![];
         let source_seq = Self::resolve_chunk_source(blob_id, &meta.blob_ref);
 
         if let Some(sha_key) = sha_key {
@@ -3001,6 +3059,11 @@ impl WriteTransaction {
             };
 
             if let Some(val) = dedup_val {
+                // Versions before 0.7 kept the chunks of streamed blobs, although the same
+                // data was stored already. No other blob uses them.
+                if source_seq != val.offset {
+                    unused_chunks.push(source_seq);
+                }
                 let mut dedup_idx = system_tables.open_system_table(self, BLOB_DEDUP_INDEX)?;
                 if val.ref_count > 1 {
                     let updated = DedupVal {
@@ -3013,7 +3076,7 @@ impl WriteTransaction {
                 } else {
                     dedup_idx.remove(&sha_key)?;
                     // Last reference to shared chunks -- delete them
-                    delete_source_chunks = true;
+                    unused_chunks.push(val.offset);
                 }
                 drop(dedup_idx);
             }
@@ -3023,7 +3086,7 @@ impl WriteTransaction {
             drop(dedup_map);
         } else {
             // Non-deduped blob -- always delete its chunks
-            delete_source_chunks = true;
+            unused_chunks.push(source_seq);
         }
 
         // Remove from primary table
@@ -3034,8 +3097,10 @@ impl WriteTransaction {
 
         // Delete chunks outside the system_tables lock (delete_blob_chunks
         // acquires it internally)
-        if delete_source_chunks && meta.blob_ref.length > 0 {
-            self.delete_blob_chunks(source_seq)?;
+        if meta.blob_ref.length > 0 {
+            for sequence in unused_chunks {
+                self.delete_blob_chunks(sequence)?;
+            }
         }
 
         self.dirty.store(true, Ordering::Release);
@@ -3052,21 +3117,20 @@ impl WriteTransaction {
         let blob_table = system_tables.open_system_table(self, BLOB_TABLE)?;
 
         let mut blob_count: u64 = 0;
-        let mut live_bytes: u64 = 0;
+        let mut live_bytes = LiveBytes::default();
 
         let range = blob_table.range::<BlobId>(..)?;
         for entry in range {
             let (_, value_guard) = entry?;
             let meta = value_guard.value();
             blob_count += 1;
-            // Only count physical storage: blobs with offset == u64::MAX own their
-            // chunks. Dedup references (offset == source_sequence) share chunks with
-            // the original blob and don't occupy additional space.
-            if meta.blob_ref.offset == u64::MAX {
-                live_bytes += meta.blob_ref.length;
-            }
+            live_bytes.add(&meta.blob_ref, |sequence| {
+                let mut ids = blob_table.range::<BlobId>(ids_with_sequence(sequence))?;
+                Ok(ids.next().transpose()?.is_some())
+            })?;
         }
         drop(blob_table);
+        let live_bytes = live_bytes.total;
 
         Ok(BlobStats {
             blob_count,
@@ -5090,19 +5154,19 @@ impl ReadTransaction {
         };
 
         let mut blob_count: u64 = 0;
-        let mut live_bytes: u64 = 0;
+        let mut live_bytes = LiveBytes::default();
 
         let range = btree.range::<RangeFull, BlobId>(&(..))?;
         for entry in range {
             let entry = entry?;
             let meta = entry.value();
             blob_count += 1;
-            // Only count physical storage: blobs with offset == u64::MAX own their
-            // chunks. Dedup references share chunks and don't add physical bytes.
-            if meta.blob_ref.offset == u64::MAX {
-                live_bytes += meta.blob_ref.length;
-            }
+            live_bytes.add(&meta.blob_ref, |sequence| {
+                let mut ids = btree.range::<_, BlobId>(&ids_with_sequence(sequence))?;
+                Ok(ids.next().transpose()?.is_some())
+            })?;
         }
+        let live_bytes = live_bytes.total;
 
         Ok(BlobStats {
             blob_count,
@@ -5193,8 +5257,13 @@ impl ReadTransaction {
 
         let mut chain = Vec::new();
         let mut current = *blob_id;
+        // A link to an id that was only given to a blob later can close a circle
+        let mut visited = HashSet::new();
 
         for _ in 0..=max_hops {
+            if !visited.insert(current) {
+                break;
+            }
             let Some(g) = blob_btree.get(&current)? else {
                 break;
             };
@@ -5280,8 +5349,13 @@ impl ReadTransaction {
         // path stores (blob_id, edge from parent->this)
         let mut path: CausalPath = Vec::new();
         let mut current = *to;
+        // As in `causal_chain`
+        let mut visited = HashSet::new();
         // We'll fill in edges as we walk backward; the `to` node has an edge from its parent
         for _ in 0..max_depth {
+            if !visited.insert(current) {
+                break;
+            }
             let Some(g) = blob_btree.get(&current)? else {
                 break;
             };
@@ -5676,6 +5750,225 @@ mod test {
     use crate::{Database, ReadableDatabase, ReadableTableMetadata, TableDefinition};
 
     const X: TableDefinition<&str, &str> = TableDefinition::new("x");
+
+    fn deduplicating() -> Database {
+        let mut builder = Database::builder();
+        builder.set_blob_dedup(true).set_blob_dedup_min_size(100);
+        let backend = crate::backends::InMemoryBackend::new();
+        builder.create_with_backend(backend).unwrap()
+    }
+
+    fn count_chunks(txn: &crate::WriteTransaction) -> usize {
+        let mut tables = txn.system_tables.lock();
+        let chunks = tables.open_system_table(txn, super::BLOB_CHUNKS).unwrap();
+        chunks
+            .range::<crate::blob_store::BlobChunkKey>(..)
+            .unwrap()
+            .count()
+    }
+
+    fn stream(txn: &crate::WriteTransaction, data: &[u8]) -> crate::BlobId {
+        let options = crate::StoreOptions::default();
+        let kind = crate::ContentType::OctetStream;
+        let mut writer = txn.blob_writer(kind, "", options).unwrap();
+        for part in data.chunks(1000) {
+            writer.write(part).unwrap();
+        }
+        writer.finish().unwrap()
+    }
+
+    /// The same data is stored once, no matter how it is stored and in which order it is
+    /// deleted. Nothing is left behind.
+    #[test]
+    fn streamed_blobs_are_deduplicated() {
+        let data = b"0123456789".repeat(20_000);
+        let chunks = data.len().div_ceil(crate::blob_store::BLOB_CHUNK_SIZE);
+        assert!(chunks > 1);
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            for stored in 0..3 {
+                let db = deduplicating();
+                let txn = db.begin_write().unwrap();
+                let blobs = [0, 1, 2].map(|i| {
+                    if i == stored {
+                        let options = crate::StoreOptions::default();
+                        let kind = crate::ContentType::OctetStream;
+                        txn.store_blob(&data, kind, "", options).unwrap()
+                    } else {
+                        stream(&txn, &data)
+                    }
+                });
+                assert_eq!(count_chunks(&txn), chunks);
+                assert_eq!(txn.blob_stats().unwrap().live_bytes, data.len() as u64);
+                txn.commit().unwrap();
+                let mut left = blobs.to_vec();
+                for i in order {
+                    let txn = db.begin_write().unwrap();
+                    assert!(txn.delete_blob(&blobs[i]).unwrap());
+                    left.retain(|id| *id != blobs[i]);
+                    assert_eq!(count_chunks(&txn), if left.is_empty() { 0 } else { chunks });
+                    txn.commit().unwrap();
+                    let txn = db.begin_read().unwrap();
+                    let live = if left.is_empty() {
+                        0
+                    } else {
+                        data.len() as u64
+                    };
+                    assert_eq!(txn.blob_stats().unwrap().live_bytes, live);
+                    for id in &left {
+                        assert_eq!(txn.get_blob(id).unwrap().unwrap().0, data);
+                    }
+                }
+            }
+        }
+        // Small ones are not deduplicated, as for `store_blob`
+        let db = deduplicating();
+        let txn = db.begin_write().unwrap();
+        let blobs = [0, 1].map(|_| stream(&txn, b"small"));
+        assert_eq!(count_chunks(&txn), 2);
+        for blob in blobs {
+            txn.delete_blob(&blob).unwrap();
+        }
+        assert_eq!(count_chunks(&txn), 0);
+        txn.commit().unwrap();
+    }
+
+    /// The chunks of a large blob take up more pages than one value of its size.
+    #[test]
+    fn large_blobs_leave_reserve() {
+        #[derive(Debug)]
+        struct Limited(crate::backends::InMemoryBackend, u64);
+        impl crate::StorageBackend for Limited {
+            fn len(&self) -> Result<u64, crate::BackendError> {
+                self.0.len()
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), crate::BackendError> {
+                self.0.read(offset, out)
+            }
+            fn set_len(&self, len: u64) -> Result<(), crate::BackendError> {
+                self.0.set_len(len)
+            }
+            fn sync_data(&self) -> Result<(), crate::BackendError> {
+                self.0.sync_data()
+            }
+            fn write(&self, offset: u64, data: &[u8]) -> Result<(), crate::BackendError> {
+                self.0.write(offset, data)
+            }
+            fn capacity(&self) -> Option<u64> {
+                Some(self.1)
+            }
+        }
+
+        let data = vec![1; 1 << 20];
+        for streamed in [false, true] {
+            for pages in (2048..2560).step_by(64) {
+                let backend = Limited(crate::backends::InMemoryBackend::new(), pages * 4096);
+                let db = Database::builder().create_with_backend(backend).unwrap();
+                let mut stored = 0;
+                loop {
+                    let txn = db.begin_write().unwrap();
+                    let result = if streamed {
+                        let options = crate::StoreOptions::default();
+                        let kind = crate::ContentType::OctetStream;
+                        let mut writer = txn.blob_writer(kind, "", options).unwrap();
+                        writer.write(&data).and_then(|()| writer.finish())
+                    } else {
+                        let options = crate::StoreOptions::default();
+                        let kind = crate::ContentType::OctetStream;
+                        txn.store_blob(&data, kind, "", options)
+                    };
+                    if let Err(error) = result {
+                        assert!(matches!(error, crate::StorageError::OutOfSpace), "{error}");
+                        break;
+                    }
+                    txn.commit().unwrap();
+                    stored += 1;
+                    let (total, available) = db.mem.total_and_available_pages().unwrap().unwrap();
+                    // The last insert may have copied some pages for the index of the blobs
+                    let reserve = (total / 8).min(256) - 32;
+                    assert!(
+                        available >= reserve,
+                        "{pages}, {streamed}: {available} left"
+                    );
+                }
+                assert!(stored > 1);
+            }
+        }
+    }
+
+    /// Versions before 0.7 stored the chunks of each streamed blob.
+    #[test]
+    fn delete_streamed_blobs_of_older_version() {
+        let data = b"0123456789".repeat(100);
+        // The first one has the shared chunks, which are needed as long as there is any
+        for (order, chunks) in [([0, 1], [2, 0]), ([1, 0], [1, 0])] {
+            let db = deduplicating();
+            let txn = db.begin_write().unwrap();
+            let blobs = [0, 1].map(|_| stream(&txn, &data));
+            txn.write_blob_chunks(blobs[1].sequence, &data).unwrap();
+            {
+                let mut tables = txn.system_tables.lock();
+                let mut table = tables.open_system_table(&txn, super::BLOB_TABLE).unwrap();
+                let mut meta = table.get(&blobs[1]).unwrap().unwrap().value();
+                meta.blob_ref.offset = u64::MAX;
+                table.insert(&blobs[1], &meta).unwrap();
+            }
+            assert_eq!(count_chunks(&txn), 2);
+            for (i, left) in order.into_iter().zip(chunks) {
+                txn.delete_blob(&blobs[i]).unwrap();
+                assert_eq!(count_chunks(&txn), left);
+            }
+            assert_eq!(txn.blob_stats().unwrap().live_bytes, 0);
+            txn.commit().unwrap();
+        }
+    }
+
+    /// What an unfinished blob has written is not kept.
+    #[test]
+    fn unfinished_blob_leaves_nothing() {
+        let db = deduplicating();
+        let txn = db.begin_write().unwrap();
+        let options = crate::StoreOptions::default();
+        let kind = crate::ContentType::OctetStream;
+        let mut writer = txn.blob_writer(kind, "", options).unwrap();
+        writer.write(&vec![1; 200_000]).unwrap();
+        assert!(count_chunks(&txn) > 0);
+        drop(writer);
+        assert_eq!(count_chunks(&txn), 0);
+        stream(&txn, b"next");
+        txn.commit().unwrap();
+    }
+
+    /// Ids can be predicted, so a blob can refer to one that is stored later.
+    #[test]
+    fn circle_of_blobs() {
+        use crate::{BlobId, CausalLink, StoreOptions};
+        let db = deduplicating();
+        let txn = db.begin_write().unwrap();
+        let first = stream(&txn, b"other");
+        let store = |parent: BlobId| {
+            let options = StoreOptions::with_causal_link(CausalLink::derived(parent));
+            let kind = crate::ContentType::OctetStream;
+            txn.store_blob(b"data", kind, "", options).unwrap()
+        };
+        let hash = store(first).content_prefix_hash;
+        let predicted = BlobId::new(first.sequence + 3, hash);
+        let a = store(predicted);
+        let b = store(a);
+        assert_eq!(b, predicted);
+        txn.commit().unwrap();
+
+        let txn = db.begin_read().unwrap();
+        assert_eq!(txn.causal_chain(&a, usize::MAX).unwrap().len(), 2);
+        assert!(txn.causal_path(&first, &a, usize::MAX).unwrap().is_none());
+        assert_eq!(txn.causal_path(&a, &b, 9).unwrap().unwrap().len(), 2);
+    }
 
     /// Versions before 0.7 cut long namespaces, also inside of a character.
     #[test]

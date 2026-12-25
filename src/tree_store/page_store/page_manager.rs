@@ -1,3 +1,4 @@
+use crate::blob_store::BLOB_CHUNK_SIZE;
 use crate::compat::Arc;
 use crate::compat::Mutex;
 #[cfg(debug_assertions)]
@@ -653,6 +654,20 @@ impl TransactionalMemory {
         }
 
         let mut header_valid = !repair_info.primary_corrupted;
+        // As in `new()`, but only in memory: nothing in a damaged slot can be trusted
+        if repair_info.primary_corrupted && !repair_info.secondary_corrupted {
+            header.swap_primary_slot();
+            core::mem::swap(
+                &mut repair_info.primary_corrupted,
+                &mut repair_info.secondary_corrupted,
+            );
+        }
+        if header.page_size() as usize != page_size {
+            return Err(StorageError::invalid_config(
+                "Database page_size does not match requested page_size",
+            )
+            .into());
+        }
 
         // Same ingestion-time validation as `new()`: the verify path must not
         // compute layouts from a blob region that runs past the file either.
@@ -667,7 +682,7 @@ impl TransactionalMemory {
             // pick_primary_for_repair can return Err for both-slots-corrupted
             match header.pick_primary_for_repair(repair_info) {
                 Ok(primary_was_valid) => {
-                    header_valid = primary_was_valid;
+                    header_valid &= primary_was_valid;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1461,16 +1476,19 @@ impl TransactionalMemory {
                 .value(),
         )?;
 
-        let mut state = self.state.lock();
-        state.allocators = Allocators {
+        let mut allocators = Allocators {
             region_tracker,
             region_allocators,
         };
 
         // Resize the allocators to match the current file size
-        let layout = state.header.layout();
-        state.allocators.resize_to(layout)?;
-        drop(state);
+        let layout = self.state.lock().header.layout();
+        if !allocators.fit_saved_state_to(layout) {
+            #[cfg(feature = "logging")]
+            warn!("Discarding the saved allocator state: it does not fit to the file");
+            return Err(StorageError::RecoveryRequired);
+        }
+        self.state.lock().allocators = allocators;
 
         self.state.lock().header.recovery_required = false;
         self.needs_recovery.store(false, Ordering::Release);
@@ -2079,7 +2097,7 @@ impl TransactionalMemory {
 
     /// The total number of pages the B-tree part can have and how many of them
     /// are available, if the storage has a fixed capacity.
-    fn total_and_available_pages(&self) -> Result<Option<(u64, u64)>> {
+    pub(crate) fn total_and_available_pages(&self) -> Result<Option<(u64, u64)>> {
         if self.storage.capacity().is_none() {
             return Ok(None);
         }
@@ -2340,16 +2358,39 @@ impl TransactionalMemory {
     /// overwritten in place, so without a reserve a full database would stay
     /// full.
     pub(crate) fn check_space_for(&self, len: usize) -> Result {
+        // Allocations are rounded up to a power of two pages
+        self.check_space_for_pages(
+            (len as u64)
+                .div_ceil(u64::from(self.page_size))
+                .next_power_of_two(),
+        )
+    }
+
+    /// Like `check_space_for`, for the data of a blob, which is stored in chunks.
+    pub(crate) fn check_space_for_blob(&self, len: usize) -> Result {
+        // The chunk is not alone in its pages: there are also its key and the header
+        const OVERHEAD: u64 = 64;
+        let pages = |len: usize| {
+            (len as u64 + OVERHEAD)
+                .div_ceil(u64::from(self.page_size))
+                .next_power_of_two()
+        };
+        let chunks = (len / BLOB_CHUNK_SIZE) as u64;
+        let rest = match len % BLOB_CHUNK_SIZE {
+            0 => 0,
+            rest => pages(rest),
+        };
+        self.check_space_for_pages(chunks * pages(BLOB_CHUNK_SIZE) + rest)
+    }
+
+    fn check_space_for_pages(&self, pages: u64) -> Result {
         let Some((total, available)) = self.total_and_available_pages()? else {
             return Ok(());
         };
-        let page_size = u64::from(self.page_size);
         let reserve = Self::pages_reserved_for_deleting(total);
+        // The pages on the path to the entry are copied
         let overhead = PAGES_PER_INSERT.min(total / 4);
-        // Allocations are rounded up to a power of two pages, and the pages on
-        // the path to the entry are copied.
-        let needed = (len as u64).div_ceil(page_size).next_power_of_two() + overhead;
-        if available < reserve + needed {
+        if available < reserve + pages + overhead {
             self.reclaim_wanted.store(true, Ordering::Release);
             return Err(StorageError::OutOfSpace);
         }

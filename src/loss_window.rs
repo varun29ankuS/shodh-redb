@@ -321,6 +321,29 @@ impl Writer {
         Ok(txn)
     }
 
+    /// Closes the database, after its last write transaction.
+    pub(crate) fn close_database(self) {
+        let mem = self.mem.clone();
+        #[cfg(feature = "std")]
+        let is_panicking = std::thread::panicking();
+        #[cfg(not(feature = "std"))]
+        let is_panicking = false;
+        if !is_panicking {
+            let result = (self.begin().map_err(CommitError::Storage))
+                .and_then(WriteTransaction::save_allocator_state);
+            if result.is_err() {
+                #[cfg(feature = "logging")]
+                log::warn!(
+                    "Failed to write allocator state table. Repair may be required at restart."
+                );
+            }
+        }
+        if mem.close().is_err() {
+            #[cfg(feature = "logging")]
+            log::warn!("Failed to flush database file. Repair may be required at restart.");
+        }
+    }
+
     /// Makes all commits durable. Returns whether any were not.
     pub(crate) fn make_durable(self) -> Result<bool> {
         self.make_durable_with(|tracker| tracker.start_write_transaction().map(Some))

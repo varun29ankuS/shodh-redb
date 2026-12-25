@@ -211,6 +211,21 @@ pub(crate) fn decompress_value(data: &[u8]) -> Result<Cow<'_, [u8]>> {
     }
 
     let algo_bits = flags & 0x06; // bits 1-2
+    // Below that, a few bytes could still claim gigabytes, which a small device
+    // does not have. So the claim is compared with the most that so many bytes
+    // can expand to.
+    let max_size = match algo_bits {
+        // Each byte adds at most 255 to the length of a match
+        0x02 => compressed_data.len().saturating_mul(255),
+        // A block has at least 4 bytes, and expands to at most 128 KiB
+        _ => (compressed_data.len() / 4 + 1).saturating_mul(128 * 1024),
+    };
+    if original_size > max_size {
+        return Err(StorageError::Corrupted(format!(
+            "compressed value claims {original_size} bytes, but {} bytes expand to at most {max_size}",
+            compressed_data.len()
+        )));
+    }
     match algo_bits {
         #[cfg(feature = "compression_lz4")]
         0x02 => {
@@ -384,6 +399,37 @@ mod tests {
     }
 
     /// The bound must not reject a value the database would actually store.
+    #[test]
+    fn a_few_bytes_cannot_claim_gigabytes() {
+        for (algorithm, limit) in [(0x02, 32 * 255u32), (0x04, 9 * 128 * 1024)] {
+            let mut envelope = alloc::vec![VALUE_FLAG_COMPRESSED | algorithm];
+            envelope.extend_from_slice(&(limit + 1).to_le_bytes());
+            envelope.extend_from_slice(&[0; 32]);
+            let error = decompress_value(&envelope).unwrap_err();
+            assert!(error.to_string().contains("expand to at most"), "{error}");
+        }
+    }
+
+    /// The most that can be compressed is still accepted.
+    #[test]
+    fn zeros_round_trip() {
+        #[allow(unused_mut)]
+        let mut algorithms = alloc::vec![CompressionConfig::None];
+        #[cfg(feature = "compression_lz4")]
+        algorithms.push(CompressionConfig::Lz4);
+        #[cfg(feature = "compression_zstd")]
+        algorithms.extend([1, 3, 19].map(|level| CompressionConfig::Zstd { level }));
+        for algorithm in algorithms {
+            for size in [1, 64, 1000, 128 * 1024, 128 * 1024 + 1, 20_000_000] {
+                let data = alloc::vec![0; size];
+                let stored = compress_value(&data, algorithm);
+                if algorithm.is_enabled() {
+                    assert!(decompress_value(&stored).unwrap() == data);
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_ordinary_compressed_value_still_round_trips() {
         let data = make_compressible_value(64 * 1024);

@@ -18,6 +18,8 @@ use core::sync::atomic::{self, AtomicBool};
 #[cfg(feature = "logging")]
 use log::debug;
 #[cfg(feature = "std")]
+use portable_atomic::AtomicU64;
+#[cfg(feature = "std")]
 use std::sync::{Condvar, Mutex};
 #[cfg(feature = "std")]
 use std::thread::ThreadId;
@@ -121,10 +123,12 @@ struct State {
     num_pending_non_durable_commits: usize,
     // Non-durable commits which have NOT been processed in the freed table
     unprocessed_freed_non_durable_commits: BTreeSet<TransactionId>,
-    /// Numbers those that want to begin a write transaction in the order in which
-    /// they came
+    /// All tickets below this one have been registered, see `take_ticket`
     #[cfg(feature = "std")]
-    next_ticket: u64,
+    unregistered_ticket: u64,
+    /// Registered tickets above that one
+    #[cfg(feature = "std")]
+    registered_early: BTreeSet<u64>,
     /// Tickets of the writers that are waiting, without compaction steps
     #[cfg(feature = "std")]
     waiting_writers: BTreeSet<u64>,
@@ -135,10 +139,15 @@ struct State {
 
 #[cfg(feature = "std")]
 impl State {
-    fn take_ticket(&mut self) -> u64 {
-        let ticket = self.next_ticket;
-        self.next_ticket += 1;
-        ticket
+    fn register(&mut self, ticket: u64) {
+        if ticket != self.unregistered_ticket {
+            self.registered_early.insert(ticket);
+            return;
+        }
+        self.unregistered_ticket += 1;
+        while self.registered_early.remove(&self.unregistered_ticket) {
+            self.unregistered_ticket += 1;
+        }
     }
 
     /// Writers do not wait for each other in order, but for compaction steps that
@@ -149,12 +158,17 @@ impl State {
     }
 
     fn step_has_to_wait(&self, ticket: u64) -> bool {
-        self.writer_has_to_wait(ticket) || self.waiting_writers.first().is_some_and(|x| *x < ticket)
+        self.writer_has_to_wait(ticket)
+            // A writer that came before might still be waiting for the mutex
+            || self.unregistered_ticket < ticket
+            || self.waiting_writers.first().is_some_and(|x| *x < ticket)
     }
 }
 
 pub(crate) struct TransactionTracker {
     state: Mutex<State>,
+    #[cfg(feature = "std")]
+    next_ticket: AtomicU64,
     #[cfg(feature = "std")]
     live_write_transaction_available: Condvar,
     /// The same for compaction steps, which wait separately so that they cannot
@@ -180,12 +194,16 @@ impl TransactionTracker {
                 num_pending_non_durable_commits: 0,
                 unprocessed_freed_non_durable_commits: Default::default(),
                 #[cfg(feature = "std")]
-                next_ticket: 0,
+                unregistered_ticket: 0,
+                #[cfg(feature = "std")]
+                registered_early: Default::default(),
                 #[cfg(feature = "std")]
                 waiting_writers: Default::default(),
                 #[cfg(feature = "std")]
                 waiting_steps: Default::default(),
             }),
+            #[cfg(feature = "std")]
+            next_ticket: AtomicU64::new(0),
             #[cfg(feature = "std")]
             live_write_transaction_available: Condvar::new(),
             #[cfg(feature = "std")]
@@ -201,6 +219,16 @@ impl TransactionTracker {
             })
     }
 
+    /// Numbers writers and compaction steps in the order in which they came.
+    ///
+    /// This does not need the mutex, which is not fair: while a writer waits for it,
+    /// a thread that runs one short step after another can lock it hundreds of times.
+    /// Whoever takes a ticket must register it next, since later steps wait for that.
+    #[cfg(feature = "std")]
+    fn take_ticket(&self) -> u64 {
+        self.next_ticket.fetch_add(1, atomic::Ordering::Relaxed)
+    }
+
     /// Like `start_write_transaction`, but returns `None` instead of waiting for
     /// another write transaction once `interrupt` is set. After setting it, call
     /// `wake_waiting_writers`.
@@ -209,8 +237,20 @@ impl TransactionTracker {
         &self,
         interrupt: &AtomicBool,
     ) -> Result<Option<TransactionId>> {
+        self.start_write_transaction_with(self.take_ticket(), interrupt)
+    }
+
+    #[cfg(feature = "std")]
+    fn start_write_transaction_with(
+        &self,
+        ticket: u64,
+        interrupt: &AtomicBool,
+    ) -> Result<Option<TransactionId>> {
         let mut state = self.state.lock()?;
-        let ticket = state.take_ticket();
+        state.register(ticket);
+        if !state.waiting_steps.is_empty() {
+            self.compaction_step_available.notify_all();
+        }
         // If this was woken because a transaction has ended, but gives up, the
         // wakeup is not lost: either another one is live, and wakes the next, or it
         // is the turn of a compaction step, which was woken too.
@@ -267,10 +307,19 @@ impl TransactionTracker {
     /// it is faster than a thread that has to wake up first.
     #[cfg(feature = "std")]
     pub(crate) fn start_compaction_step(&self) -> Result<TransactionId> {
+        let ticket = self.take_ticket();
         let mut state = self.state.lock()?;
-        let ticket = state.take_ticket();
+        state.register(ticket);
+        if !state.waiting_steps.is_empty() {
+            self.compaction_step_available.notify_all();
+        }
         while state.step_has_to_wait(ticket) {
             state.waiting_steps.insert(ticket);
+            if state.live_write_transaction.is_none() {
+                // The last transaction may have woken a writer that has to wait for
+                // this step, while this step waits for another writer
+                self.live_write_transaction_available.notify_all();
+            }
             state = self.compaction_step_available.wait(state)?;
         }
         state.waiting_steps.remove(&ticket);
@@ -858,6 +907,30 @@ mod test {
         }
     }
 
+    /// Many steps could pass a writer that is still waiting for the mutex.
+    #[test]
+    fn a_compaction_step_waits_for_a_writer_that_is_not_in_the_queue_yet() {
+        let tracker = TransactionTracker::new(TransactionId::new(0));
+        let ticket = tracker.take_ticket();
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                let id = tracker.start_compaction_step().unwrap();
+                tracker.end_write_transaction(id).unwrap();
+                id
+            });
+            while tracker.state.lock().unwrap().waiting_steps.is_empty() {
+                assert!(!step.is_finished(), "the step did not wait");
+                std::thread::yield_now();
+            }
+            let writer = tracker
+                .start_write_transaction_with(ticket, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap();
+            tracker.end_write_transaction(writer).unwrap();
+            assert!(writer < step.join().unwrap());
+        });
+    }
+
     /// A step waits for a writer that came before it, but not if that gives up.
     #[test]
     fn a_compaction_step_does_not_wait_for_a_writer_that_gave_up() {
@@ -932,5 +1005,6 @@ mod test {
         assert!(begun.into_inner() >= 5 * TRANSACTIONS);
         let state = tracker.state.lock().unwrap();
         assert!(state.waiting_writers.is_empty() && state.waiting_steps.is_empty());
+        assert!(state.registered_early.is_empty());
     }
 }

@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::BinaryHeap;
 use alloc::string::String;
 use alloc::vec;
@@ -321,6 +322,76 @@ fn validate_finite(vector: &[f32], name: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Check a query, and normalize it if the metric needs that.
+fn prepare_query<'q>(
+    name: &str,
+    config: &IndexConfig,
+    query: &'q [f32],
+) -> crate::Result<Cow<'q, [f32]>> {
+    let dim = config.dim as usize;
+    if query.len() != dim {
+        return Err(StorageError::dimension_mismatch(name, dim, query.len()));
+    }
+    validate_finite(query, name)?;
+    if config.metric != DistanceMetric::Cosine {
+        return Ok(Cow::Borrowed(query));
+    }
+    if crate::vector_ops::l2_norm(query) == 0.0 {
+        return Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ '{name}': a zero vector has no direction for the cosine distance",
+        )));
+    }
+    Ok(Cow::Owned(crate::vector_ops::l2_normalized(query)))
+}
+
+/// How many clusters a search looks at.
+fn probes_of(params: &SearchParams, definition_nprobe: u32, config: &IndexConfig) -> usize {
+    let nprobe = if params.nprobe == 0 {
+        definition_nprobe
+    } else {
+        params.nprobe
+    };
+    nprobe.max(1).min(config.num_clusters) as usize
+}
+
+/// The `k` nearest according to their codes, which give the negative cosine. Results
+/// have one minus the cosine, like exact distances.
+fn nearest_by_codes(heap: CandidateHeap, metric: DistanceMetric, k: usize) -> Vec<Neighbor<u64>> {
+    let mut found = heap.into_sorted();
+    found.truncate(k);
+    if metric == DistanceMetric::Cosine {
+        for neighbor in &mut found {
+            neighbor.distance += 1.0;
+        }
+    }
+    found
+}
+
+/// Compare the definition with the index in the file. The other settings only
+/// matter when the index is created or trained, or are not stored.
+pub(super) fn check_definition(
+    definition: &IvfPqIndexDefinition,
+    config: &IndexConfig,
+) -> crate::Result<()> {
+    let requested = definition.to_config();
+    if requested.dim != config.dim {
+        return Err(StorageError::dimension_mismatch(
+            definition.name(),
+            config.dim as usize,
+            requested.dim as usize,
+        ));
+    }
+    if requested.metric != config.metric {
+        return Err(StorageError::invalid_index_config(alloc::format!(
+            "IVF-PQ '{}' was created with the metric {}, not {}",
+            definition.name(),
+            config.metric,
+            requested.metric,
+        )));
+    }
+    Ok(())
+}
+
 /// Check a configuration, whether it comes from the caller or from the file.
 ///
 /// The search loop reads PQ codes without bounds checks and relies on
@@ -432,6 +503,8 @@ pub struct IvfPqIndex<'txn, T: StorageWrite> {
     /// Used by re-training to restore the user's requested cluster count.
     requested_num_clusters: u32,
     exact_limit: u64,
+    /// For searches that do not say how many clusters to probe
+    nprobe: u32,
     centroids: Option<Vec<f32>>,
     codebooks: Option<Codebooks>,
     observer: crate::observer::ObserverRef,
@@ -458,6 +531,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let config = if let Some(guard) = existing {
             let config = decode_index_config(guard.value());
             validate_config(&config)?;
+            check_definition(definition, &config)?;
             config
         } else {
             let config = definition.to_config();
@@ -503,6 +577,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
             name,
             requested_num_clusters,
             exact_limit: definition.exact_limit(),
+            nprobe: definition.nprobe(),
             centroids: None,
             codebooks: None,
             observer,
@@ -1095,26 +1170,9 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         params: &SearchParams,
     ) -> crate::Result<Vec<Neighbor<u64>>> {
         self.refresh()?;
-        let dim = self.config.dim as usize;
-        if query.len() != dim {
-            return Err(StorageError::dimension_mismatch(
-                &self.name,
-                dim,
-                query.len(),
-            ));
-        }
-        validate_finite(query, &self.name)?;
-
-        let query_owned;
-        let q = if self.config.metric == DistanceMetric::Cosine {
-            if crate::vector_ops::l2_norm(query) == 0.0 {
-                return Ok(Vec::new());
-            }
-            query_owned = crate::vector_ops::l2_normalized(query);
-            &query_owned
-        } else {
-            query
-        };
+        let query = prepare_query(&self.name, &self.config, query)?;
+        let q = &*query;
+        let dim = q.len();
 
         let exact = if self.config.has_unassigned() {
             exact_search_write(self.txn, q, &self.name, &self.config, params)?
@@ -1132,7 +1190,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
         let centroids = self.load_centroids()?;
         let codebooks = self.load_codebooks()?;
 
-        let nprobe = (params.nprobe).max(1).min(self.config.num_clusters) as usize;
+        let nprobe = probes_of(params, self.nprobe, &self.config);
         let probes = kmeans::nearest_clusters(
             q,
             &centroids,
@@ -1226,7 +1284,7 @@ impl<'txn, T: StorageWrite> IvfPqIndex<'txn, T> {
                 self.txn, q, &sorted, &self.name, dim, metric, params.k,
             )?
         } else {
-            heap.into_sorted().into_iter().take(params.k).collect()
+            nearest_by_codes(heap, metric, params.k)
         };
         Ok(exact::merge(found, exact, params.k))
     }
@@ -1683,21 +1741,12 @@ macro_rules! impl_exact_search {
                 None => None,
             };
 
-            // The clusters give the negative cosine unless they are re-ranked.
-            // Distances have to be comparable, now and after training.
-            let reranks = params.rerank && config.store_raw_vectors;
-            let metric = if config.metric == DistanceMetric::Cosine && !reranks {
-                DistanceMetric::DotProduct
-            } else {
-                config.metric
-            };
-
             exact::search(
                 index_name,
                 vectors.st_range(None, None, true, true)?,
                 assignments.st_range(None, None, true, true)?,
                 query,
-                metric,
+                config.metric,
                 params.k,
                 // Vectors without metadata do not match, as in the clusters
                 |id| match filter {
@@ -1725,6 +1774,8 @@ pub struct ReadOnlyIvfPqIndex {
     config: IndexConfig,
     name: String,
     exact_limit: u64,
+    /// For searches that do not say how many clusters to probe
+    nprobe: u32,
     /// Identifies the model while vectors are moved into the clusters
     model_id: Option<u64>,
     /// Empty if the index was never trained
@@ -1741,19 +1792,23 @@ impl ReadOnlyIvfPqIndex {
         definition: &IvfPqIndexDefinition,
         #[cfg(feature = "metrics")] db_metrics: Arc<DbMetrics>,
     ) -> crate::Result<Self> {
-        Self::load(
+        let index = Self::load(
             txn,
             String::from(definition.name()),
             definition.exact_limit(),
+            definition.nprobe(),
             #[cfg(feature = "metrics")]
             db_metrics,
-        )
+        )?;
+        check_definition(definition, &index.config)?;
+        Ok(index)
     }
 
     fn load<R: StorageRead>(
         txn: &R,
         name: String,
         exact_limit: u64,
+        nprobe: u32,
         #[cfg(feature = "metrics")] db_metrics: Arc<DbMetrics>,
     ) -> crate::Result<Self> {
         let (config, model_id) = Self::read_config(txn, &name)?;
@@ -1773,6 +1828,7 @@ impl ReadOnlyIvfPqIndex {
             config,
             name,
             exact_limit,
+            nprobe,
             model_id,
             centroids: model.centroids,
             codebooks: model.codebooks,
@@ -1893,8 +1949,8 @@ impl ReadOnlyIvfPqIndex {
     /// Search for nearest neighbors: the exact ones as long as the index is not
     /// trained, approximate ones afterwards.
     ///
-    /// Without re-ranking, distances for [`DistanceMetric::Cosine`] are the
-    /// negative cosine, otherwise one minus the cosine.
+    /// Distances for [`DistanceMetric::Cosine`] are one minus the cosine. Fails if
+    /// `query` is a zero vector then.
     pub fn search<R: StorageRead>(
         &self,
         txn: &R,
@@ -1914,6 +1970,7 @@ impl ReadOnlyIvfPqIndex {
             txn,
             self.name.clone(),
             self.exact_limit,
+            self.nprobe,
             #[cfg(feature = "metrics")]
             Arc::clone(&self.db_metrics),
         )?;
@@ -1928,26 +1985,9 @@ impl ReadOnlyIvfPqIndex {
         query: &[f32],
         params: &SearchParams,
     ) -> crate::Result<Vec<Neighbor<u64>>> {
-        let dim = self.config.dim as usize;
-        if query.len() != dim {
-            return Err(StorageError::dimension_mismatch(
-                &self.name,
-                dim,
-                query.len(),
-            ));
-        }
-        validate_finite(query, &self.name)?;
-
-        let query_owned;
-        let q = if self.config.metric == DistanceMetric::Cosine {
-            if crate::vector_ops::l2_norm(query) == 0.0 {
-                return Ok(Vec::new());
-            }
-            query_owned = crate::vector_ops::l2_normalized(query);
-            &query_owned
-        } else {
-            query
-        };
+        let query = prepare_query(&self.name, &self.config, query)?;
+        let q = &*query;
+        let dim = q.len();
 
         let exact = if self.config.has_unassigned() {
             exact_search(txn, q, &self.name, config, params)?
@@ -1962,7 +2002,7 @@ impl ReadOnlyIvfPqIndex {
             return Ok(exact);
         }
 
-        let nprobe = (params.nprobe).max(1).min(self.config.num_clusters) as usize;
+        let nprobe = probes_of(params, self.nprobe, &self.config);
         let probes = kmeans::nearest_clusters(
             q,
             &self.centroids,
@@ -2055,7 +2095,7 @@ impl ReadOnlyIvfPqIndex {
             let sorted = heap.into_sorted();
             rerank_from_vectors_table(txn, q, &sorted, &self.name, dim, metric, params.k)?
         } else {
-            heap.into_sorted().into_iter().take(params.k).collect()
+            nearest_by_codes(heap, metric, params.k)
         };
         Ok(exact::merge(found, exact, params.k))
     }

@@ -47,7 +47,8 @@ pub struct IndexConfig {
     pub metric: DistanceMetric,
     /// Whether to store full-precision vectors for re-ranking.
     pub store_raw_vectors: bool,
-    /// Default number of clusters to probe at search time.
+    /// Number of clusters to probe by default, from the definition that created the
+    /// index. Searches use that of the definition it was opened with.
     pub default_nprobe: u32,
     /// 0 = never trained, 1 = trained, 2 and 3 = being converted.
     pub(crate) state: u8,
@@ -179,7 +180,8 @@ impl fmt::Debug for IndexConfig {
 #[derive(Debug, Clone)]
 pub struct SearchParams {
     /// Number of IVF clusters to probe. Higher = more accurate, slower.
-    /// Must be >= 1. Clamped to `num_clusters` at search time.
+    /// Clamped to `num_clusters` at search time. 0 is the number of the definition
+    /// with which the index was opened, see [`IvfPqIndexDefinition::with_nprobe`].
     pub nprobe: u32,
     /// Number of PQ-distance candidates to shortlist before re-ranking.
     /// Only meaningful when `rerank` is true. Defaults to `k * 10`.
@@ -201,7 +203,7 @@ impl SearchParams {
     /// Create search params for a top-k query with default settings.
     pub fn top_k(k: usize) -> Self {
         Self {
-            nprobe: 10,
+            nprobe: 0,
             candidates: k.saturating_mul(10).max(100),
             k,
             rerank: true,
@@ -260,8 +262,8 @@ impl SearchParams {
 /// ```
 ///
 /// `nprobe` defaults to `sqrt(num_clusters)`, which is where recall stops
-/// improving in measurement; set it explicitly with `with_nprobe` only to trade
-/// query time against recall deliberately.
+/// improving in measurement, but at least to 10; set it explicitly with
+/// `with_nprobe` only to trade query time against recall deliberately.
 pub struct IvfPqIndexDefinition {
     name: &'static str,
     dim: u32,
@@ -292,6 +294,10 @@ pub const fn default_exact_limit_for(num_clusters: u32) -> u64 {
     };
     centroids as u64 * TRAINING_POINTS
 }
+
+/// Searches probe at least this many clusters by default, as `sqrt(num_clusters)`
+/// finds too little in small indexes.
+const MIN_DEFAULT_NPROBE: u32 = 10;
 
 /// Default number of clusters to probe, derived from the partition size.
 ///
@@ -350,7 +356,11 @@ impl IvfPqIndexDefinition {
             num_subvectors,
             metric,
             store_raw_vectors: false,
-            default_nprobe: default_nprobe_for(num_clusters),
+            default_nprobe: if default_nprobe_for(num_clusters) < MIN_DEFAULT_NPROBE {
+                MIN_DEFAULT_NPROBE
+            } else {
+                default_nprobe_for(num_clusters)
+            },
             exact_limit: default_exact_limit_for(num_clusters),
         }
     }
@@ -398,11 +408,20 @@ impl IvfPqIndexDefinition {
         self
     }
 
-    /// Set the default number of clusters to probe at search time.
+    /// Set how many clusters a search probes if [`SearchParams::nprobe`] is 0, as
+    /// with [`SearchParams::top_k`].
+    ///
+    /// The number of the definition that the index is opened with counts, not the
+    /// one that it was created with.
     #[must_use]
     pub const fn with_nprobe(mut self, nprobe: u32) -> Self {
         self.default_nprobe = nprobe;
         self
+    }
+
+    /// Returns how many clusters a search probes if it does not say so itself.
+    pub const fn nprobe(&self) -> u32 {
+        self.default_nprobe
     }
 
     /// Returns the index name.

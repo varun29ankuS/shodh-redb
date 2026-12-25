@@ -47,8 +47,7 @@ fn search(
 ) -> Result<(Duration, Vec<Vec<u64>>), Error> {
     let txn = db.begin_read()?;
     let index = txn.open_ivfpq_index(definition)?;
-    let mut params = SearchParams::top_k(10);
-    params.nprobe = index.config().default_nprobe;
+    let params = SearchParams::top_k(10);
     let queries: Vec<Vec<f32>> = (0..QUERIES)
         .map(|i| Random::vector((1 << 32) + i, dim))
         .collect();

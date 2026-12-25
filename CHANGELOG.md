@@ -72,6 +72,19 @@ say so.
   were counted but not found, or found but impossible to remove. The trait
   `StorageWrite` has two new methods for this and the graph index, `poison` and
   `storage_table_exists`.
+* **Breaking: IVF-PQ indexes no longer ignore what they are told.**
+  * Opening an index with another metric or dimension than it was created with
+    returns an error, as for the graph index. Before, the metric of the file was
+    used without notice.
+  * `IvfPqIndexDefinition::with_nprobe` had no effect. Now searches probe as many
+    clusters as it says when `SearchParams::nprobe` is 0, which `top_k` sets. The
+    default is the square root of the number of clusters, but at least 10 as
+    before. So indexes with more than 120 clusters find more by default, and take
+    longer for it. Composite queries do the same instead of always probing 16.
+  * Distances for cosine are always one minus the cosine. Before, results that
+    were not re-ranked had the negative cosine.
+  * Searching for a zero vector with the cosine metric returns an error instead of
+    nothing, as for the graph index.
 * A vector index that does not exist is reported as
   `StorageError::TableDoesNotExist`, which is new, and no longer as an internal
   error.

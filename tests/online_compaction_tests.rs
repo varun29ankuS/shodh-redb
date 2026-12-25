@@ -738,8 +738,10 @@ fn threads_read_and_write_during_the_steps() {
             let mut waited = vec![];
             for version in 1..=VERSIONS {
                 let begin = steps.load(Ordering::Acquire);
-                drop(db.begin_write().unwrap());
+                let txn = db.begin_write().unwrap();
+                // Before it ends, since that lets the next step begin
                 waited.push(steps.load(Ordering::Acquire) - begin);
+                drop(txn);
                 write_version(&db, version);
                 written.store(version, Ordering::Release);
             }

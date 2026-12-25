@@ -254,7 +254,7 @@ impl<'a, P: BlobQueryProvider, R: StorageRead> CompositeQuery<'a, P, R> {
                 )
             })?;
             let params = self.search_params.unwrap_or(SearchParams {
-                nprobe: 16,
+                nprobe: 0,
                 candidates: k * 2,
                 k,
                 rerank: true,

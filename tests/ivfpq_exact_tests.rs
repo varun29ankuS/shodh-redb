@@ -3,7 +3,7 @@
 
 use shodh_redb::{
     Database, DistanceMetric, IvfPqIndexDefinition, MetadataFilter, MetadataMap, MetadataValue,
-    Neighbor, ReadableDatabase, SearchParams, StorageBackend, backends::InMemoryBackend, l2_norm,
+    Neighbor, ReadableDatabase, SearchParams, StorageBackend, backends::InMemoryBackend,
     l2_normalized,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,25 +56,10 @@ impl Random {
     }
 }
 
-/// The nearest vectors by (distance, id). An index that returns approximate
-/// distances reports the negative cosine for `Cosine`, others `1 - cosine`.
-fn brute_force(
-    model: &Model,
-    metric: DistanceMetric,
-    reranked: bool,
-    query: &[f32],
-    k: usize,
-) -> Vec<(u64, f32)> {
+/// The nearest vectors by (distance, id).
+fn brute_force(model: &Model, metric: DistanceMetric, query: &[f32], k: usize) -> Vec<(u64, f32)> {
     let cosine = metric == DistanceMetric::Cosine;
-    if cosine && l2_norm(query) == 0.0 {
-        return vec![];
-    }
     let prepare = |v: &[f32]| if cosine { l2_normalized(v) } else { v.to_vec() };
-    let metric = if cosine && !reranked {
-        DistanceMetric::DotProduct
-    } else {
-        metric
-    };
     let query = prepare(query);
     let mut all: Vec<(u64, f32)> = model
         .iter()
@@ -131,7 +116,7 @@ fn exact_from_the_first_vector() {
                     assert_eq!(index.config().num_vectors, model.len() as u64);
                     let query = random.vector();
                     let found = index.search(&query, &SearchParams::top_k(7)).unwrap();
-                    assert_eq!(pairs(&found), brute_force(&model, metric, raw, &query, 7));
+                    assert_eq!(pairs(&found), brute_force(&model, metric, &query, 7));
                 }
                 txn.commit().unwrap();
 
@@ -141,27 +126,29 @@ fn exact_from_the_first_vector() {
                 for k in [0, 1, 5, 40, 5000, usize::MAX] {
                     let mut query = random.vector();
                     if step % 5 == 0 {
-                        // Exactly a stored vector, or nothing at all
+                        // Exactly a stored vector
                         query = model
                             .values()
                             .next()
                             .cloned()
-                            .unwrap_or_else(|| vec![0.0; DIM]);
+                            .unwrap_or_else(|| vec![1.0; DIM]);
                     }
                     let found = index.search(&txn, &query, &SearchParams::top_k(k)).unwrap();
                     assert_eq!(
                         pairs(&found),
-                        brute_force(&model, metric, raw, &query, k),
+                        brute_force(&model, metric, &query, k),
                         "{metric} raw={raw} step={step} k={k}"
                     );
                 }
-                let zero = index
-                    .search(&txn, &[0.0; DIM], &SearchParams::top_k(3))
-                    .unwrap();
-                assert_eq!(
-                    pairs(&zero),
-                    brute_force(&model, metric, raw, &[0.0; DIM], 3)
-                );
+                let zero = index.search(&txn, &[0.0; DIM], &SearchParams::top_k(3));
+                if metric == DistanceMetric::Cosine {
+                    assert!(zero.is_err());
+                } else {
+                    assert_eq!(
+                        pairs(&zero.unwrap()),
+                        brute_force(&model, metric, &[0.0; DIM], 3)
+                    );
+                }
             }
         }
     }
@@ -229,7 +216,7 @@ fn filters_only_find_matching_metadata() {
         let found = index.search(&txn, &query, &params).unwrap();
         assert_eq!(
             pairs(&found),
-            brute_force(&model, DistanceMetric::EuclideanSq, true, &query, k)
+            brute_force(&model, DistanceMetric::EuclideanSq, &query, k)
         );
     }
     drop(index);

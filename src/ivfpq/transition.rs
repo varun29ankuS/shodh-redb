@@ -38,7 +38,7 @@ use super::config::{
 use super::exact::{Unassigned, read_vector};
 use super::index::{
     IvfPqIndex, MODEL_KEY, Model, Purpose, ReadOnlyIvfPqIndex, TrainProgress, assignments_name,
-    decode_model_id, meta_name, subtract_centroid, vectors_name,
+    check_definition, decode_model_id, meta_name, subtract_centroid, vectors_name,
 };
 use super::kmeans::Xorshift64;
 use super::recent::ClusterChange;
@@ -472,6 +472,7 @@ impl Training<'_> {
                 return Ok(IvfPqTrainingOutcome::NotDue);
             }
             let (config, _) = ReadOnlyIvfPqIndex::read_config(&txn, name)?;
+            check_definition(self.definition, &config)?;
             match config.state {
                 STATE_UNTRAINED if config.training_due(self.definition.exact_limit()) => {
                     if !self.train(txn, &config, reporter)? {
@@ -787,6 +788,7 @@ impl Database {
             return Ok(false);
         }
         let (config, _) = ReadOnlyIvfPqIndex::read_config(&txn, name)?;
+        check_definition(definition, &config)?;
         Ok(config.training_due(definition.exact_limit()))
     }
 

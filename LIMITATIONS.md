@@ -84,8 +84,6 @@
 
 - **Very large clusters on a full storage of fixed capacity**: Removing vectors writes their cluster again, in one piece, once enough removals are collected or to make room. At most 256 pages (1 MiB) are kept for deleting. A cluster of more than about 512 KiB, which is 9,000 vectors with 48 subvectors, may not fit into them. Removals are then only recorded, which takes a little space instead of freeing it, unless the index also stores the full vectors, whose space is freed. So removing vectors could stop working in the end. This was calculated, not tested. Choose enough clusters that each stays well below this size.
 
-- **Distances for cosine**: Results that are not re-ranked have the negative cosine as their distance, others one minus the cosine. This depends on the index and on `SearchParams::rerank`, not on whether the index is trained.
-
 - **Savepoint reverts training**: Restoring a savepoint taken before training will revert the index to its pre-training state.
 
 - **Recall vs. speed**: PQ is lossy compression. Recall depends on the number of subvectors, training data quality, and `nprobe` at search time.

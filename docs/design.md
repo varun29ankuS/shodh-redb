@@ -308,6 +308,10 @@ Allocated pages may be of two types: b-tree branch pages, or b-tree leaf pages. 
 
 `value alignment padding` optional padding so that the value data begins at a multiple of the value type's required alignment
 
+# Compression of values
+
+Compression operates at the value level: each value is compressed *before* entering the B-tree. A compressed value carries a self-describing 5-byte envelope (1-byte flags + 4-byte original size). A value that does not shrink -- or that falls below the 64-byte minimum compression size -- is stored raw behind a 1-byte flags byte of `0x00`. When compression is enabled, every non-empty value carries that flags byte; it is what lets a reader distinguish the two cases without ambiguity, so it is stripped on read rather than being absent. The chosen algorithm is recorded in the database header and validated on open -- a database written with `compression_zstd` will refuse to open without that feature.
+
 # Vector index (IVF-PQ)
 An index `<name>` consists of tables in the user table tree. Applications cannot open them, since table names that
 begin with `__ivfpq:` are reserved. Integers in values are little-endian.

@@ -26,6 +26,8 @@
 
 - **Full storage of fixed capacity**: A transaction that does not fit fails with `OutOfSpace` and changes nothing. Deleting may also fail while a read transaction or a savepoint still needs the deleted pages, and works again once they are released. A few pages are always left for deleting a persistent savepoint. If history snapshots need the pages, only one transaction fails, since the next one removes older snapshots. With change records (CDC) without a retention limit, deleting may free nothing, because the old content is kept. A transaction that deletes needs space for a copy of every page that it changes, and only a part of the storage is kept for that: an eighth, but at least 16 pages (or a quarter if there are fewer than 64) and at most 256. If it fails, delete less in one transaction.
 
+- **Full disk**: If an ordinary disk is full when a commit needs more space, the commit fails, and so does everything after it, with `PreviousIo`. Free some space and open the database again: it is then at the last durable commit. Storage of fixed capacity does not have this problem, see above.
+
 - **File size growth**: Space freed by deletes and updates is reused by later writes, but the file usually only becomes smaller through compaction.
 
 - **Deleting many entries in one transaction**: Change data capture keeps every deleted entry, with its old value, in memory until the commit. This includes `drain_prefix()` and deleting a table. Renaming a table records each of its rows twice, and restoring a savepoint those that it changes. On a full storage of fixed capacity, there may be no space for these records. The transaction then fails with `OutOfSpace` and changes nothing: delete the rows in several transactions first.
@@ -101,6 +103,12 @@
 - **No file I/O**: There is no file backend without `std`. Use `FlashBackend` for raw flash, or implement `StorageBackend`.
 
 - **No TTL**: System clock is unavailable.
+
+- **Blobs have no time**: For the same reason, the time of every blob is 0. Searching blobs by time finds nothing useful, and the recency signal of `CompositeQuery` has no effect.
+
+## WebAssembly in a Browser
+
+- **Turn `std` off**: With the `std` feature on `wasm32-unknown-unknown`, commits panic, because there is no system clock. WASI has one and works.
 
 ## Error Handling
 

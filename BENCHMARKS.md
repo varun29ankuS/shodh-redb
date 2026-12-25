@@ -131,3 +131,54 @@ At 1 in 30 with the Euclidean distance, a search answered 108 queries per second
 ```sh
 cargo run --release --example vector_index_comparison -- 100000 384 euclidean both
 ```
+
+## Tables
+
+5 million key-value pairs, 24-byte keys, 150-byte values. Measured in April 2026 with version 0.4.0, on Windows 11 and x86_64. Not measured again since.
+
+| Operation | shodh-redb | LMDB | RocksDB |
+|---|---|---|---|
+| Bulk load 5M | 57.9s | 95.3s | 39.4s |
+| Individual writes 1K | 73ms | 228ms | 2,123ms |
+| Batch writes 100K | 3.6s | 8.8s | 778ms |
+| Random reads 1M | 1.97s | 2.18s | 5.70s |
+| Range scans 500K | 2.12s | 1.76s | 14.1s |
+| Multi-threaded reads (32t) | 1.23s | 0.67s | 4.59s |
+
+RocksDB is faster at loading and at writes in batches, and LMDB at range scans and with many reading threads.
+
+```sh
+cargo bench -p shodh-redb-bench --bench lmdb_benchmark
+```
+
+## Blob Store
+
+Also from April 2026, with version 0.4.0.
+
+| Operation | Ops/sec | Throughput |
+|---|---|---|
+| Small writes (1K x 4KB) | 18,686 | 73 MB/s |
+| Large writes (100 x 1MB) | 127 | 127 MB/s |
+| Sequential reads (1K blobs) | 137,170 | 536 MB/s |
+| Range reads (1K x 1KB slice) | 185,957 | 182 MB/s |
+| Dedup writes (1K identical) | 47,612 | 1000x ratio |
+
+```sh
+cargo bench -p shodh-redb-bench --bench blob_benchmark
+```
+
+## Vector Distances
+
+Also from April 2026, on x86_64 with AVX2. NEON on 64-bit ARM has not been measured.
+
+| Function | dim=128 | dim=384 | dim=1536 | Peak throughput |
+|---|---|---|---|---|
+| `dot_product` | 6.2 ns | 17.8 ns | 75.8 ns | 173 GB/s |
+| `euclidean_distance_sq` | 9.6 ns | 23.8 ns | 92.5 ns | 133 GB/s |
+| `cosine_similarity` | 13.7 ns | 34.6 ns | 124.8 ns | 99 GB/s |
+| `manhattan_distance` | 7.3 ns | 21.2 ns | 102.1 ns | 145 GB/s |
+| `hamming_distance` | 18.5 ns | 12.5 ns | -- | 62 GB/s |
+
+```sh
+cargo bench --bench criterion_vector_ops
+```

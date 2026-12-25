@@ -10,11 +10,15 @@ use crate::group_commit::{GroupCommitError, GroupCommitter, WriteBatch};
 #[cfg(feature = "std")]
 use crate::loss_window::Background;
 use crate::loss_window::{LossWindow, LossWindowClock, LossWindowStatus, Writer};
+#[cfg(feature = "std")]
+use crate::multimap_table::salvage_multimap_values;
 #[cfg(feature = "metrics")]
 use crate::observer::DbMetrics;
 use crate::observer::{DatabaseObserver, ObserverRef, default_observer};
 use crate::sealed::Sealed;
 use crate::transaction_tracker::{TransactionId, TransactionTracker};
+#[cfg(feature = "std")]
+use crate::transactions::is_index_table;
 use crate::transactions::{
     ALLOCATOR_STATE_TABLE_NAME, AllocatorStateKey, AllocatorStateTree, DATA_ALLOCATED_TABLE,
     DATA_FREED_TABLE, PageList, SYSTEM_FREED_TABLE, SystemTableDefinition,
@@ -22,13 +26,13 @@ use crate::transactions::{
 };
 #[cfg(feature = "std")]
 use crate::tree_store::ReadOnlyBackend;
-#[cfg(feature = "std")]
-use crate::tree_store::salvage_tree_leaves;
 use crate::tree_store::{
     Btree, BtreeHeader, CompressionConfig, InternalTableDefinition, PAGE_SIZE, PageHint,
     PageNumber, ReclaimSpace, ShrinkPolicy, TableTree, TableTreeContents, TableType,
     TransactionalMemory,
 };
+#[cfg(feature = "std")]
+use crate::tree_store::{decompress_value, salvage_tree_leaves};
 use crate::types::{Key, Value};
 use crate::{
     CommitError, CompactionError, DatabaseError, Error, ReadOnlyTable, SavepointError,
@@ -1057,12 +1061,8 @@ impl Database {
             crate::tree_store::file_backend::FileBackend::new_internal(file, true)?,
         );
 
-        let (mem, _header_valid) = TransactionalMemory::new_for_verify(
-            backend,
-            PAGE_SIZE,
-            None,
-            Some(CompressionConfig::None),
-        )?;
+        let (mem, _header_valid) =
+            TransactionalMemory::new_for_verify(backend, PAGE_SIZE, None, None)?;
         let mem = Arc::new(mem);
 
         // 2. Discover tables from the data root (user table tree)
@@ -1072,10 +1072,22 @@ impl Database {
         let tables_found = table_entries.len() as u64;
 
         // 3. Create output database
-        let output_db = Database::builder().create(output_path.as_ref())?;
+        let output_db = Database::builder()
+            .set_compression(mem.compression())
+            .create(output_path.as_ref())?;
 
         // 4. For each table, extract k/v pairs and write to output
         for (table_name, definition) in &table_entries {
+            // Vector indexes have no multimap tables
+            let is_multimap = matches!(definition, InternalTableDefinition::Multimap { .. });
+            if table_name.is_empty() || (is_multimap && is_index_table(table_name)) {
+                corrupt_details.push(CorruptPageInfo {
+                    page_number: 0,
+                    table_name: Some(table_name.clone()),
+                    description: "no table can have this name".to_string(),
+                });
+                continue;
+            }
             let (table_root, fixed_key_size, fixed_value_size) = match definition {
                 InternalTableDefinition::Normal {
                     table_root,
@@ -1095,23 +1107,55 @@ impl Database {
                 continue;
             };
 
-            let effective_value_size = if mem.compression().is_enabled() {
+            let compressed = mem.compression().is_enabled();
+            // The size of a compressed value depends on its content, and a multimap has
+            // collections of values
+            let stored_value_size = if compressed || is_multimap {
                 None
             } else {
                 fixed_value_size
             };
 
-            let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut stored: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut table_corruptions: Vec<CorruptPageInfo> = Vec::new();
-
-            let table_rows = salvage_tree_leaves(
+            salvage_tree_leaves(
                 root,
                 &mem,
                 fixed_key_size,
-                effective_value_size,
-                &mut pairs,
+                stored_value_size,
+                &mut stored,
                 &mut table_corruptions,
             );
+
+            let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for (key, value) in stored {
+                let value = if compressed {
+                    match decompress_value(&value) {
+                        Ok(value) => value.into_owned(),
+                        Err(error) => {
+                            table_corruptions.push(CorruptPageInfo {
+                                page_number: 0,
+                                table_name: None,
+                                description: format!("a value cannot be decompressed: {error}"),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    value
+                };
+                if is_multimap {
+                    let values = salvage_multimap_values(
+                        &mem,
+                        &value,
+                        fixed_value_size,
+                        &mut table_corruptions,
+                    );
+                    pairs.extend(values.into_iter().map(|value| (key.clone(), value)));
+                } else {
+                    pairs.push((key, value));
+                }
+            }
 
             // Annotate corruption entries with the table name
             for c in &mut table_corruptions {
@@ -1119,40 +1163,39 @@ impl Database {
             }
 
             if !pairs.is_empty() {
-                // Write recovered pairs to output database.
-                // SAFETY: We leak the table name to get a &'static str required by
-                // TableDefinition. This is acceptable because salvage is a one-shot
-                // recovery operation, not a long-running server loop.
-                let leaked_name: &'static str = Box::leak(table_name.clone().into_boxed_str());
-                let raw_def: TableDefinition<&[u8], &[u8]> =
-                    TableDefinition::new_internal(leaked_name);
                 let write_txn = output_db
                     .begin_write()
                     .map_err(|e| DatabaseError::Storage(e.into_storage_error()))?;
-                let table_insert_failed;
-                {
-                    let mut table = write_txn.open_table(raw_def).map_err(|e| {
-                        DatabaseError::Storage(
-                            e.into_storage_error_or_internal("salvage: open_table"),
-                        )
-                    })?;
-                    let mut failed = 0u64;
+                let open_error = |e: TableError| {
+                    DatabaseError::Storage(e.into_storage_error_or_internal("salvage: open_table"))
+                };
+                // Best-effort: skip rows that fail (e.g. ValueTooLarge from corrupted source)
+                let mut failed = 0u64;
+                if is_multimap {
+                    let definition: MultimapTableDefinition<&[u8], &[u8]> =
+                        MultimapTableDefinition::new(table_name);
+                    let mut table = write_txn
+                        .open_multimap_table(definition)
+                        .map_err(open_error)?;
                     for (key, value) in &pairs {
-                        // Best-effort: skip rows that fail (e.g. ValueTooLarge from corrupted source)
-                        if table.insert(key.as_slice(), value.as_slice()).is_err() {
-                            failed += 1;
-                        }
+                        failed +=
+                            u64::from(table.insert(key.as_slice(), value.as_slice()).is_err());
                     }
-                    table_insert_failed = failed;
+                } else {
+                    let definition: TableDefinition<&[u8], &[u8]> =
+                        TableDefinition::new_internal(table_name);
+                    let mut table = write_txn.open_table(definition).map_err(open_error)?;
+                    for (key, value) in &pairs {
+                        failed +=
+                            u64::from(table.insert(key.as_slice(), value.as_slice()).is_err());
+                    }
                 }
                 write_txn
                     .commit()
                     .map_err(|e| DatabaseError::Storage(e.into_storage_error()))?;
                 tables_recovered += 1;
-                rows_insert_failed += table_insert_failed;
-                rows_recovered += table_rows.saturating_sub(table_insert_failed);
-            } else {
-                rows_recovered += table_rows;
+                rows_insert_failed += failed;
+                rows_recovered += (pairs.len() as u64).saturating_sub(failed);
             }
             // Estimate lost rows from corruption count (each corrupt page likely held some rows)
             rows_lost += table_corruptions.len() as u64;
@@ -2856,7 +2899,7 @@ impl Database {
     /// `abort()` within the closure -- the group committer manages the transaction
     /// lifecycle.
     ///
-    /// If any batch in a group fails, the entire group is rolled back. The failed
+    /// If any batch in a group fails or panics, the entire group is rolled back. That
     /// batch receives its specific error; all others receive `GroupCommitError::PeerFailed`
     /// and may retry.
     #[cfg(feature = "std")]
@@ -2864,10 +2907,18 @@ impl Database {
         let (should_lead, result_rx) = self.group_committer.enqueue(batch)?;
 
         if should_lead {
-            self.run_group_commit();
+            // An observer or a storage backend could panic
+            let run = std::panic::AssertUnwindSafe(|| self.run_group_commit());
+            if let Err(panic) = std::panic::catch_unwind(run) {
+                self.group_committer.abandon_leadership();
+                std::panic::resume_unwind(panic);
+            }
         }
 
-        result_rx.recv().unwrap_or(Err(GroupCommitError::Shutdown))
+        // There is no result if the leader panicked while it had this batch
+        result_rx
+            .recv()
+            .unwrap_or(Err(GroupCommitError::PeerFailed))
     }
 
     #[cfg(feature = "std")]
@@ -2947,9 +2998,7 @@ impl Database {
                     }
                     Err(e) => {
                         failed = true;
-                        let _ = pending
-                            .result_tx
-                            .send(Err(GroupCommitError::BatchFailed(e)));
+                        let _ = pending.result_tx.send(Err(e));
                         for tx in senders.drain(..) {
                             let _ = tx.send(Err(GroupCommitError::PeerFailed));
                         }
@@ -2997,16 +3046,7 @@ impl Database {
         // Make a new quick-repair commit to update the allocator state table
         #[cfg(feature = "logging")]
         debug!("Writing allocator state table");
-        let mut tx = self.begin_write()?;
-        tx.set_quick_repair(true);
-        tx.set_shrink_policy(ShrinkPolicy::Maximum);
-        // After `compact` the file may have to grow for this. Without low pages,
-        // it could not be shrunk again.
-        self.mem.set_prefer_low_pages(true);
-        let result = tx.commit();
-        self.mem.set_prefer_low_pages(false);
-        result?;
-
+        self.begin_write()?.save_allocator_state()?;
         Ok(())
     }
 }
@@ -3032,6 +3072,10 @@ impl Drop for Database {
         #[cfg(feature = "std")]
         if let Some(background) = &mut self.background {
             background.stop(&self.transaction_tracker, is_panicking);
+        }
+
+        if !is_panicking && (self.transaction_tracker).close_after_own_write(|| self.writer()) {
+            return;
         }
 
         if !is_panicking && self.ensure_allocator_state_table_and_trim().is_err() {
@@ -3920,6 +3964,7 @@ mod test {
     use crate::{
         CommitError, Database, DatabaseError, Durability, ReadableDatabase, ReadableTable,
         ReadableTableMetadata, StorageBackend, StorageError, TableDefinition, TransactionError,
+        VerifyLevel,
     };
     use core::sync::atomic::Ordering;
     use portable_atomic::AtomicU64;
@@ -4362,6 +4407,113 @@ mod test {
             DatabaseError::Storage(StorageError::FormatError { .. }) => {}
             err => panic!("Unexpected error for empty file: {err}"),
         }
+    }
+
+    /// Values of a compressed database and of multimaps are recovered as what they are.
+    #[test]
+    fn salvage_compressed_and_multimap() {
+        const TABLE: TableDefinition<u64, u64> = TableDefinition::new("table");
+        const VALUES: crate::MultimapTableDefinition<u64, &[u8]> =
+            crate::MultimapTableDefinition::new("multimap");
+        use crate::ReadableMultimapTable;
+        #[allow(unused_mut)]
+        let mut algorithms = vec![super::CompressionConfig::None];
+        #[cfg(feature = "compression_lz4")]
+        algorithms.push(super::CompressionConfig::Lz4);
+        for compression in algorithms {
+            let src = crate::create_tempfile();
+            let dst = crate::create_tempfile();
+            let mut rows = vec![];
+            {
+                let mut builder = Database::builder();
+                builder.set_compression(compression);
+                let db = builder.create(src.path()).unwrap();
+                let txn = db.begin_write().unwrap();
+                {
+                    let mut table = txn.open_table(TABLE).unwrap();
+                    let mut values = txn.open_multimap_table(VALUES).unwrap();
+                    for i in 0..1000u64 {
+                        table.insert(i, i * 3).unwrap();
+                        // One key has few values, the other a tree of its own
+                        let key = u64::from(i > 3);
+                        let value = i.to_string().repeat(20).into_bytes();
+                        values.insert(key, value.as_slice()).unwrap();
+                        rows.push((key.to_le_bytes().to_vec(), value));
+                    }
+                }
+                txn.commit().unwrap();
+            }
+            let report = Database::salvage(src.path(), dst.path()).unwrap();
+            assert!(report.corrupt_details.is_empty());
+            assert_eq!(report.tables_recovered, 2);
+            assert_eq!(report.rows_recovered, 2000);
+            assert_eq!(report.rows_insert_failed + report.rows_lost, 0);
+
+            let db = Database::open(dst.path()).unwrap();
+            let txn = db.begin_read().unwrap();
+            let raw: TableDefinition<&[u8], &[u8]> = TableDefinition::new("table");
+            let table = txn.open_table(raw).unwrap();
+            for i in 0..1000u64 {
+                let value = table.get(i.to_le_bytes().as_slice()).unwrap().unwrap();
+                assert_eq!(value.value(), (i * 3).to_le_bytes());
+            }
+            let raw: crate::MultimapTableDefinition<&[u8], &[u8]> =
+                crate::MultimapTableDefinition::new("multimap");
+            let mut found = vec![];
+            for entry in txn.open_multimap_table(raw).unwrap().iter().unwrap() {
+                let (key, values) = entry.unwrap();
+                for value in values {
+                    found.push((key.value().to_vec(), value.unwrap().value().to_vec()));
+                }
+            }
+            rows.sort();
+            found.sort();
+            assert!(rows == found);
+        }
+    }
+
+    /// The commit slot that is damaged is not used, also when only reading the file.
+    #[test]
+    fn verify_and_salvage_with_damaged_commit_slot() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let src = crate::create_tempfile();
+        let db = Database::create(src.path()).unwrap();
+        for i in 0..3u64 {
+            let txn = db.begin_write().unwrap();
+            let table: TableDefinition<u64, u64> = TableDefinition::new("table");
+            txn.open_table(table).unwrap().insert(i, i).unwrap();
+            txn.commit().unwrap();
+        }
+        drop(db);
+
+        // `reopen` does not work with WASI
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(src.path())
+            .unwrap();
+        let mut header = [0u8; 320];
+        file.read_exact(&mut header).unwrap();
+        let slot = if header[9] & 1 == 0 { 64 } else { 192 };
+        // Everything but the version
+        file.seek(SeekFrom::Start(slot + 1)).unwrap();
+        file.write_all(&[0xA5; 127]).unwrap();
+        file.sync_all().unwrap();
+
+        let report = Database::verify_backup(src.path(), VerifyLevel::Full).unwrap();
+        assert!(!report.valid && !report.header_valid);
+        assert_eq!(report.pages_corrupt, 0);
+        assert!(report.pages_checked > 0);
+        let dst = crate::create_tempfile();
+        let report = Database::salvage(src.path(), dst.path()).unwrap();
+        assert_eq!(report.tables_recovered, 1);
+        assert!(report.rows_recovered >= 2);
+
+        // Another page size
+        file.seek(SeekFrom::Start(12)).unwrap();
+        file.write_all(&8192u32.to_le_bytes()).unwrap();
+        assert!(Database::verify_backup(src.path(), VerifyLevel::Full).is_err());
+        assert!(Database::salvage(src.path(), dst.path()).is_err());
     }
 
     #[test]

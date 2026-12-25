@@ -1,6 +1,6 @@
 use crate::tree_store::page_store::base::MAX_REGIONS;
 use crate::tree_store::page_store::bitmap::BtreeBitmap;
-use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
+use crate::tree_store::page_store::buddy_allocator::{BuddyAllocator, calculate_usable_order};
 use crate::tree_store::page_store::layout::DatabaseLayout;
 use crate::tree_store::page_store::page_manager::{INITIAL_REGIONS, MAX_MAX_PAGE_ORDER};
 use alloc::vec;
@@ -194,6 +194,31 @@ impl Allocators {
         })
     }
 
+    /// Like `resize_to`, for a state that was read from a file. Returns false if it cannot
+    /// belong to a file with this layout. With a region that is too long, pages beyond the end
+    /// of the file would be allocated.
+    pub(super) fn fit_saved_state_to(&mut self, layout: DatabaseLayout) -> bool {
+        let full_region = layout.full_region_layout().num_pages();
+        let trackers = &self.region_tracker.order_trackers;
+        let num_regions = self.region_tracker.len();
+        if trackers.len() != usize::from(MAX_MAX_PAGE_ORDER) + 1
+            || trackers.iter().any(|tracker| tracker.len() != num_regions)
+            || self.region_allocators.is_empty()
+            || self.region_allocators.len() > num_regions as usize
+            || self.region_allocators.iter().any(|allocator| {
+                allocator.get_max_order() != calculate_usable_order(full_region)
+                    || allocator.len() > full_region
+            })
+        {
+            return false;
+        }
+        self.resize_to(layout).is_ok()
+            && self.region_allocators.len() == layout.num_regions() as usize
+            && (0..layout.num_regions())
+                .zip(&self.region_allocators)
+                .all(|(i, allocator)| allocator.len() == layout.region_layout(i).num_pages())
+    }
+
     pub(crate) fn xxh3_hash(&self) -> u128 {
         // Ignore the region tracker because it is an optimistic cache, and so may not match
         // between repairs of the allocators
@@ -294,5 +319,53 @@ impl Allocators {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(pages: u64) -> DatabaseLayout {
+        DatabaseLayout::calculate(pages * 4096, 256, 1, 4096)
+    }
+
+    #[test]
+    fn saved_state_has_to_fit() {
+        let small = layout(300);
+        let large = layout(900);
+        assert!(small.num_regions() < large.num_regions());
+        // The file may have changed its size since the state was saved
+        for (saved, current) in [(small, small), (small, large), (large, small)] {
+            let mut state = Allocators::new(saved).unwrap();
+            assert!(state.fit_saved_state_to(current));
+            assert_eq!(
+                state.xxh3_hash(),
+                Allocators::new(current).unwrap().xxh3_hash()
+            );
+        }
+
+        let capacity = large.full_region_layout().num_pages();
+        let damaged: [fn(&mut Allocators, u32); 5] = [
+            // A region that is too long, in the middle
+            |state, capacity| {
+                state.region_allocators[1] = BuddyAllocator::new(capacity * 2, capacity * 2);
+            },
+            // The same with a valid order, but another number of pages
+            |state, capacity| {
+                state.region_allocators[1] =
+                    BuddyAllocator::new(capacity / 2 + 1, capacity / 2 + 1);
+            },
+            |state, _| state.region_allocators.clear(),
+            |state, _| {
+                state.region_tracker.order_trackers.pop();
+            },
+            |state, _| state.region_tracker = RegionTracker::new(1, MAX_MAX_PAGE_ORDER + 1),
+        ];
+        for (i, damage) in damaged.into_iter().enumerate() {
+            let mut state = Allocators::new(large).unwrap();
+            damage(&mut state, capacity);
+            assert!(!state.fit_saved_state_to(large), "{i}");
+        }
     }
 }

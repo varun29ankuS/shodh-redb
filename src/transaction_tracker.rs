@@ -1,10 +1,12 @@
 #[cfg(not(feature = "std"))]
 use crate::compat::Mutex;
 use crate::error::StorageError;
+use crate::loss_window::Writer;
 #[cfg(feature = "std")]
 use crate::tree_store::SnapshotHeader;
 use crate::tree_store::TransactionalMemory;
 use crate::{Key, Result, Savepoint, TypeName, Value};
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::vec::Vec;
@@ -17,6 +19,8 @@ use core::sync::atomic::{self, AtomicBool};
 use log::debug;
 #[cfg(feature = "std")]
 use std::sync::{Condvar, Mutex};
+#[cfg(feature = "std")]
+use std::thread::ThreadId;
 
 #[derive(Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq, Debug)]
 pub(crate) struct TransactionId(u64);
@@ -99,6 +103,11 @@ struct State {
     live_read_transactions: BTreeMap<TransactionId, u64>,
     next_transaction_id: TransactionId,
     live_write_transaction: Option<TransactionId>,
+    /// The thread that began it
+    #[cfg(feature = "std")]
+    live_writer_thread: Option<ThreadId>,
+    /// Set if the database was dropped, and has to be closed after this transaction
+    close_after_write: Option<Box<Writer>>,
     valid_savepoints: BTreeMap<SavepointId, TransactionId>,
     /// Those of `valid_savepoints` that are persistent
     persistent_savepoints: BTreeSet<SavepointId>,
@@ -138,6 +147,9 @@ impl TransactionTracker {
                 live_read_transactions: Default::default(),
                 next_transaction_id,
                 live_write_transaction: None,
+                #[cfg(feature = "std")]
+                live_writer_thread: None,
+                close_after_write: None,
                 valid_savepoints: Default::default(),
                 persistent_savepoints: Default::default(),
                 pending_non_durable_commits: Default::default(),
@@ -188,8 +200,29 @@ impl TransactionTracker {
         #[cfg(feature = "logging")]
         debug!("Beginning write transaction id={transaction_id:?}");
         state.live_write_transaction = Some(transaction_id);
+        state.live_writer_thread = Some(std::thread::current().id());
 
         Ok(Some(transaction_id))
+    }
+
+    /// Closes the database once the current write transaction ends, if this thread would
+    /// otherwise wait for itself. Returns false if there is no such transaction.
+    pub(crate) fn close_after_own_write(&self, writer: impl FnOnce() -> Writer) -> bool {
+        #[cfg(feature = "std")]
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        #[cfg(not(feature = "std"))]
+        let mut state = self.state.lock();
+        if state.live_write_transaction.is_none() {
+            return false;
+        }
+        #[cfg(feature = "std")]
+        if state.live_writer_thread != Some(std::thread::current().id()) {
+            return false;
+        }
+        state.close_after_write = Some(Box::new(writer()));
+        true
     }
 
     #[cfg(feature = "std")]
@@ -216,6 +249,7 @@ impl TransactionTracker {
         #[cfg(feature = "logging")]
         debug!("Beginning compaction step id={transaction_id:?}");
         state.live_write_transaction = Some(transaction_id);
+        state.live_writer_thread = Some(std::thread::current().id());
 
         Ok(transaction_id)
     }
@@ -270,6 +304,11 @@ impl TransactionTracker {
                 state.live_write_transaction = None;
                 self.live_write_transaction_available.notify_one();
                 self.compaction_step_available.notify_all();
+                let close = state.close_after_write.take();
+                drop(state);
+                if let Some(writer) = close {
+                    writer.close_database();
+                }
                 Ok(())
             }
             Some(active_id) => Err(StorageError::Internal(format!(
@@ -288,6 +327,11 @@ impl TransactionTracker {
         match state.live_write_transaction {
             Some(active_id) if active_id == id => {
                 state.live_write_transaction = None;
+                let close = state.close_after_write.take();
+                drop(state);
+                if let Some(writer) = close {
+                    writer.close_database();
+                }
                 Ok(())
             }
             Some(active_id) => Err(StorageError::Internal(format!(

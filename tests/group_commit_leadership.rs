@@ -231,3 +231,64 @@ fn finish_leader_releases_only_after_draining_empty() {
         "group commit stalled after a healthy round: {r:?}"
     );
 }
+
+/// A batch that panics fails alone or with its group. The threads that wait for the leader get a
+/// result, and later batches work.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn a_panicking_batch_does_not_block_others() {
+    use shodh_redb::{
+        Database, GroupCommitError, ReadableDatabase, ReadableTableMetadata, TableDefinition,
+        WriteBatch, backends::InMemoryBackend,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const TABLE: TableDefinition<u64, u64> = TableDefinition::new("rows");
+
+    let db = Database::builder()
+        .create_with_backend(InMemoryBackend::new())
+        .unwrap();
+    let db = Arc::new(db);
+    let committed = Arc::new(AtomicU64::new(0));
+    let threads: Vec<_> = (0..8u64)
+        .map(|thread| {
+            let (db, committed) = (db.clone(), committed.clone());
+            std::thread::spawn(move || {
+                for i in 0..40 {
+                    let panics = (thread + i) % 5 == 0;
+                    let result = db.submit_write_batch(WriteBatch::new(move |txn| {
+                        let mut table = txn.open_table(TABLE)?;
+                        table.insert(thread * 1000 + i, i)?;
+                        assert!(!panics, "expected");
+                        Ok(())
+                    }));
+                    match result {
+                        Ok(()) => {
+                            assert!(!panics);
+                            committed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(GroupCommitError::BatchPanicked(message)) => {
+                            assert!(panics && message == "expected");
+                        }
+                        Err(GroupCommitError::PeerFailed) => {}
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    db.submit_write_batch(WriteBatch::new(|txn| {
+        txn.open_table(TABLE)?.insert(1_000_000, 0)?;
+        Ok(())
+    }))
+    .unwrap();
+    let txn = db.begin_read().unwrap();
+    let rows = txn.open_table(TABLE).unwrap().len().unwrap();
+    assert_eq!(rows, committed.load(Ordering::Relaxed) + 1);
+    drop(txn);
+    let mut db = Arc::into_inner(db).unwrap();
+    assert!(db.check_integrity().unwrap());
+}

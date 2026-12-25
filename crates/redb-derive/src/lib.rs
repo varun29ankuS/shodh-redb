@@ -329,16 +329,15 @@ fn generate_from_bytes(name: &Ident, fields: &Fields) -> proc_macro2::TokenStrea
 
             #(
                 if <#field_types_except_last>::fixed_width().is_none() {
-                    let (len, bytes_read) = match data[offset] {
-                        0u8..=253u8 => (data[offset] as usize, 1usize),
-                        254u8 => (
-                            u16::from_le_bytes(data[offset + 1..offset + 3].try_into().unwrap()) as usize,
-                            3usize,
-                        ),
-                        255u8 => (
-                            u32::from_le_bytes(data[offset + 1..offset + 5].try_into().unwrap()) as usize,
-                            5usize,
-                        ),
+                    // The lengths can come from a damaged file, so `offset` never exceeds the
+                    // length of `data`
+                    let (len, bytes_read) = match &data[offset..] {
+                        [254u8, a, b, ..] => (u16::from_le_bytes([*a, *b]) as usize, 3usize),
+                        [255u8, a, b, c, d, ..] => {
+                            (u32::from_le_bytes([*a, *b, *c, *d]) as usize, 5usize)
+                        }
+                        [len @ 0u8..=253u8, ..] => (*len as usize, 1usize),
+                        rest => (0usize, rest.len()),
                     };
                     var_lengths.push(len);
                     offset += bytes_read;
@@ -348,20 +347,23 @@ fn generate_from_bytes(name: &Ident, fields: &Fields) -> proc_macro2::TokenStrea
             let mut var_index = 0;
             #(
                 let #field_vars_except_last = if let Some(fixed_width) = <#field_types_except_last>::fixed_width() {
-                    let field_data = &data[offset..offset + fixed_width];
-                    offset += fixed_width;
+                    let end = offset.saturating_add(fixed_width).min(data.len());
+                    let field_data = &data[offset..end];
+                    offset = end;
                     <#field_types_except_last>::from_bytes(field_data)
                 } else {
                     let len = var_lengths[var_index];
-                    let field_data = &data[offset..offset + len];
-                    offset += len;
+                    let end = offset.saturating_add(len).min(data.len());
+                    let field_data = &data[offset..end];
+                    offset = end;
                     var_index += 1;
                     <#field_types_except_last>::from_bytes(field_data)
                 };
             )*
 
             let #last_field_var = if let Some(fixed_width) = <#last_field_type>::fixed_width() {
-                let field_data = &data[offset..offset + fixed_width];
+                let end = offset.saturating_add(fixed_width).min(data.len());
+                let field_data = &data[offset..end];
                 <#last_field_type>::from_bytes(field_data)
             } else {
                 <#last_field_type>::from_bytes(&data[offset..])

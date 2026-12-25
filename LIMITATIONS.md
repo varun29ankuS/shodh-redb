@@ -14,7 +14,7 @@
 
 - **Backups within a loss window**: `Database::backup` copies the last durable commit. Call `Database::make_durable` before to include all commits.
 
-- **Dropping a database**: This waits for an open write transaction to end. If the same thread has it, it waits forever.
+- **Dropping a database**: This waits for an open write transaction to end. If the same thread has begun it, the file stays open until that transaction ends instead. A thread that has a transaction which another thread has begun must end it before dropping the database, or it waits forever.
 
 ## Storage
 

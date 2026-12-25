@@ -579,14 +579,14 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
                 parent_page.get_page_number()
             )));
         }
+        let end = offset.saturating_add(len);
+        if end > page.memory().len() {
+            return Err(StorageError::Corrupted(format!(
+                "AccessGuardMut: offset {offset} + len {len} exceeds page size {}",
+                page.memory().len()
+            )));
+        }
         let decompressed_value = if compression.is_enabled() && len > 0 {
-            let end = offset.saturating_add(len);
-            if end > page.memory().len() {
-                return Err(StorageError::Corrupted(format!(
-                    "AccessGuardMut: offset {offset} + len {len} exceeds page size {}",
-                    page.memory().len()
-                )));
-            }
             let raw = &page.memory()[offset..end];
             let decompressed = decompress_value(raw)?;
             match decompressed {

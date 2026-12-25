@@ -86,7 +86,7 @@ fn main() {
     };
 
     if let Err(e) = result {
-        eprintln!("error: {e}");
+        eprintln!("error: {}", printable(&e.to_string()));
         process::exit(1);
     }
 }
@@ -160,7 +160,7 @@ fn cmd_tables(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let len = untyped.len()?;
         let ts = untyped.stats()?;
         pretty.add_row(vec![
-            Cell::new(handle.name()),
+            Cell::new(printable(handle.name())),
             Cell::new("table"),
             Cell::new(len),
             Cell::new(format_bytes(ts.stored_bytes())),
@@ -175,7 +175,7 @@ fn cmd_tables(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let len = untyped.len()?;
         let ts = untyped.stats()?;
         pretty.add_row(vec![
-            Cell::new(handle.name()),
+            Cell::new(printable(handle.name())),
             Cell::new("multimap"),
             Cell::new(len),
             Cell::new(format_bytes(ts.stored_bytes())),
@@ -208,13 +208,13 @@ fn cmd_stats(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let untyped = rtxn.open_untyped_table(handle.clone())?;
         let len = untyped.len()?;
         let ts = untyped.stats()?;
-        table_rows.push((handle.name().to_string(), false, len, ts));
+        table_rows.push((printable(handle.name()), false, len, ts));
     }
     for handle in &multimap_tables {
         let untyped = rtxn.open_untyped_multimap_table(handle.clone())?;
         let len = untyped.len()?;
         let ts = untyped.stats()?;
-        table_rows.push((handle.name().to_string(), true, len, ts));
+        table_rows.push((printable(handle.name()), true, len, ts));
     }
 
     drop(rtxn);
@@ -321,7 +321,7 @@ fn cmd_verify(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(e) => {
             println!("Integrity check FAILED -- UNRECOVERABLE");
-            println!("Error: {e}");
+            println!("Error: {}", printable(&e.to_string()));
             println!("The database file may be severely corrupted.");
             return Err(e.into());
         }
@@ -347,7 +347,7 @@ fn cmd_compact(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(false) => break,
             Err(e) => {
-                eprintln!("Compaction error: {e}");
+                eprintln!("Compaction error: {}", printable(&e.to_string()));
                 return Err(e.into());
             }
         }
@@ -568,6 +568,19 @@ fn cmd_header(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A name from a file could contain sequences that control the terminal.
+fn printable(name: &str) -> String {
+    let mut result = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_control() {
+            result.extend(c.escape_default());
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
 /// Format raw bytes for display. Attempts UTF-8 decoding; falls back to hex.
 fn format_raw_bytes(data: &[u8], force_hex: bool) -> String {
     if force_hex {
@@ -577,8 +590,8 @@ fn format_raw_bytes(data: &[u8], force_hex: bool) -> String {
     if let Ok(s) = std::str::from_utf8(data)
         && s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t')
     {
-        if s.len() > 120 {
-            return format!("{}...", &s[..120]);
+        if let Some((end, _)) = s.char_indices().nth(120) {
+            return format!("{}...", &s[..end]);
         }
         return s.to_string();
     }
@@ -641,5 +654,28 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.2} KiB", bytes as f64 / KIB as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_raw_bytes, printable};
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        // The 120th byte is inside of a character
+        let text = format!("a{}", "\u{e9}".repeat(200));
+        let expected = format!("a{}...", "\u{e9}".repeat(119));
+        assert_eq!(format_raw_bytes(text.as_bytes(), false), expected);
+        let short = "\u{20ac}".repeat(120);
+        assert_eq!(format_raw_bytes(short.as_bytes(), false), short);
+    }
+
+    #[test]
+    fn names_cannot_control_the_terminal() {
+        assert_eq!(
+            printable("caf\u{e9} \u{1b}[2J\n"),
+            "caf\u{e9} \\u{1b}[2J\\n"
+        );
     }
 }

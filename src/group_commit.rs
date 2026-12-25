@@ -2,6 +2,7 @@ use crate::Error;
 use crate::error::StorageError;
 use crate::transactions::WriteTransaction;
 use std::fmt::{Display, Formatter};
+use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 use std::sync::mpsc;
 
@@ -11,6 +12,8 @@ use std::sync::mpsc;
 pub enum GroupCommitError {
     /// This batch's operations caused an error.
     BatchFailed(Error),
+    /// This batch's closure panicked. Contains the message of the panic.
+    BatchPanicked(String),
     /// This batch was rolled back because another batch in the group failed.
     /// The caller may retry by resubmitting.
     PeerFailed,
@@ -28,6 +31,7 @@ impl Display for GroupCommitError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BatchFailed(e) => write!(f, "Batch operation failed: {e}"),
+            Self::BatchPanicked(message) => write!(f, "Batch operation panicked: {message}"),
             Self::PeerFailed => write!(f, "Rolled back: another batch in the group failed"),
             Self::TransactionFailed(e) => write!(f, "Transaction acquisition failed: {e}"),
             Self::CommitFailed(e) => write!(f, "Commit failed: {e}"),
@@ -80,8 +84,24 @@ impl WriteBatch {
         }
     }
 
-    pub(crate) fn apply(self, txn: &WriteTransaction) -> std::result::Result<(), Error> {
-        (self.operations)(txn)
+    /// A panic is caught. The thread that runs this may do so for other threads, which would
+    /// wait forever.
+    pub(crate) fn apply(self, txn: &WriteTransaction) -> Result<(), GroupCommitError> {
+        // Whatever the closure left behind is rolled back
+        let run = AssertUnwindSafe(|| (self.operations)(txn));
+        match std::panic::catch_unwind(run) {
+            Ok(result) => result.map_err(GroupCommitError::BatchFailed),
+            Err(panic) => {
+                let message = if let Some(message) = panic.downcast_ref::<&str>() {
+                    (*message).to_string()
+                } else if let Some(message) = panic.downcast_ref::<String>() {
+                    message.clone()
+                } else {
+                    "unknown".to_string()
+                };
+                Err(GroupCommitError::BatchPanicked(message))
+            }
+        }
     }
 }
 
@@ -166,6 +186,19 @@ impl GroupCommitter {
         // If remaining is non-empty we keep active_leader = true so no
         // other thread tries to become leader while we process the leftovers.
         Ok(remaining)
+    }
+
+    /// Called if the leader panicked. All waiting threads get an error, and another one can
+    /// become the leader.
+    pub fn abandon_leadership(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active_leader = false;
+            let pending = std::mem::take(&mut state.pending);
+            drop(state);
+            for p in pending {
+                let _ = p.result_tx.send(Err(GroupCommitError::PeerFailed));
+            }
+        }
     }
 
     /// Shut down the group committer, failing all pending batches.

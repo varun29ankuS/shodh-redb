@@ -1,5 +1,13 @@
 # redb - Changelog
 
+## Unreleased
+
+* Fixed online compaction making almost no progress while a thread begins one write
+  transaction after another. Now each step waits only for writers that came before
+  it, and later ones wait for that step. If steps follow each other without a pause,
+  every write can wait for one, so use `step_for` with a short time where writes must
+  not be delayed for long.
+
 ## 0.7.0 - 2026-12-25
 
 This release is about running unattended on small devices: backups and compaction

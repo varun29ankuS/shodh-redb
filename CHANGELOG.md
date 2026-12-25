@@ -1,6 +1,6 @@
 # redb - Changelog
 
-## 0.7.0 - 2026-12-24
+## 0.7.0 - 2026-12-25
 
 This release is about running unattended on small devices: backups and compaction
 that do not stop writes, a limit for what a power cut can undo, storage that can be
@@ -173,6 +173,14 @@ say so.
 * `read_cdc_since` and `read_cdc_range` no longer fail with
   `CdcCursorBehindRetention` although nothing was removed. This happened when
   transactions without changes came after the position.
+* **Breaking: blob namespaces and tags that are too long are refused.** Namespaces
+  were cut after 63 bytes and tags after 32, so that different ones could become the
+  same and their blobs were mixed. Tags after the eighth were ignored. Storing such a
+  blob and searching for such a name now return an error. Blobs that earlier versions
+  stored with a longer name are found by its first 63 or 32 bytes,
+  unless the cut was inside of a character.
+* Deleting a blob whose namespace was cut inside of a character left its entry in the
+  index.
 * **Compatibility promise:** every release opens the files of all earlier ones,
   starting with 0.4.0. See `docs/design.md`.
 * A file in a newer format is refused. Before, a commit in a newer format could

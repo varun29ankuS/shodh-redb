@@ -1,8 +1,8 @@
 use crate::blob_store::reader::BlobReader;
 use crate::blob_store::types::{
     BLOB_CHUNK_SIZE, BlobChunkKey, BlobDedupConfig, BlobId, BlobMeta, BlobRef, BlobStats,
-    CausalEdge, CausalEdgeKey, CausalPath, ContentType, DedupStats, DedupVal, MAX_TAGS_PER_BLOB,
-    NamespaceKey, NamespaceVal, Sha256Key, StoreOptions, TagKey, TemporalKey,
+    CausalEdge, CausalEdgeKey, CausalPath, ContentType, DedupStats, DedupVal, NamespaceKey,
+    NamespaceVal, Sha256Key, StoreOptions, TagKey, TemporalKey, check_namespace, check_tag,
 };
 use crate::blob_store::writer::BlobWriter;
 use crate::cdc::CdcConfig;
@@ -2068,6 +2068,7 @@ impl WriteTransaction {
         if self.blob_writer_active.load(Ordering::Acquire) {
             return Err(StorageError::BlobWriterActive);
         }
+        opts.check()?;
 
         // 1. Assign sequence number from the B-tree counter
         let sequence = self.next_blob_sequence()?;
@@ -2244,6 +2245,7 @@ impl WriteTransaction {
         label: &str,
         opts: StoreOptions,
     ) -> Result<BlobWriter<'_>> {
+        opts.check()?;
         if self
             .blob_writer_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2700,7 +2702,7 @@ impl WriteTransaction {
     }
 
     /// Index tags and namespace for a blob. Called from both `store_blob` and
-    /// `finalize_blob_writer`.
+    /// `finalize_blob_writer`, after `StoreOptions::check`.
     fn index_tags_and_namespace(
         system_tables: &mut SystemNamespace<'_>,
         txn: &WriteTransaction,
@@ -2708,10 +2710,9 @@ impl WriteTransaction {
         tags: &[String],
         namespace: Option<&str>,
     ) -> Result {
-        let tag_count = tags.len().min(MAX_TAGS_PER_BLOB);
-        if tag_count > 0 {
+        if !tags.is_empty() {
             let mut tag_table = system_tables.open_system_table(txn, BLOB_TAG_INDEX)?;
-            for tag in &tags[..tag_count] {
+            for tag in tags {
                 let tag_key = TagKey::new(tag, blob_id);
                 tag_table.insert(&tag_key, &())?;
             }
@@ -2956,8 +2957,14 @@ impl WriteTransaction {
                 let ns_table = system_tables.open_system_table(self, BLOB_NAMESPACE)?;
                 match ns_table.get(blob_id)? {
                     Some(ns_guard) => {
-                        let ns_str = ns_guard.value().namespace_str().to_string();
-                        Some(NamespaceKey::new(&ns_str, *blob_id))
+                        // Not as a string: versions before 0.7 may have cut it inside of a
+                        // character
+                        let NamespaceVal { ns_len, namespace } = ns_guard.value();
+                        Some(NamespaceKey {
+                            namespace,
+                            ns_len,
+                            blob_id: *blob_id,
+                        })
                     }
                     None => None,
                 }
@@ -5328,7 +5335,10 @@ impl ReadTransaction {
     ///
     /// Uses a prefix range scan on the tag index for O(log N + K) performance
     /// where K is the number of matching blobs.
+    ///
+    /// Returns [`StorageError::BlobTagTooLong`] if no blob can have this tag.
     pub fn blobs_by_tag(&self, tag: &str) -> Result<Vec<BlobId>> {
+        check_tag(tag)?;
         let Some(tag_btree) = self.open_system_btree(BLOB_TAG_INDEX)? else {
             return Ok(Vec::new());
         };
@@ -5348,7 +5358,10 @@ impl ReadTransaction {
     /// Get all blobs in a namespace, with their metadata.
     ///
     /// Uses the namespace index for efficient prefix scanning.
+    ///
+    /// Returns [`StorageError::BlobNamespaceTooLong`] if no blob can have this namespace.
     pub fn blobs_in_namespace(&self, namespace: &str) -> Result<Vec<(BlobId, BlobMeta)>> {
+        check_namespace(namespace)?;
         let Some(ns_idx_btree) = self.open_system_btree(BLOB_NAMESPACE_INDEX)? else {
             return Ok(Vec::new());
         };
@@ -5381,6 +5394,9 @@ impl ReadTransaction {
         end_ns: u64,
         namespace: Option<&str>,
     ) -> Result<Vec<(TemporalKey, BlobMeta)>> {
+        if let Some(namespace) = namespace {
+            check_namespace(namespace)?;
+        }
         let results = self.blobs_in_time_range(start_ns, end_ns)?;
         let Some(ns) = namespace else {
             return Ok(results);
@@ -5660,6 +5676,48 @@ mod test {
     use crate::{Database, ReadableDatabase, ReadableTableMetadata, TableDefinition};
 
     const X: TableDefinition<&str, &str> = TableDefinition::new("x");
+
+    /// Versions before 0.7 cut long namespaces, also inside of a character.
+    #[test]
+    fn delete_blob_with_cut_namespace() {
+        use super::{BLOB_NAMESPACE, BLOB_NAMESPACE_INDEX};
+        use crate::blob_store::{ContentType, NamespaceKey, NamespaceVal, StoreOptions};
+
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let namespace = "\u{e9}".repeat(40);
+        let txn = db.begin_write().unwrap();
+        let options = StoreOptions::default();
+        let blob = txn
+            .store_blob(b"data", ContentType::OctetStream, "", options)
+            .unwrap();
+        {
+            let mut tables = txn.system_tables.lock();
+            let mut values = tables.open_system_table(&txn, BLOB_NAMESPACE).unwrap();
+            let value = NamespaceVal::new(&namespace);
+            assert!(core::str::from_utf8(&value.namespace).is_err());
+            values.insert(&blob, &value).unwrap();
+            drop(values);
+            let mut index = tables
+                .open_system_table(&txn, BLOB_NAMESPACE_INDEX)
+                .unwrap();
+            let key = NamespaceKey::new(&namespace, blob);
+            index.insert(&key, &()).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        assert!(txn.delete_blob(&blob).unwrap());
+        {
+            let mut tables = txn.system_tables.lock();
+            let index = tables
+                .open_system_table(&txn, BLOB_NAMESPACE_INDEX)
+                .unwrap();
+            assert_eq!(index.range::<NamespaceKey>(..).unwrap().count(), 0);
+        }
+        txn.commit().unwrap();
+    }
 
     /// Versions before 0.7 remove change records without noting which.
     #[test]

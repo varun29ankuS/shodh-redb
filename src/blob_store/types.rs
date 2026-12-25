@@ -1,3 +1,4 @@
+use crate::StorageError;
 use crate::temporal::HybridLogicalClock;
 use crate::types::{Key, TypeName, Value};
 #[cfg(not(feature = "std"))]
@@ -910,6 +911,7 @@ pub struct TagKey {
 impl TagKey {
     pub const SERIALIZED_SIZE: usize = 32 + 1 + BlobId::SERIALIZED_SIZE; // 49
 
+    /// Cuts the tag after [`MAX_TAG_LENGTH`] bytes. The database refuses longer ones.
     pub fn new(tag: &str, blob_id: BlobId) -> Self {
         let tag_bytes = tag.as_bytes();
         #[allow(clippy::cast_possible_truncation)]
@@ -1055,6 +1057,8 @@ pub struct NamespaceKey {
 impl NamespaceKey {
     pub const SERIALIZED_SIZE: usize = 63 + 1 + BlobId::SERIALIZED_SIZE; // 80
 
+    /// Cuts the namespace after [`MAX_NAMESPACE_LENGTH`] bytes. The database refuses longer
+    /// ones.
     pub fn new(namespace: &str, blob_id: BlobId) -> Self {
         let ns_bytes = namespace.as_bytes();
         #[allow(clippy::cast_possible_truncation)]
@@ -1194,6 +1198,8 @@ pub struct NamespaceVal {
 impl NamespaceVal {
     pub const SERIALIZED_SIZE: usize = 1 + 63; // 64
 
+    /// Cuts the namespace after [`MAX_NAMESPACE_LENGTH`] bytes. The database refuses longer
+    /// ones.
     pub fn new(namespace: &str) -> Self {
         let ns_bytes = namespace.as_bytes();
         #[allow(clippy::cast_possible_truncation)]
@@ -1271,7 +1277,8 @@ impl Value for NamespaceVal {
 
 /// Options for storing a blob, grouping causal link, tags, and namespace.
 ///
-/// Used by [`WriteTransaction::store_blob`] and [`WriteTransaction::blob_writer`].
+/// Used by [`WriteTransaction::store_blob`] and [`WriteTransaction::blob_writer`]. They return
+/// an error if the namespace or the tags exceed their limits.
 ///
 /// # Example
 /// ```rust,ignore
@@ -1293,6 +1300,17 @@ pub struct StoreOptions {
 }
 
 impl StoreOptions {
+    /// Checks the limits of the namespace and the tags.
+    pub(crate) fn check(&self) -> crate::Result {
+        if let Some(namespace) = &self.namespace {
+            check_namespace(namespace)?;
+        }
+        if self.tags.len() > MAX_TAGS_PER_BLOB {
+            return Err(StorageError::TooManyBlobTags(self.tags.len()));
+        }
+        self.tags.iter().try_for_each(|tag| check_tag(tag))
+    }
+
     pub fn with_causal_link(link: CausalLink) -> Self {
         Self {
             causal_link: Some(link),
@@ -1317,6 +1335,28 @@ impl StoreOptions {
 
 /// Maximum number of tags per blob.
 pub const MAX_TAGS_PER_BLOB: usize = 8;
+
+/// Maximum length of a blob namespace, in bytes.
+pub const MAX_NAMESPACE_LENGTH: usize = 63;
+
+/// Maximum length of a blob tag, in bytes.
+pub const MAX_TAG_LENGTH: usize = 32;
+
+/// Longer ones would be cut, and could then be equal to others.
+pub(crate) fn check_namespace(namespace: &str) -> crate::Result {
+    if namespace.len() > MAX_NAMESPACE_LENGTH {
+        return Err(StorageError::BlobNamespaceTooLong(namespace.len()));
+    }
+    Ok(())
+}
+
+/// Longer ones would be cut, and could then be equal to others.
+pub(crate) fn check_tag(tag: &str) -> crate::Result {
+    if tag.len() > MAX_TAG_LENGTH {
+        return Err(StorageError::BlobTagTooLong(tag.len()));
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // BlobInput -- convenience struct for batch blob storage

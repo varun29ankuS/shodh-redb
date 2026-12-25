@@ -4,8 +4,8 @@
 #![allow(deprecated)]
 
 use shodh_redb::{
-    BlobId, Builder, CausalLink, ContentType, Database, ReadableDatabase, RelationType,
-    StorageError, StoreOptions,
+    BlobId, Builder, CausalLink, ContentType, Database, MAX_NAMESPACE_LENGTH, MAX_TAG_LENGTH,
+    MAX_TAGS_PER_BLOB, ReadableDatabase, RelationType, StorageError, StoreOptions,
 };
 use std::io::{Read, Seek, SeekFrom};
 
@@ -1365,35 +1365,88 @@ fn blob_tags_multiple_blobs() {
     assert_eq!(first_only[0], id1);
 }
 
+/// Longer names are refused, not cut: different ones would become equal.
 #[test]
-fn blob_tags_max_eight() {
+fn blob_name_limits() {
     let tmpfile = create_tempfile();
     let db = Database::create(tmpfile.path()).unwrap();
+    // In bytes, not in characters
+    let (namespace, tag) = ("\u{e9}".repeat(31) + "n", "\u{e9}".repeat(16));
+    assert_eq!(namespace.len(), MAX_NAMESPACE_LENGTH);
+    assert_eq!(tag.len(), MAX_TAG_LENGTH);
+    let (long_namespace, long_tag) = (format!("{namespace}1"), format!("{tag}1"));
+    let mut tags: Vec<String> = (1..MAX_TAGS_PER_BLOB).map(|i| format!("tag{i}")).collect();
+    tags.push(tag.clone());
 
-    let tags: Vec<String> = (0..12).map(|i| format!("tag{i}")).collect();
-    let tag_refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+    let options = |namespace: &str, tags: &[String]| StoreOptions {
+        causal_link: None,
+        namespace: Some(namespace.to_string()),
+        tags: tags.to_vec(),
+    };
+    let mut too_long = tags.clone();
+    too_long[3].clone_from(&long_tag);
+    let mut too_many = tags.clone();
+    too_many.push("one more".to_string());
 
-    let write_txn = db.begin_write().unwrap();
-    let id = write_txn
-        .store_blob(
-            b"over-tagged",
-            ContentType::OctetStream,
-            "many",
-            StoreOptions::with_tags(&tag_refs),
-        )
-        .unwrap();
-    write_txn.commit().unwrap();
-
-    let read_txn = db.begin_read().unwrap();
-    let stored_tags = read_txn.blob_tags(&id).unwrap();
-    // Only first 8 should be stored
-    assert_eq!(stored_tags.len(), 8);
-    for i in 0..8 {
-        assert!(stored_tags.contains(&format!("tag{i}")));
+    let txn = db.begin_write().unwrap();
+    let is_expected = |error: &StorageError, case: usize| match error {
+        StorageError::BlobNamespaceTooLong(64) => case == 0,
+        StorageError::BlobTagTooLong(33) => case == 1,
+        StorageError::TooManyBlobTags(9) => case == 2,
+        _ => false,
+    };
+    let refused = [
+        options(&long_namespace, &tags),
+        options(&namespace, &too_long),
+        options(&namespace, &too_many),
+    ];
+    for (case, options) in refused.into_iter().enumerate() {
+        let kind = ContentType::OctetStream;
+        let error = txn.store_blob(b"no", kind, "", options.clone());
+        assert!(is_expected(&error.unwrap_err(), case));
+        // Before any data is written. Another writer can be started afterwards.
+        let error = txn.blob_writer(kind, "", options).err().unwrap();
+        assert!(is_expected(&error, case));
     }
-    // Tags beyond 8 should not be indexed
-    let tag8 = read_txn.blobs_by_tag("tag8").unwrap();
-    assert!(tag8.is_empty());
+    let kind = ContentType::OctetStream;
+    let stored = txn
+        .store_blob(b"stored", kind, "", options(&namespace, &tags))
+        .unwrap();
+    let mut writer = txn
+        .blob_writer(kind, "", options(&namespace, &tags))
+        .unwrap();
+    writer.write(b"written").unwrap();
+    let written = writer.finish().unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.begin_read().unwrap();
+    assert_eq!(txn.blobs_in_time_range(0, u64::MAX).unwrap().len(), 2);
+    let found = txn.blobs_in_namespace(&namespace).unwrap();
+    assert_eq!(found.len(), 2);
+    for blob in [stored, written] {
+        assert!(found.iter().any(|(id, _)| *id == blob));
+        assert_eq!(txn.blob_namespace(&blob).unwrap().unwrap(), namespace);
+        let mut stored_tags = txn.blob_tags(&blob).unwrap();
+        stored_tags.sort();
+        let mut expected = tags.clone();
+        expected.sort();
+        assert_eq!(stored_tags, expected);
+        for tag in &tags {
+            assert!(txn.blobs_by_tag(tag).unwrap().contains(&blob));
+        }
+    }
+    assert!(matches!(
+        txn.blobs_in_namespace(&long_namespace),
+        Err(StorageError::BlobNamespaceTooLong(64))
+    ));
+    assert!(matches!(
+        txn.blobs_in_time_range_ns(0, u64::MAX, Some(&long_namespace)),
+        Err(StorageError::BlobNamespaceTooLong(64))
+    ));
+    assert!(matches!(
+        txn.blobs_by_tag(&long_tag),
+        Err(StorageError::BlobTagTooLong(33))
+    ));
 }
 
 #[test]

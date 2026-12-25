@@ -120,7 +120,7 @@ pub use types::{Key, MutInPlaceValue, TypeName, Value};
 pub use blob_store::{
     BlobCompactionPolicy, BlobCompactionReport, BlobId, BlobInput, BlobMeta, BlobReader, BlobRef,
     BlobStats, BlobWriter, CausalEdge, CausalLink, CausalPath, ContentType, DedupStats,
-    MAX_TAGS_PER_BLOB, RelationType, StoreOptions,
+    MAX_NAMESPACE_LENGTH, MAX_TAG_LENGTH, MAX_TAGS_PER_BLOB, RelationType, StoreOptions,
 };
 pub use cdc::{CdcConfig, CdcKey, CdcRecord, ChangeOp, ChangeStream};
 pub use composite::{BlobQueryProvider, CompositeQuery, ScoredBlob, SignalScores, SignalWeights};

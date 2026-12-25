@@ -91,6 +91,13 @@ pub enum StorageError {
     BlobWriterActive,
     /// The streaming blob writer has already been finished
     BlobWriterFinished,
+    /// A blob namespace has more than
+    /// [`MAX_NAMESPACE_LENGTH`](crate::MAX_NAMESPACE_LENGTH) bytes
+    BlobNamespaceTooLong(usize),
+    /// A blob tag has more than [`MAX_TAG_LENGTH`](crate::MAX_TAG_LENGTH) bytes
+    BlobTagTooLong(usize),
+    /// A blob has more than [`MAX_TAGS_PER_BLOB`](crate::MAX_TAGS_PER_BLOB) tags
+    TooManyBlobTags(usize),
     /// The requested byte range exceeds the blob's length
     BlobRangeOutOfBounds {
         /// Total blob length in bytes
@@ -248,6 +255,9 @@ impl From<StorageError> for Error {
             },
             StorageError::BlobWriterActive => Error::BlobWriterActive,
             StorageError::BlobWriterFinished => Error::BlobWriterFinished,
+            StorageError::BlobNamespaceTooLong(len) => Error::BlobNamespaceTooLong(len),
+            StorageError::BlobTagTooLong(len) => Error::BlobTagTooLong(len),
+            StorageError::TooManyBlobTags(count) => Error::TooManyBlobTags(count),
             StorageError::BlobRangeOutOfBounds {
                 blob_length,
                 requested_offset,
@@ -382,6 +392,27 @@ impl Display for StorageError {
             }
             StorageError::BlobWriterFinished => {
                 write!(f, "Blob writer has already been finished")
+            }
+            StorageError::BlobNamespaceTooLong(len) => {
+                write!(
+                    f,
+                    "Blob namespace has {len} bytes, but at most {} are allowed",
+                    crate::MAX_NAMESPACE_LENGTH
+                )
+            }
+            StorageError::BlobTagTooLong(len) => {
+                write!(
+                    f,
+                    "Blob tag has {len} bytes, but at most {} are allowed",
+                    crate::MAX_TAG_LENGTH
+                )
+            }
+            StorageError::TooManyBlobTags(count) => {
+                write!(
+                    f,
+                    "Blob has {count} tags, but at most {} are allowed",
+                    crate::MAX_TAGS_PER_BLOB
+                )
             }
             StorageError::BlobRangeOutOfBounds {
                 blob_length,
@@ -1140,6 +1171,13 @@ pub enum Error {
     BlobWriterActive,
     /// The streaming blob writer has already been finished
     BlobWriterFinished,
+    /// A blob namespace has more than
+    /// [`MAX_NAMESPACE_LENGTH`](crate::MAX_NAMESPACE_LENGTH) bytes
+    BlobNamespaceTooLong(usize),
+    /// A blob tag has more than [`MAX_TAG_LENGTH`](crate::MAX_TAG_LENGTH) bytes
+    BlobTagTooLong(usize),
+    /// A blob has more than [`MAX_TAGS_PER_BLOB`](crate::MAX_TAGS_PER_BLOB) tags
+    TooManyBlobTags(usize),
     /// The requested byte range exceeds the blob's length
     BlobRangeOutOfBounds {
         /// Total blob length in bytes
@@ -1362,6 +1400,27 @@ impl Display for Error {
             }
             Error::BlobWriterFinished => {
                 write!(f, "Blob writer has already been finished")
+            }
+            Error::BlobNamespaceTooLong(len) => {
+                write!(
+                    f,
+                    "Blob namespace has {len} bytes, but at most {} are allowed",
+                    crate::MAX_NAMESPACE_LENGTH
+                )
+            }
+            Error::BlobTagTooLong(len) => {
+                write!(
+                    f,
+                    "Blob tag has {len} bytes, but at most {} are allowed",
+                    crate::MAX_TAG_LENGTH
+                )
+            }
+            Error::TooManyBlobTags(count) => {
+                write!(
+                    f,
+                    "Blob has {count} tags, but at most {} are allowed",
+                    crate::MAX_TAGS_PER_BLOB
+                )
             }
             Error::BlobRangeOutOfBounds {
                 blob_length,

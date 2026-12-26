@@ -1,15 +1,18 @@
 # redb - Changelog
 
-## Unreleased
+## 0.7.1 - 2026-12-26
+
+Fixes online compaction while other threads write. The API and the file format have
+not changed.
 
 * Fixed online compaction making almost no progress while a thread begins one write
   transaction after another. Now each step waits only for writers that came before
   it, and later ones wait for that step.
 * Fixed many short compaction steps passing a writer that had just arrived. On a busy
   computer this could take tens of milliseconds, instead of at most one step.
-* If compaction steps follow each other without a pause,
-  every write can now wait for one, so use `step_for` with a short time where writes must
-  not be delayed for long.
+* If compaction steps follow each other without a pause, every write can now wait for
+  one. Use `step_for` with a short time where writes must not be delayed for long.
+* Rewrote the README around use on devices. Its examples are now tested.
 
 ## 0.7.0 - 2026-12-25
 
